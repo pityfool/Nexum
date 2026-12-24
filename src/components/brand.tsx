@@ -57,30 +57,44 @@ export function Logo({ size = 28 }: { size?: number }) {
   );
 }
 
-/** 平台小图标（用首字母 + 品牌色块，后续可替换为各平台官方图形）。 */
+/** 平台缩略标记：按平台 id 取易区分的双字母缩写，避免多个 C 撞脸。 */
+const PLATFORM_MONOGRAM: Record<string, string> = {
+  workbuddy: "W",
+  "claude-code": "CL",
+  codex: "CX",
+  "gemini-cli": "GE",
+  cursor: "CU",
+};
+
+/** 平台小图标（缩略字母块 + 品牌色，后续可替换为各平台官方图形）。 */
 export function PlatformGlyph({
+  id,
   name,
   size = 26,
   active = false,
 }: {
+  id?: string;
   name: string;
   size?: number;
   active?: boolean;
 }) {
-  const letter = name.trim().charAt(0).toUpperCase();
+  const mono = ((id && PLATFORM_MONOGRAM[id]) || name.trim().charAt(0)).toUpperCase();
+  const twoChars = mono.length > 1;
   return (
     <div
-      className="flex items-center justify-center rounded-lg font-semibold"
+      className="flex shrink-0 items-center justify-center font-semibold tracking-tight"
       style={{
         width: size,
         height: size,
-        fontSize: size * 0.46,
+        fontSize: size * (twoChars ? 0.38 : 0.46),
+        borderRadius: size * 0.32,
         background: active ? "var(--brand-grad)" : "var(--panel-2)",
         color: active ? "#fff" : "var(--muted)",
-        border: active ? "none" : "1px solid var(--border)",
+        border: active ? "1px solid transparent" : "1px solid var(--border)",
       }}
+      aria-hidden="true"
     >
-      {letter}
+      {mono}
     </div>
   );
 }

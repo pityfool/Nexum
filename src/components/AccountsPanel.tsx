@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { api, type AccountsPayload, type AccountItem, type SwitchReport, type Variant } from "@/lib/api";
-import { Badge, Button, Card, Field, inputStyle } from "./ui";
+import { Avatar, Badge, Button, Card, Field, Mono, Notice, inputStyle } from "./ui";
 
 const JSON_FILTER = [{ name: "账号文件", extensions: ["json"] }];
 
@@ -143,76 +143,124 @@ export function AccountsPanel({
 
   return (
     <Card className="flex flex-col gap-4">
-      <div className="flex items-center justify-between">
+      {/* 标题 */}
+      <div className="flex items-start justify-between gap-3">
         <div>
-          <h2 className="text-[15px] font-medium">账号库</h2>
-          <p className="mt-0.5 text-[12px]" style={{ color: "var(--muted)" }}>
-            本机保存凭据以支持一键切换（不上传、不联网）；请勿分享账号文件
+          <div className="flex items-center gap-2">
+            <h2 className="text-[15px] font-semibold">账号库</h2>
+            <Badge tone="neutral">{payload.accounts.length} 个账号</Badge>
+          </div>
+          <p className="mt-1 text-[12px]" style={{ color: "var(--muted)" }}>
+            本机保存凭据以支持一键切换（不上传、不联网）· 请勿分享账号文件
           </p>
         </div>
-        <Badge tone="neutral">{payload.accounts.length} 个</Badge>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2">
-        <Button variant="primary" onClick={() => captureCurrent("cn")} disabled={busy || !payload.currentUidCn}>
-          捕获当前国内版登录
+      {/* 操作工具栏 */}
+      <div
+        className="flex flex-wrap items-center gap-2 rounded-xl border p-2"
+        style={{ borderColor: "var(--border)", background: "var(--panel-2)" }}
+      >
+        <span className="px-1.5 text-[11.5px]" style={{ color: "var(--muted)" }}>
+          捕获当前登录
+        </span>
+        <Button
+          size="sm"
+          onClick={() => captureCurrent("cn")}
+          disabled={busy || !payload.currentUidCn}
+          title={payload.currentUidCn ? "读取当前国内版登录态并存入账号库" : "未检测到国内版登录态"}
+        >
+          国内版
         </Button>
-        <Button variant="primary" onClick={() => captureCurrent("ai")} disabled={busy || !payload.currentUidAi}>
-          捕获当前国际版登录
+        <Button
+          size="sm"
+          onClick={() => captureCurrent("ai")}
+          disabled={busy || !payload.currentUidAi}
+          title={payload.currentUidAi ? "读取当前国际版登录态并存入账号库" : "未检测到国际版登录态"}
+        >
+          国际版
         </Button>
-        <span className="mx-1 h-5 w-px" style={{ background: "var(--border)" }} />
-        <Button variant="soft" onClick={doImport} disabled={busy}>
+        <span className="mx-1 h-4 w-px" style={{ background: "var(--border)" }} />
+        <Button size="sm" variant="soft" onClick={doImport} disabled={busy}>
           导入账号文件
         </Button>
-        <Button variant="soft" onClick={doExport} disabled={busy}>
+        <Button size="sm" variant="soft" onClick={doExport} disabled={busy}>
           导出账号文件
         </Button>
       </div>
 
-      <p className="text-[11.5px]" style={{ color: "var(--muted)" }}>
-        Nexum 账号文件为同构 JSON 数组（含凭据），可直接互导备份。本工具运行时不上传、不联网。
-        账号库文件：{payload.accountsFile}
-      </p>
+      {/* 账号库文件位置 */}
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[11px]" style={{ color: "var(--muted)" }}>
+        <span>账号库文件</span>
+        <Mono>{payload.accountsFile}</Mono>
+        <span>· 同构 JSON，可直接备份 / 恢复</span>
+      </div>
 
       {!hasCurrent ? (
-        <p className="text-[12px]" style={{ color: "var(--warn)" }}>
-          未检测到 WorkBuddy 登录态。请先登录 WorkBuddy 后点「捕获当前登录」，或导入/手动添加 uid。
-        </p>
+        <Notice tone="warn">
+          未检测到 WorkBuddy 登录态。请先登录 WorkBuddy 后点上方「捕获当前登录」，或导入 / 手动添加 uid。
+        </Notice>
       ) : null}
 
-      <div
-        className="flex max-h-[320px] flex-col gap-2 overflow-auto rounded-lg border p-2"
-        style={{ borderColor: "var(--border)" }}
-      >
+      {/* 账号列表 */}
+      <div className="flex max-h-[340px] flex-col gap-1.5 overflow-y-auto pr-1">
         {payload.accounts.length === 0 ? (
-          <p className="p-3 text-center text-[13px]" style={{ color: "var(--muted)" }}>
-            账号库还是空的，捕获当前登录或导入一份账号文件
-          </p>
+          <div
+            className="flex flex-col items-center gap-1.5 rounded-xl border border-dashed px-4 py-9 text-center"
+            style={{ borderColor: "var(--border)" }}
+          >
+            <div
+              className="flex h-9 w-9 items-center justify-center rounded-full text-[18px]"
+              style={{ background: "var(--panel-2)", color: "var(--muted)" }}
+            >
+              +
+            </div>
+            <p className="text-[12.5px] font-medium">账号库还是空的</p>
+            <p className="text-[11.5px]" style={{ color: "var(--muted)" }}>
+              点击上方「捕获当前登录」，或导入一份账号文件
+            </p>
+          </div>
         ) : (
           payload.accounts.map((a) => {
             const switching = pendingSwitch?.uid === a.uid;
             return (
-              <div key={a.uid} className="rounded-lg px-3 py-2" style={{ background: "var(--panel-2)" }}>
-                <div className="flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
+              <div
+                key={a.uid}
+                className="rounded-xl border px-3 py-2.5 transition-colors"
+                style={{
+                  borderColor: a.isCurrent ? "var(--brand-border)" : "var(--border)",
+                  background: a.isCurrent ? "var(--brand-soft)" : "var(--panel-2)",
+                }}
+              >
+                <div className="flex items-center gap-3">
+                  <Avatar label={a.name} active={a.isCurrent} />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <span className="truncate text-[13px] font-medium">{a.name}</span>
                       <Badge tone={a.variant === "cn" ? "neutral" : "accent"}>
                         {a.variant === "cn" ? "国内" : "国际"}
                       </Badge>
-                      {a.isCurrent ? <Badge tone="ok">当前登录</Badge> : null}
+                      {a.isCurrent ? (
+                        <Badge tone="ok" dot>
+                          当前登录
+                        </Badge>
+                      ) : null}
                       {!a.hasToken ? <Badge tone="warn">无凭据</Badge> : null}
                     </div>
-                    <div className="mt-0.5 truncate text-[11px]" style={{ color: "var(--muted)" }}>
-                      {a.uid}
-                      {a.note ? ` · ${a.note}` : ""}
+                    <div
+                      className="mt-1 flex items-center gap-1.5 truncate font-mono text-[10.5px]"
+                      style={{ color: "var(--muted)" }}
+                    >
+                      <span className="truncate">{a.uid}</span>
+                      {a.note ? <span className="shrink-0">· {a.note}</span> : null}
                     </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-3">
+                  <div className="flex shrink-0 items-center gap-1.5">
                     {!a.isCurrent && a.hasToken ? (
                       <button
-                        className="text-[12px] font-medium"
-                        style={{ color: "var(--accent)" }}
+                        type="button"
+                        className="rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition-all disabled:opacity-50"
+                        style={{ background: "var(--brand-soft)", color: "var(--accent)" }}
                         disabled={busy}
                         onClick={() => setPendingSwitch(a)}
                       >
@@ -220,7 +268,8 @@ export function AccountsPanel({
                       </button>
                     ) : null}
                     <button
-                      className="text-[12px]"
+                      type="button"
+                      className="rounded-lg px-2 py-1.5 text-[12px] transition-colors disabled:opacity-50"
                       style={{ color: "var(--danger)" }}
                       disabled={busy}
                       onClick={() => guard(() => api.removeAccount(a.uid))}
@@ -232,17 +281,17 @@ export function AccountsPanel({
 
                 {switching ? (
                   <div
-                    className="mt-2 flex flex-col gap-2 rounded-lg border p-2.5"
+                    className="mt-2.5 flex flex-col gap-2 rounded-lg border p-2.5"
                     style={{ borderColor: "var(--warn)", background: "var(--warn-soft)" }}
                   >
-                    <span className="text-[12px]" style={{ color: "var(--warn)" }}>
+                    <span className="text-[12px] leading-relaxed" style={{ color: "var(--warn)" }}>
                       切换会关闭并重启 WorkBuddy，并以「{a.name}」身份登录。仅切换登录，不动数据归属（迁移请用下方「切换并迁移」）。
                     </span>
                     <div className="flex gap-2">
-                      <Button variant="primary" onClick={() => doSwitch(a)} disabled={busy}>
+                      <Button size="sm" onClick={() => doSwitch(a)} disabled={busy}>
                         {busy ? "切换中…" : "确认切换"}
                       </Button>
-                      <Button variant="ghost" onClick={() => setPendingSwitch(null)} disabled={busy}>
+                      <Button size="sm" variant="ghost" onClick={() => setPendingSwitch(null)} disabled={busy}>
                         取消
                       </Button>
                     </div>
@@ -254,26 +303,29 @@ export function AccountsPanel({
         )}
       </div>
 
+      {/* 切换成功回执 */}
       {switchReport ? (
-        <div
-          className="flex flex-col gap-1 rounded-lg p-3 text-[12.5px]"
-          style={{ background: "var(--ok-soft)", color: "var(--ok)" }}
-        >
-          <div className="flex items-center gap-2">
-            <Badge tone="ok">切换成功</Badge>
+        <Notice tone="ok">
+          <div className="flex flex-col gap-1">
             <span>
               已切换到「{switchReport.targetName}」
               {switchReport.launched ? "，WorkBuddy 已重启" : "（请手动启动 WorkBuddy）"}
             </span>
+            <span className="break-all text-[11px] opacity-80">
+              认证文件备份：{switchReport.authBackup || "（原无登录态文件，未备份）"}
+            </span>
           </div>
-          <span className="break-all text-[11px]" style={{ color: "var(--muted)" }}>
-            认证文件备份：{switchReport.authBackup || "（原无登录态文件，未备份）"}
-          </span>
-        </div>
+        </Notice>
       ) : null}
 
-      <details className="rounded-lg border p-3" style={{ borderColor: "var(--border)" }}>
-        <summary className="cursor-pointer text-[13px] font-medium">手动添加账号（仅迁移目标，不含凭据）</summary>
+      {/* 手动添加 */}
+      <details className="rounded-xl border px-3.5 py-3" style={{ borderColor: "var(--border)" }}>
+        <summary className="cursor-pointer select-none text-[12.5px] font-medium">
+          手动添加账号
+          <span className="ml-1.5 text-[11px] font-normal" style={{ color: "var(--muted)" }}>
+            仅迁移目标，不含凭据
+          </span>
+        </summary>
         <div className="mt-3 flex flex-col gap-2.5">
           <Field label="uid" hint="WorkBuddy 账号的 uid（不是昵称）">
             <input style={inputStyle} value={uid} onChange={(e) => setUid(e.target.value)} placeholder="例如 41fdcf69-..." />
@@ -292,22 +344,16 @@ export function AccountsPanel({
           <Field label="备注">
             <input style={inputStyle} value={note} onChange={(e) => setNote(e.target.value)} placeholder="可选" />
           </Field>
-          <Button onClick={addManual} disabled={busy}>
-            添加
-          </Button>
+          <div className="flex">
+            <Button size="sm" onClick={addManual} disabled={busy}>
+              添加
+            </Button>
+          </div>
         </div>
       </details>
 
-      {error ? (
-        <p className="whitespace-pre-wrap text-[12px]" style={{ color: "var(--danger)" }}>
-          {error}
-        </p>
-      ) : null}
-      {hint ? (
-        <p className="text-[12px]" style={{ color: "var(--ok)" }}>
-          {hint}
-        </p>
-      ) : null}
+      {error ? <Notice tone="danger">{error}</Notice> : null}
+      {hint ? <Notice tone="ok">{hint}</Notice> : null}
     </Card>
   );
 }

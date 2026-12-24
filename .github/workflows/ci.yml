@@ -13,10 +13,10 @@ jobs:
     name: Frontend (typecheck + build)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - run: npm ci
       - run: npm run typecheck
@@ -26,13 +26,21 @@ jobs:
     name: Rust (test + clippy)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+      # Tauri 的 generate_context!() 在编译期需要 frontendDist（../dist）存在，
+      # 而 dist 被 .gitignore 忽略，因此必须先构建前端产物再跑 cargo。
+      - name: Build frontend asset (needed by tauri::generate_context!)
+        run: npm ci && npm run build:desktop
       - name: cargo test
         working-directory: src-tauri
         run: cargo test --all-features
