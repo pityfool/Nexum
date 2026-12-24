@@ -1,5 +1,6 @@
-import React from "react";
+import React, { useEffect } from "react";
 import { cn } from "@/lib/utils";
+import { CloseIcon, SpinnerIcon } from "./icons";
 
 /* ============ 图标（极简内联 SVG，避免引入图标库） ============ */
 
@@ -51,13 +52,25 @@ export function ArrowRightIcon({ size = 14 }: { size?: number }) {
   );
 }
 
+export function Spinner({ size = 14, className }: { size?: number; className?: string }) {
+  return <SpinnerIcon size={size} className={cn("animate-spin", className)} />;
+}
+
 /* ============ 基础组件 ============ */
 
-export function Card({ className, children }: { className?: string; children: React.ReactNode }) {
+export function Card({
+  className,
+  children,
+  style,
+}: {
+  className?: string;
+  children: React.ReactNode;
+  style?: React.CSSProperties;
+}) {
   return (
     <div
       className={cn("rounded-2xl border p-5", className)}
-      style={{ background: "var(--panel)", borderColor: "var(--border)", boxShadow: "var(--shadow)" }}
+      style={{ background: "var(--panel)", borderColor: "var(--border)", boxShadow: "var(--shadow)", ...style }}
     >
       {children}
     </div>
@@ -77,7 +90,7 @@ export function Button({
   children: React.ReactNode;
   onClick?: () => void;
   disabled?: boolean;
-  variant?: "primary" | "ghost" | "danger" | "soft";
+  variant?: "primary" | "ghost" | "danger" | "soft" | "outline";
   size?: "sm" | "md";
   className?: string;
   type?: "button" | "submit";
@@ -99,6 +112,8 @@ export function Button({
     ? { background: "var(--danger)", color: "#fff" }
     : variant === "soft"
     ? { background: "var(--panel-2)", color: "var(--text)", border: "1px solid var(--border)" }
+    : variant === "outline"
+    ? { background: "transparent", color: "var(--text)", border: "1px solid var(--border)" }
     : { background: "transparent", color: "var(--muted)" };
   return (
     <button
@@ -108,6 +123,49 @@ export function Button({
       title={title}
       className={cn(base, sizeCls, className)}
       style={style}
+    >
+      {children}
+    </button>
+  );
+}
+
+/** 方形图标按钮（更多、关闭等）。 */
+export function IconButton({
+  children,
+  onClick,
+  title,
+  disabled,
+  active = false,
+  className,
+}: {
+  children: React.ReactNode;
+  onClick?: () => void;
+  title?: string;
+  disabled?: boolean;
+  active?: boolean;
+  className?: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      title={title}
+      aria-label={title}
+      className={cn(
+        "inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors disabled:opacity-40",
+        className
+      )}
+      style={{
+        color: active ? "var(--accent)" : "var(--muted)",
+        background: active ? "var(--brand-soft)" : "transparent",
+      }}
+      onMouseEnter={(e) => {
+        if (!active) e.currentTarget.style.background = "var(--panel-2)";
+      }}
+      onMouseLeave={(e) => {
+        if (!active) e.currentTarget.style.background = "transparent";
+      }}
     >
       {children}
     </button>
@@ -167,12 +225,80 @@ export const inputStyle: React.CSSProperties = {
   background: "var(--panel-2)",
   color: "var(--text)",
   border: "1px solid var(--border)",
-  borderRadius: 8,
-  padding: "8px 10px",
+  borderRadius: 10,
+  padding: "8px 11px",
   fontSize: 13,
   outline: "none",
   width: "100%",
 };
+
+/** 开关。 */
+export function Switch({
+  checked,
+  onChange,
+  disabled,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50"
+      style={{
+        background: checked ? "var(--brand-grad)" : "var(--panel-2)",
+        border: checked ? "1px solid transparent" : "1px solid var(--border)",
+      }}
+    >
+      <span
+        className="absolute h-[18px] w-[18px] rounded-full bg-white shadow-sm transition-all"
+        style={{ left: checked ? 22 : 3 }}
+      />
+    </button>
+  );
+}
+
+/** 分段选择器（主题等）。 */
+export function Segmented<T extends string>({
+  value,
+  options,
+  onChange,
+}: {
+  value: T;
+  options: { value: T; label: React.ReactNode }[];
+  onChange: (next: T) => void;
+}) {
+  return (
+    <div
+      className="inline-flex items-center gap-1 rounded-xl p-1"
+      style={{ background: "var(--panel-2)", border: "1px solid var(--border)" }}
+    >
+      {options.map((o) => {
+        const on = o.value === value;
+        return (
+          <button
+            key={o.value}
+            type="button"
+            onClick={() => onChange(o.value)}
+            className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium transition-all"
+            style={
+              on
+                ? { background: "var(--panel)", color: "var(--text)", boxShadow: "var(--shadow-sm)" }
+                : { color: "var(--muted)" }
+            }
+          >
+            {o.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 /* ============ 展示型组件 ============ */
 
@@ -262,7 +388,7 @@ export function Avatar({ label, size = 34, active = false }: { label: string; si
   );
 }
 
-/** 等宽代码块（路径等）。 */
+/** 等宽代码块（路径等；仅出现在设置/高级信息中）。 */
 export function Mono({ children, className }: { children: React.ReactNode; className?: string }) {
   return (
     <code
@@ -271,5 +397,85 @@ export function Mono({ children, className }: { children: React.ReactNode; class
     >
       {children}
     </code>
+  );
+}
+
+/** 居中弹窗（遮罩 + Esc 关闭 + 滚动保护）。 */
+export function Modal({
+  open,
+  onClose,
+  title,
+  subtitle,
+  children,
+  footer,
+  width = 440,
+  dismissible = true,
+}: {
+  open: boolean;
+  onClose: () => void;
+  title?: React.ReactNode;
+  subtitle?: React.ReactNode;
+  children: React.ReactNode;
+  footer?: React.ReactNode;
+  width?: number;
+  dismissible?: boolean;
+}) {
+  useEffect(() => {
+    if (!open || !dismissible) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, dismissible, onClose]);
+
+  if (!open) return null;
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-5"
+      style={{ background: "rgba(10, 10, 20, 0.46)", backdropFilter: "blur(4px)" }}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && dismissible) onClose();
+      }}
+      role="presentation"
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="flex max-h-[86vh] w-full flex-col overflow-hidden rounded-2xl border"
+        style={{
+          width,
+          maxWidth: "100%",
+          background: "var(--panel)",
+          borderColor: "var(--border)",
+          boxShadow: "var(--shadow)",
+        }}
+      >
+        {title ? (
+          <div className="flex items-start justify-between gap-3 px-5 pb-3 pt-4">
+            <div className="min-w-0">
+              <div className="text-[15px] font-semibold">{title}</div>
+              {subtitle ? (
+                <div className="mt-1 text-[12px] leading-relaxed" style={{ color: "var(--muted)" }}>
+                  {subtitle}
+                </div>
+              ) : null}
+            </div>
+            <IconButton title="关闭" onClick={onClose} disabled={!dismissible}>
+              <CloseIcon size={16} />
+            </IconButton>
+          </div>
+        ) : null}
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-4">{children}</div>
+        {footer ? (
+          <div
+            className="flex items-center justify-end gap-2 border-t px-5 py-3"
+            style={{ borderColor: "var(--border)", background: "var(--panel-2)" }}
+          >
+            {footer}
+          </div>
+        ) : null}
+      </div>
+    </div>
   );
 }

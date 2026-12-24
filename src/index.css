@@ -2,8 +2,8 @@
 
 /* ============================================================
    Nexum — 多智能体平台 · 账号与会话管理面板
-   自有品牌视觉：以「紫 → 青」渐变为主体色，深色优先的科技观感。
-   通过 CSS 变量驱动，light / dark 两套。
+   自有品牌视觉：以「紫 → 青」渐变为主体色。
+   通过 CSS 变量驱动：light / dark 两套，支持手动切换（data-theme）。
    ============================================================ */
 
 :root {
@@ -37,8 +37,39 @@
   --ring: rgba(124, 58, 237, 0.35);
 }
 
+/* 深色变量：手动指定 dark 或系统深色（未被手动指定 light）时生效 */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --brand-1: #8b5cf6;
+  --brand-2: #22d3ee;
+  --brand-grad: linear-gradient(135deg, #8b5cf6 0%, #6366f1 45%, #22d3ee 100%);
+  --brand-soft: rgba(139, 92, 246, 0.14);
+  --brand-border: rgba(139, 92, 246, 0.4);
+
+  --bg: #0b0b10;
+  --bg-grad: radial-gradient(1200px 620px at 8% -10%, rgba(139, 92, 246, 0.18), transparent 58%),
+    radial-gradient(900px 520px at 100% -5%, rgba(34, 211, 238, 0.14), transparent 55%);
+  --panel: #14141b;
+  --panel-2: #1c1c26;
+  --text: #f2f2f6;
+  --muted: #9a9aa8;
+  --border: #272733;
+  --accent: #a78bfa;
+  --accent-2: #22d3ee;
+  --accent-fg: #0b0b10;
+  --danger: #f87171;
+  --danger-soft: #35161a;
+  --ok: #2dd4bf;
+  --ok-soft: #0e2b28;
+  --warn: #fbbf24;
+  --warn-soft: #2e2410;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 12px 32px -14px rgba(0, 0, 0, 0.7);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --ring: rgba(139, 92, 246, 0.45);
+}
+
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]):not([data-theme="dark"]) {
     color-scheme: dark;
     --brand-1: #8b5cf6;
     --brand-2: #22d3ee;

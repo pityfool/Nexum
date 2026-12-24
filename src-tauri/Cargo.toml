@@ -1,11 +1,11 @@
 [package]
 name = "nexum"
-version = "0.2.0"
+version = "0.3.0"
 description = "Nexum — 多智能体平台 · 账号与会话管理面板"
 authors = ["Nexum Contributors"]
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/your-org/nexum"
+repository = "https://github.com/pityfool/Nexum"
 readme = "../README.md"
 
 [lib]
@@ -31,3 +31,5 @@ chrono = "0.4"
 dirs = "5"
 # 与 workbuddy-switch 对齐：SQLite 在线备份 API 生成一致快照，不直接复制活动库。
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+# OAuth 扫码登录 / 应用更新检查：rustls 避免依赖系统 OpenSSL。
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

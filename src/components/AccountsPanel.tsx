@@ -1,7 +1,10 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { api, type AccountsPayload, type AccountItem, type SwitchReport, type Variant } from "@/lib/api";
-import { Avatar, Badge, Button, Card, Field, Mono, Notice, inputStyle } from "./ui";
+import { api, type AccountsPayload, type AccountItem } from "@/lib/api";
+import { Avatar, Badge, Button, Card, Modal, Notice, Spinner } from "./ui";
+import { MoreIcon, PlusIcon } from "./icons";
+import { AddAccountDialog } from "./AddAccountDialog";
+import { AccountDetailDialog } from "./AccountDetailDialog";
 
 const JSON_FILTER = [{ name: "账号文件", extensions: ["json"] }];
 
@@ -18,54 +21,43 @@ export function AccountsPanel({
   payload: AccountsPayload;
   onChanged: (next: AccountsPayload) => void;
 }) {
-  const [uid, setUid] = useState("");
-  const [name, setName] = useState("");
-  const [variant, setVariant] = useState<Variant>("cn");
-  const [note, setNote] = useState("");
+  const [addOpen, setAddOpen] = useState(false);
+  const [detailUid, setDetailUid] = useState<string | null>(null);
+  const [pendingSwitch, setPendingSwitch] = useState<AccountItem | null>(null);
+  const [switchReport, setSwitchReport] = useState<{ name: string; launched: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hint, setHint] = useState<string | null>(null);
-  const [pendingSwitch, setPendingSwitch] = useState<AccountItem | null>(null);
-  const [switchReport, setSwitchReport] = useState<SwitchReport | null>(null);
+
+  function notify(kind: "ok" | "danger", text: string) {
+    if (kind === "ok") {
+      setHint(text);
+      setError(null);
+    } else {
+      setError(text);
+      setHint(null);
+    }
+  }
 
   function fail(e: unknown) {
-    setError(typeof e === "string" ? e : String(e));
+    notify("danger", typeof e === "string" ? e : String(e));
   }
 
-  async function guard(fn: () => Promise<AccountsPayload>) {
-    setBusy(true);
-    setError(null);
-    setHint(null);
-    try {
-      const next = await fn();
-      onChanged(next);
-      return true;
-    } catch (e) {
-      fail(e);
-      return false;
-    } finally {
-      setBusy(false);
-    }
-  }
+  const detailAccount = useMemo(
+    () => payload.accounts.find((a) => a.uid === detailUid) || null,
+    [payload.accounts, detailUid]
+  );
 
-  async function captureCurrent(v: Variant) {
-    const ok = await guard(() => api.captureCurrentAccount(v));
-    if (ok) setHint(`已捕获 ${v === "cn" ? "国内版" : "国际版"} 当前登录账号（含凭据，可切换）`);
-  }
+  const currentMissing = useMemo(() => {
+    const uids = new Set(payload.accounts.map((a) => a.uid));
+    return (
+      (!!payload.currentUidCn && !uids.has(payload.currentUidCn)) ||
+      (!!payload.currentUidAi && !uids.has(payload.currentUidAi))
+    );
+  }, [payload]);
 
-  async function addManual() {
-    if (!uid.trim()) {
-      setError("请填写 uid");
-      return;
-    }
-    const ok = await guard(() => api.addAccount(uid.trim(), name, variant, note));
-    if (ok) {
-      setUid("");
-      setName("");
-      setNote("");
-      setHint("账号已加入（手动添加不含凭据，仅可作迁移目标，不能切换）");
-    }
-  }
+  const cnCurrent = payload.accounts.find((a) => a.uid === payload.currentUidCn);
+  const aiCurrent = payload.accounts.find((a) => a.uid === payload.currentUidAi);
 
   async function doImport() {
     setError(null);
@@ -83,8 +75,9 @@ export function AccountsPanel({
     try {
       const res = await api.importAccounts(path);
       onChanged(res.payload);
-      setHint(
-        `已导入 ${res.imported} 个账号` + (res.skipped ? `，跳过 ${res.skipped} 个（重复或缺少 uid）` : "")
+      notify(
+        "ok",
+        `已导入 ${res.imported} 个账号` + (res.skipped ? `，跳过 ${res.skipped} 个（已存在或信息不完整）` : "")
       );
     } catch (e) {
       fail(e);
@@ -97,7 +90,7 @@ export function AccountsPanel({
     setError(null);
     setHint(null);
     if (payload.accounts.length === 0) {
-      setError("账号库是空的，没有可导出的账号");
+      notify("danger", "账号库是空的，没有可导出的账号");
       return;
     }
     let path: string | null;
@@ -115,7 +108,7 @@ export function AccountsPanel({
     setBusy(true);
     try {
       const n = await api.exportAccounts(path);
-      setHint(`已导出 ${n} 个账号到 ${path}（含凭据，请妥善保管）`);
+      notify("ok", `已导出 ${n} 个账号（文件包含登录凭据，请妥善保管，勿分享给他人）`);
     } catch (e) {
       fail(e);
     } finally {
@@ -124,236 +117,238 @@ export function AccountsPanel({
   }
 
   async function doSwitch(acc: AccountItem) {
-    setPendingSwitch(null);
-    setSwitchReport(null);
     setBusy(true);
     setError(null);
     setHint(null);
+    setSwitchReport(null);
     try {
       const r = await api.switchAccount(acc.uid, acc.variant);
-      setSwitchReport(r);
+      setSwitchReport({ name: r.targetName, launched: r.launched });
+      setPendingSwitch(null);
     } catch (e) {
       fail(e);
+      setPendingSwitch(null);
     } finally {
       setBusy(false);
     }
   }
 
-  const hasCurrent = !!payload.currentUidCn || !!payload.currentUidAi;
+  const total = payload.accounts.length;
 
   return (
-    <Card className="flex flex-col gap-4">
-      {/* 标题 */}
-      <div className="flex items-start justify-between gap-3">
-        <div>
+    <>
+      <Card className="flex flex-col gap-4">
+        {/* 标题 + 操作 */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <h2 className="text-[15px] font-semibold">账号库</h2>
-            <Badge tone="neutral">{payload.accounts.length} 个账号</Badge>
-          </div>
-          <p className="mt-1 text-[12px]" style={{ color: "var(--muted)" }}>
-            本机保存凭据以支持一键切换（不上传、不联网）· 请勿分享账号文件
-          </p>
-        </div>
-      </div>
-
-      {/* 操作工具栏 */}
-      <div
-        className="flex flex-wrap items-center gap-2 rounded-xl border p-2"
-        style={{ borderColor: "var(--border)", background: "var(--panel-2)" }}
-      >
-        <span className="px-1.5 text-[11.5px]" style={{ color: "var(--muted)" }}>
-          捕获当前登录
-        </span>
-        <Button
-          size="sm"
-          onClick={() => captureCurrent("cn")}
-          disabled={busy || !payload.currentUidCn}
-          title={payload.currentUidCn ? "读取当前国内版登录态并存入账号库" : "未检测到国内版登录态"}
-        >
-          国内版
-        </Button>
-        <Button
-          size="sm"
-          onClick={() => captureCurrent("ai")}
-          disabled={busy || !payload.currentUidAi}
-          title={payload.currentUidAi ? "读取当前国际版登录态并存入账号库" : "未检测到国际版登录态"}
-        >
-          国际版
-        </Button>
-        <span className="mx-1 h-4 w-px" style={{ background: "var(--border)" }} />
-        <Button size="sm" variant="soft" onClick={doImport} disabled={busy}>
-          导入账号文件
-        </Button>
-        <Button size="sm" variant="soft" onClick={doExport} disabled={busy}>
-          导出账号文件
-        </Button>
-      </div>
-
-      {/* 账号库文件位置 */}
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[11px]" style={{ color: "var(--muted)" }}>
-        <span>账号库文件</span>
-        <Mono>{payload.accountsFile}</Mono>
-        <span>· 同构 JSON，可直接备份 / 恢复</span>
-      </div>
-
-      {!hasCurrent ? (
-        <Notice tone="warn">
-          未检测到 WorkBuddy 登录态。请先登录 WorkBuddy 后点上方「捕获当前登录」，或导入 / 手动添加 uid。
-        </Notice>
-      ) : null}
-
-      {/* 账号列表 */}
-      <div className="flex max-h-[340px] flex-col gap-1.5 overflow-y-auto pr-1">
-        {payload.accounts.length === 0 ? (
-          <div
-            className="flex flex-col items-center gap-1.5 rounded-xl border border-dashed px-4 py-9 text-center"
-            style={{ borderColor: "var(--border)" }}
-          >
-            <div
-              className="flex h-9 w-9 items-center justify-center rounded-full text-[18px]"
-              style={{ background: "var(--panel-2)", color: "var(--muted)" }}
-            >
-              +
-            </div>
-            <p className="text-[12.5px] font-medium">账号库还是空的</p>
-            <p className="text-[11.5px]" style={{ color: "var(--muted)" }}>
-              点击上方「捕获当前登录」，或导入一份账号文件
-            </p>
-          </div>
-        ) : (
-          payload.accounts.map((a) => {
-            const switching = pendingSwitch?.uid === a.uid;
-            return (
-              <div
-                key={a.uid}
-                className="rounded-xl border px-3 py-2.5 transition-colors"
-                style={{
-                  borderColor: a.isCurrent ? "var(--brand-border)" : "var(--border)",
-                  background: a.isCurrent ? "var(--brand-soft)" : "var(--panel-2)",
-                }}
-              >
-                <div className="flex items-center gap-3">
-                  <Avatar label={a.name} active={a.isCurrent} />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="truncate text-[13px] font-medium">{a.name}</span>
-                      <Badge tone={a.variant === "cn" ? "neutral" : "accent"}>
-                        {a.variant === "cn" ? "国内" : "国际"}
-                      </Badge>
-                      {a.isCurrent ? (
-                        <Badge tone="ok" dot>
-                          当前登录
-                        </Badge>
-                      ) : null}
-                      {!a.hasToken ? <Badge tone="warn">无凭据</Badge> : null}
-                    </div>
-                    <div
-                      className="mt-1 flex items-center gap-1.5 truncate font-mono text-[10.5px]"
-                      style={{ color: "var(--muted)" }}
-                    >
-                      <span className="truncate">{a.uid}</span>
-                      {a.note ? <span className="shrink-0">· {a.note}</span> : null}
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {!a.isCurrent && a.hasToken ? (
-                      <button
-                        type="button"
-                        className="rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition-all disabled:opacity-50"
-                        style={{ background: "var(--brand-soft)", color: "var(--accent)" }}
-                        disabled={busy}
-                        onClick={() => setPendingSwitch(a)}
-                      >
-                        切换到此账号
-                      </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      className="rounded-lg px-2 py-1.5 text-[12px] transition-colors disabled:opacity-50"
-                      style={{ color: "var(--danger)" }}
-                      disabled={busy}
-                      onClick={() => guard(() => api.removeAccount(a.uid))}
-                    >
-                      移除
-                    </button>
-                  </div>
-                </div>
-
-                {switching ? (
-                  <div
-                    className="mt-2.5 flex flex-col gap-2 rounded-lg border p-2.5"
-                    style={{ borderColor: "var(--warn)", background: "var(--warn-soft)" }}
-                  >
-                    <span className="text-[12px] leading-relaxed" style={{ color: "var(--warn)" }}>
-                      切换会关闭并重启 WorkBuddy，并以「{a.name}」身份登录。仅切换登录，不动数据归属（迁移请用下方「切换并迁移」）。
-                    </span>
-                    <div className="flex gap-2">
-                      <Button size="sm" onClick={() => doSwitch(a)} disabled={busy}>
-                        {busy ? "切换中…" : "确认切换"}
-                      </Button>
-                      <Button size="sm" variant="ghost" onClick={() => setPendingSwitch(null)} disabled={busy}>
-                        取消
-                      </Button>
-                    </div>
-                  </div>
-                ) : null}
-              </div>
-            );
-          })
-        )}
-      </div>
-
-      {/* 切换成功回执 */}
-      {switchReport ? (
-        <Notice tone="ok">
-          <div className="flex flex-col gap-1">
-            <span>
-              已切换到「{switchReport.targetName}」
-              {switchReport.launched ? "，WorkBuddy 已重启" : "（请手动启动 WorkBuddy）"}
-            </span>
-            <span className="break-all text-[11px] opacity-80">
-              认证文件备份：{switchReport.authBackup || "（原无登录态文件，未备份）"}
+            <h2 className="text-[14px] font-semibold">我的账号</h2>
+            <Badge tone="neutral">{total} 个</Badge>
+            <span className="hidden text-[11.5px] sm:inline" style={{ color: "var(--muted)" }}>
+              · 凭据仅保存在本机，不会上传
             </span>
           </div>
-        </Notice>
-      ) : null}
-
-      {/* 手动添加 */}
-      <details className="rounded-xl border px-3.5 py-3" style={{ borderColor: "var(--border)" }}>
-        <summary className="cursor-pointer select-none text-[12.5px] font-medium">
-          手动添加账号
-          <span className="ml-1.5 text-[11px] font-normal" style={{ color: "var(--muted)" }}>
-            仅迁移目标，不含凭据
-          </span>
-        </summary>
-        <div className="mt-3 flex flex-col gap-2.5">
-          <Field label="uid" hint="WorkBuddy 账号的 uid（不是昵称）">
-            <input style={inputStyle} value={uid} onChange={(e) => setUid(e.target.value)} placeholder="例如 41fdcf69-..." />
-          </Field>
-          <div className="flex gap-2.5">
-            <Field label="展示名">
-              <input style={inputStyle} value={name} onChange={(e) => setName(e.target.value)} placeholder="可选" />
-            </Field>
-            <Field label="档位">
-              <select style={inputStyle} value={variant} onChange={(e) => setVariant(e.target.value as Variant)}>
-                <option value="cn">国内版</option>
-                <option value="ai">国际版</option>
-              </select>
-            </Field>
-          </div>
-          <Field label="备注">
-            <input style={inputStyle} value={note} onChange={(e) => setNote(e.target.value)} placeholder="可选" />
-          </Field>
-          <div className="flex">
-            <Button size="sm" onClick={addManual} disabled={busy}>
-              添加
+          <div className="flex flex-wrap items-center gap-2">
+            <Button onClick={() => setAddOpen(true)} disabled={busy}>
+              <PlusIcon size={15} />
+              添加账号
+            </Button>
+            <Button variant="soft" size="sm" onClick={() => void doImport()} disabled={busy}>
+              导入
+            </Button>
+            <Button variant="soft" size="sm" onClick={() => void doExport()} disabled={busy}>
+              导出
             </Button>
           </div>
         </div>
-      </details>
 
-      {error ? <Notice tone="danger">{error}</Notice> : null}
-      {hint ? <Notice tone="ok">{hint}</Notice> : null}
-    </Card>
+        {/* 当前登录概览 */}
+        {(cnCurrent || aiCurrent) && (
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px]" style={{ color: "var(--muted)" }}>
+            <span className="inline-flex items-center gap-1.5">
+              国内版当前登录：
+              <span style={{ color: "var(--text)" }}>{cnCurrent ? cnCurrent.name : "未在账号库"}</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              国际版当前登录：
+              <span style={{ color: "var(--text)" }}>{aiCurrent ? aiCurrent.name : "未在账号库"}</span>
+            </span>
+          </div>
+        )}
+
+        {currentMissing ? (
+          <Notice tone="info">
+            检测到本机有已登录的 WorkBuddy 账号尚未加入账号库。点击「添加账号 → 捕获当前登录」即可保存，随后可一键切换。
+          </Notice>
+        ) : null}
+
+        {/* 账号列表 */}
+        {total === 0 ? (
+          <div
+            className="flex flex-col items-center gap-2 rounded-2xl border border-dashed px-4 py-10 text-center"
+            style={{ borderColor: "var(--border)" }}
+          >
+            <div
+              className="flex h-12 w-12 items-center justify-center rounded-2xl text-white"
+              style={{ background: "var(--brand-grad)", opacity: 0.9 }}
+            >
+              <PlusIcon size={22} />
+            </div>
+            <p className="mt-1 text-[13.5px] font-medium">还没有添加账号</p>
+            <p className="text-[12px]" style={{ color: "var(--muted)" }}>
+              扫码登录添加账号，或捕获本机已登录的 WorkBuddy 账号，之后即可一键切换
+            </p>
+            <div className="mt-2 flex gap-2">
+              <Button size="sm" onClick={() => setAddOpen(true)}>
+                添加账号
+              </Button>
+              <Button size="sm" variant="soft" onClick={() => void doImport()} disabled={busy}>
+                导入账号文件
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {payload.accounts.map((a) => {
+              const sourceLabel =
+                a.source === "oauth"
+                  ? "OAuth 登录添加"
+                  : a.hasToken
+                  ? "已保存登录凭据"
+                  : "仅作迁移目标";
+              const rawSubtitle = a.email || a.phone || "";
+              // 手机号脱敏后常与展示名相同，避免重复显示同一串字符
+              const subtitle = rawSubtitle && rawSubtitle !== a.name ? rawSubtitle : sourceLabel;
+              return (
+                <div
+                  key={a.uid}
+                  className="flex items-center gap-3 rounded-2xl border px-3.5 py-3 transition-all"
+                  style={{
+                    borderColor: a.isCurrent ? "var(--brand-border)" : "var(--border)",
+                    background: a.isCurrent ? "var(--brand-soft)" : "var(--panel-2)",
+                  }}
+                >
+                  <button
+                    type="button"
+                    className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                    onClick={() => setDetailUid(a.uid)}
+                    title="查看账号详情"
+                  >
+                    <Avatar label={a.name} size={38} active={a.isCurrent} />
+                    <span className="min-w-0 flex-1">
+                      <span className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-[13.5px] font-medium">{a.name}</span>
+                        <Badge tone={a.variant === "cn" ? "neutral" : "accent"}>
+                          {a.variant === "cn" ? "国内版" : "国际版"}
+                        </Badge>
+                        {a.isCurrent ? (
+                          <Badge tone="ok" dot>
+                            当前登录
+                          </Badge>
+                        ) : null}
+                        {!a.hasToken ? <Badge tone="warn">仅迁移</Badge> : null}
+                      </span>
+                      <span
+                        className="mt-1 flex items-center gap-1.5 truncate text-[11.5px]"
+                        style={{ color: "var(--muted)" }}
+                      >
+                        <span className="truncate">{subtitle}</span>
+                        {a.note ? <span className="shrink-0 truncate">· {a.note}</span> : null}
+                      </span>
+                    </span>
+                  </button>
+
+                  <div className="flex shrink-0 items-center gap-1">
+                    {a.isCurrent ? null : a.hasToken ? (
+                      <Button size="sm" variant="soft" onClick={() => setPendingSwitch(a)} disabled={busy}>
+                        切换
+                      </Button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-[var(--panel)]"
+                      style={{ color: "var(--muted)" }}
+                      title="账号详情"
+                      onClick={() => setDetailUid(a.uid)}
+                    >
+                      <MoreIcon size={17} />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {switchReport ? (
+          <Notice tone="ok">
+            已切换到「{switchReport.name}」
+            {switchReport.launched ? "，WorkBuddy 已重新启动" : "，请手动启动 WorkBuddy"}
+            。原登录态已自动备份。
+          </Notice>
+        ) : null}
+        {error ? <Notice tone="danger">{error}</Notice> : null}
+        {hint ? <Notice tone="ok">{hint}</Notice> : null}
+      </Card>
+
+      {/* 添加账号 */}
+      <AddAccountDialog
+        open={addOpen}
+        onClose={() => setAddOpen(false)}
+        payload={payload}
+        onChanged={onChanged}
+        onNotify={notify}
+      />
+
+      {/* 账号详情 */}
+      <AccountDetailDialog
+        account={detailAccount}
+        onClose={() => setDetailUid(null)}
+        onChanged={onChanged}
+        onNotify={notify}
+      />
+
+      {/* 切换确认 */}
+      <Modal
+        open={!!pendingSwitch}
+        onClose={() => {
+          if (!busy) setPendingSwitch(null);
+        }}
+        title="切换账号"
+        width={420}
+        dismissible={!busy}
+        footer={
+          <>
+            <Button variant="soft" onClick={() => setPendingSwitch(null)} disabled={busy}>
+              取消
+            </Button>
+            <Button onClick={() => pendingSwitch && void doSwitch(pendingSwitch)} disabled={busy}>
+              {busy ? <Spinner size={14} /> : null}
+              {busy ? "正在切换…" : "确认切换"}
+            </Button>
+          </>
+        }
+      >
+        {pendingSwitch ? (
+          <div className="flex flex-col gap-3">
+            <div className="flex items-center gap-3">
+              <Avatar label={pendingSwitch.name} size={40} />
+              <div className="min-w-0">
+                <div className="truncate text-[13.5px] font-medium">{pendingSwitch.name}</div>
+                <div className="text-[11.5px]" style={{ color: "var(--muted)" }}>
+                  {pendingSwitch.variant === "cn" ? "国内版" : "国际版"}
+                  {pendingSwitch.email ? ` · ${pendingSwitch.email}` : ""}
+                </div>
+              </div>
+            </div>
+            <Notice tone="warn">
+              切换会关闭并重启 WorkBuddy，并以「{pendingSwitch.name}」登录。仅切换登录账号，不会改动会话数据的归属。
+            </Notice>
+            <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--muted)" }}>
+              如果还想把当前账号的会话数据一起迁移过去，请使用「切换与迁移」。
+            </p>
+          </div>
+        ) : null}
+      </Modal>
+    </>
   );
 }

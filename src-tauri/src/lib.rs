@@ -6,10 +6,15 @@ mod dedup;
 mod fsutil;
 mod links;
 mod migrate;
+mod net;
+mod oauth;
+mod opener;
 mod paths;
 mod process;
 mod providers;
+mod settings;
 mod switch;
+mod updates;
 
 pub fn run() {
     tauri::Builder::default()
@@ -29,6 +34,14 @@ pub fn run() {
             commands::switch_account,
             commands::migrate_and_switch,
             commands::system_status,
+            commands::oauth_start,
+            commands::oauth_poll,
+            commands::get_settings,
+            commands::update_settings,
+            commands::check_update,
+            commands::open_url,
+            commands::open_app_dir,
+            commands::open_backup_path,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nexum");

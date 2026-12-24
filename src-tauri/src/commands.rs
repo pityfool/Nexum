@@ -3,7 +3,69 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{accounts, migrate, paths, providers, switch};
+use crate::{accounts, migrate, opener, paths, providers, settings, switch, updates};
+
+/// OAuth 登录发起（返回 loginId 与浏览器授权链接）。
+#[tauri::command]
+pub async fn oauth_start(variant: String) -> Result<Value, String> {
+    crate::oauth::oauth_start(variant).await
+}
+
+/// OAuth 轮询（等待扫码/授权完成，完成后自动入库）。
+#[tauri::command]
+pub async fn oauth_poll(login_id: String) -> Value {
+    crate::oauth::oauth_poll(login_id).await
+}
+
+/// 设置与数据目录概况。
+#[tauri::command]
+pub fn get_settings() -> Value {
+    settings::payload()
+}
+
+/// 局部更新设置（主题 / 启动检查更新 / 代理）。
+#[tauri::command]
+pub fn update_settings(patch: Value) -> Result<Value, String> {
+    settings::update(&patch)?;
+    Ok(settings::payload())
+}
+
+/// 检查应用更新（GitHub Releases）。
+#[tauri::command]
+pub async fn check_update() -> Value {
+    updates::check().await
+}
+
+/// 用系统浏览器打开链接。
+#[tauri::command]
+pub fn open_url(url: String) -> Result<(), String> {
+    opener::open_url(&url)
+}
+
+/// 打开应用数据目录（root）或备份目录（backups）。
+#[tauri::command]
+pub fn open_app_dir(target: Option<String>) -> Result<(), String> {
+    let dir = match target.as_deref() {
+        Some("backups") => settings::backups_dir(),
+        _ => accounts::store_dir(),
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    opener::open_dir(&dir)
+}
+
+/// 打开某次迁移的备份目录（只允许备份根目录下的路径）。
+#[tauri::command]
+pub fn open_backup_path(path: String) -> Result<(), String> {
+    let root = settings::backups_dir();
+    let p = std::path::PathBuf::from(path.trim());
+    if !p.starts_with(&root) {
+        return Err("只允许打开备份目录内的路径".to_string());
+    }
+    if !p.exists() {
+        return Err("该备份目录不存在（可能已被清理）".to_string());
+    }
+    opener::open_dir(&p)
+}
 
 /// 可用平台列表（含能力矩阵与状态），供前端侧边栏渲染。
 #[tauri::command]

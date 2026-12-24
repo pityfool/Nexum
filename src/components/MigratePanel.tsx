@@ -6,7 +6,8 @@ import {
   type SwitchReport,
   type Variant,
 } from "@/lib/api";
-import { Avatar, Badge, Button, Card, Field, Notice, StatTile, inputStyle } from "./ui";
+import { Avatar, Badge, Button, Card, Field, Notice, Spinner, StatTile, inputStyle } from "./ui";
+import { ChevronDownIcon, ExternalIcon } from "./icons";
 
 type Step = "pick" | "confirm" | "done";
 
@@ -74,6 +75,7 @@ export function MigratePanel({
   const [report, setReport] = useState<SwitchReport | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [backupOpen, setBackupOpen] = useState(false);
 
   const targetAccount = candidates.find((a) => a.uid === targetUid) || null;
 
@@ -84,6 +86,19 @@ export function MigratePanel({
     setReport(null);
     setError(null);
   }, [variant]);
+
+  async function captureCurrent() {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.captureCurrentAccount(variant);
+      onMigrated();
+    } catch (e) {
+      setError(typeof e === "string" ? e : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function doPreview() {
     if (!targetUid) {
@@ -132,6 +147,7 @@ export function MigratePanel({
         setReport(r);
       }
       setStep("done");
+      setBackupOpen(false);
       onMigrated();
     } catch (e) {
       setError(typeof e === "string" ? e : String(e));
@@ -140,14 +156,27 @@ export function MigratePanel({
     }
   }
 
+  async function openBackup() {
+    if (!report) return;
+    setError(null);
+    try {
+      await api.openBackupPath(report.backup);
+    } catch (e) {
+      setError(typeof e === "string" ? e : String(e));
+    }
+  }
+
+  const targetHasToken = targetAccount?.hasToken ?? false;
+  const confirmOk = !!preview && confirmText.trim() === preview.sourceName;
+
   return (
     <Card className="flex flex-col gap-4">
       {/* 标题 + 步骤条 */}
-      <div className="flex items-start justify-between gap-4">
+      <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
-          <h2 className="text-[15px] font-semibold">一键切换并迁移</h2>
-          <p className="mt-1 text-[12px]" style={{ color: "var(--muted)" }}>
-            把当前登录账号的本地会话「搬家」给目标账号（含按组去重），随后直接切换登录到目标账号并重启 WorkBuddy。
+          <h2 className="whitespace-nowrap text-[14px] font-semibold">一键切换并迁移</h2>
+          <p className="mt-1 text-[12px] leading-relaxed" style={{ color: "var(--muted)" }}>
+            把当前登录账号的本地会话数据转移到目标账号（自动去重），随后切换到目标账号登录并重启 WorkBuddy。
           </p>
         </div>
         <StepBar step={step} />
@@ -155,30 +184,38 @@ export function MigratePanel({
 
       {/* 来源账号 */}
       <div
-        className="flex items-center gap-3 rounded-xl border px-3 py-2.5"
+        className="flex items-center gap-3 rounded-2xl border px-3.5 py-3"
         style={{ borderColor: "var(--border)", background: "var(--panel-2)" }}
       >
-        <Avatar
-          label={currentAccount?.name ?? (currentUid ? currentUid.slice(0, 1) : "?")}
-          active={!!currentUid}
-        />
+        <Avatar label={currentAccount?.name || "?"} active={!!currentAccount} size={38} />
         <div className="min-w-0 flex-1">
-          <div className="text-[10.5px] tracking-wide" style={{ color: "var(--muted)" }}>
+          <div className="text-[11px]" style={{ color: "var(--muted)" }}>
             来源账号（当前登录）
           </div>
-          <div className="mt-0.5 truncate text-[13px] font-medium">
-            {currentAccount?.name ?? (currentUid ? `${currentUid.slice(0, 8)}…` : "未检测到登录态")}
+          <div className="mt-0.5 truncate text-[13.5px] font-medium">
+            {currentAccount
+              ? currentAccount.name
+              : currentUid
+              ? "当前登录账号（尚未加入账号库）"
+              : "未检测到登录状态"}
           </div>
-          {currentUid ? (
-            <div className="mt-0.5 truncate font-mono text-[10.5px]" style={{ color: "var(--muted)" }}>
-              {currentUid}
-            </div>
-          ) : null}
         </div>
         <Badge tone={currentUid ? "ok" : "warn"} dot>
           {variant === "cn" ? "国内版" : "国际版"}
         </Badge>
       </div>
+
+      {currentUid && !currentAccount ? (
+        <Notice tone="warn">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>当前登录的账号还没有保存到账号库，先把 ta 保存进来才能选择迁移目标。</span>
+            <Button size="sm" onClick={() => void captureCurrent()} disabled={busy}>
+              {busy ? <Spinner size={13} /> : null}
+              捕获当前登录
+            </Button>
+          </div>
+        </Notice>
+      ) : null}
 
       {/* 档位 + 目标 */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -188,46 +225,52 @@ export function MigratePanel({
             value={variant}
             onChange={(e) => setVariant(e.target.value as Variant)}
           >
-            <option value="cn">国内版（~/.workbuddy）</option>
-            <option value="ai">国际版（~/.workbuddy-ai）</option>
+            <option value="cn">国内版</option>
+            <option value="ai">国际版</option>
           </select>
         </Field>
 
         <Field label="目标账号">
           <select style={inputStyle} value={targetUid} onChange={(e) => setTargetUid(e.target.value)}>
-            <option value="">— 选择目标账号 —</option>
+            <option value="">选择目标账号</option>
             {candidates.map((a) => (
               <option key={a.uid} value={a.uid}>
-                {a.name}（{a.shortUid}…）{a.hasToken ? "" : " · 无凭据(仅能迁移)"}
+                {a.name}
+                {a.hasToken ? "" : "（仅迁移数据，不含登录凭据）"}
               </option>
             ))}
           </select>
         </Field>
       </div>
-      <p className="-mt-1 text-[11px]" style={{ color: "var(--muted)" }}>
-        迁移后这些数据将归到目标账号名下，并切换登录到该账号。
+      <p className="-mt-1 text-[11.5px]" style={{ color: "var(--muted)" }}>
+        迁移完成后，当前账号的会话数据会归到目标账号名下，并登录到目标账号。
       </p>
 
-      {candidates.length === 0 ? (
+      {candidates.length === 0 && (currentUid ? currentAccount : true) ? (
         <Notice tone="warn">
-          该档位下没有可选目标账号。请先在上方「账号库」捕获或加入至少两个账号。
+          这个档位下还没有其他账号可以作为目标。请先到「账号管理」添加或捕获另一个账号。
         </Notice>
       ) : null}
 
-      {targetAccount && !targetAccount.hasToken ? (
+      {targetAccount && !targetHasToken ? (
         <Notice tone="warn">
-          该目标账号未保存凭据，只能迁移数据、无法自动切换登录。请在切换前先登录该账号并点「捕获当前登录」，或导入含凭据的账号文件。
+          该目标账号未保存登录凭据，因此只能迁移数据，无法自动切换登录。之后可在目标账号登录后捕获当前登录，或导入含凭据的账号文件。
         </Notice>
       ) : null}
 
       {step === "pick" ? (
         <div className="flex flex-wrap items-center gap-2">
-          <Button onClick={doPreview} disabled={busy || !targetUid || !currentUid}>
+          <Button onClick={() => void doPreview()} disabled={busy || !targetUid || !currentAccount}>
+            {busy ? <Spinner size={14} /> : null}
             {busy ? "预检中…" : "预检迁移范围"}
           </Button>
           {!currentUid ? (
             <span className="text-[11.5px]" style={{ color: "var(--muted)" }}>
-              未检测到当前登录态，请先登录 WorkBuddy
+              未检测到当前登录账号，请先登录 WorkBuddy
+            </span>
+          ) : !currentAccount ? (
+            <span className="text-[11.5px]" style={{ color: "var(--muted)" }}>
+              请先捕获当前登录账号
             </span>
           ) : !targetUid ? (
             <span className="text-[11.5px]" style={{ color: "var(--muted)" }}>
@@ -241,37 +284,31 @@ export function MigratePanel({
       {step !== "pick" && preview ? (
         <div className="flex flex-col gap-3">
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-            <StatTile label="来源本地会话" value={preview.sessions.localActive} />
+            <StatTile label="当前账号会话" value={preview.sessions.localActive} />
             <StatTile label="目标已有会话" value={preview.sessions.targetLocalActive} />
             <StatTile label="空间分组" value={preview.spaces} />
-            <StatTile label="映射库记录" value={preview.edgeMappingRows} />
+            <StatTile label="关联记录" value={preview.edgeMappingRows} />
           </div>
 
           {preview.dedup.hideCount > 0 ? (
             <Notice tone="warn">
               <div className="flex flex-col gap-1">
                 <span className="font-medium">
-                  检测到 {preview.dedup.groups} 组重复会话，将隐藏 {preview.dedup.hideCount} 条旧副本
+                  发现 {preview.dedup.groups} 组重复会话，将隐藏 {preview.dedup.hideCount} 条旧副本
                 </span>
                 <span>
-                  合并后 {preview.dedup.unionActive} 条会话中，有 {preview.dedup.hideCount} 条是同一逻辑会话的旧副本。
-                  将按关联组只保留最新一份，隐藏其余 {preview.dedup.hideCount} 条（可恢复），最终约{" "}
-                  {preview.dedup.estimatedVisible} 条可见，避免侧栏大量同名重复。
+                  同一段会话在两边都有记录时，只保留最新的一份，其余 {preview.dedup.hideCount} 条会自动隐藏（可恢复）。
+                  迁移后大约可见 {preview.dedup.estimatedVisible} 条会话，避免列表里出现大量重复。
                 </span>
               </div>
             </Notice>
           ) : (
-            <Notice tone="info">未检测到重复会话，迁移后会话数不会额外膨胀。</Notice>
+            <Notice tone="info">未发现重复会话，迁移后会话列表不会出现重复。</Notice>
           )}
 
           {preview.sessions.cloud > 0 ? (
             <Notice tone="warn">
-              另有 {preview.sessions.cloud} 条云端会话（transport=cloud）归属在服务端，不会被迁移，会原地保留在来源账号。
-            </Notice>
-          ) : null}
-          {preview.linkMembers > 0 ? (
-            <Notice tone="info">
-              该账号在关联组中有 {preview.linkMembers} 个成员记录，迁移后会一并处理（避免悬空）。
+              另有 {preview.sessions.cloud} 条云端会话归属在服务端，不会被迁移，会继续留在当前账号。
             </Notice>
           ) : null}
         </div>
@@ -283,37 +320,38 @@ export function MigratePanel({
           <Notice tone="danger">
             <div className="flex flex-col gap-1">
               <span className="font-semibold">
-                此操作会关闭 WorkBuddy、改写数据库并切换登录账号，无法一键撤回（会自动做整库 + 登录态备份）。
+                此操作会关闭 WorkBuddy、改写本地数据并切换登录账号，执行前会自动备份原数据。
               </span>
               <span>
-                来源账号 {preview.sourceShort}… 的 {preview.sessions.localActive} 条本地会话与 {preview.spaces}{" "}
-                个空间分组将归到 {preview.targetName}。
+                当前账号「{preview.sourceName}」的 {preview.sessions.localActive} 条本地会话与 {preview.spaces}{" "}
+                个空间分组将归到「{preview.targetName}」。
                 {preview.dedup.hideCount > 0
-                  ? `其中 ${preview.dedup.hideCount} 条重复副本会被隐藏（同组保留最新版，可恢复）。`
+                  ? `其中 ${preview.dedup.hideCount} 条重复副本会被隐藏。`
                   : ""}
-                {targetAccount && !targetAccount.hasToken
-                  ? "（目标账号无凭据：本次只迁移数据、不会切换登录。）"
+                {targetAccount && !targetHasToken
+                  ? "目标账号没有登录凭据，本次只迁移数据，不会切换登录。"
                   : "随后自动切换到目标账号登录并重启 WorkBuddy。"}
               </span>
             </div>
           </Notice>
-          <Field label={`输入来源账号 uid 前 8 位以确认：${preview.sourceShort}`} hint="防止选错账号">
+          <Field
+            label={`输入当前账号名称「${preview.sourceName}」以确认`}
+            hint="防止选错账号，请输入上方显示的名称"
+          >
             <input
               style={inputStyle}
               value={confirmText}
               onChange={(e) => setConfirmText(e.target.value)}
-              placeholder={preview.sourceShort}
+              placeholder={preview.sourceName}
+              autoComplete="off"
             />
           </Field>
           <div className="flex flex-wrap gap-2">
-            <Button
-              variant="danger"
-              onClick={doRun}
-              disabled={busy || confirmText.trim() !== preview.sourceShort}
-            >
+            <Button variant="danger" onClick={() => void doRun()} disabled={busy || !confirmOk}>
+              {busy ? <Spinner size={14} /> : null}
               {busy
                 ? "处理中…"
-                : targetAccount && !targetAccount.hasToken
+                : targetAccount && !targetHasToken
                 ? "确认迁移（不切换登录）"
                 : "确认切换并迁移"}
             </Button>
@@ -328,29 +366,51 @@ export function MigratePanel({
       {step === "done" && report ? (
         <div className="flex flex-col gap-3">
           <Notice tone="ok">
-            已迁移并切换到「{report.targetName}」
-            {report.launched ? "，WorkBuddy 已重启" : "（请手动启动 WorkBuddy）"}
+            已完成{report.migration ? "迁移并" : ""}切换到「{report.targetName}」
+            {report.launched ? "，WorkBuddy 已重新启动" : "，请手动启动 WorkBuddy"}
           </Notice>
           {report.migration ? (
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
               <StatTile label="已迁移会话" value={report.migration.sessionsMoved} />
               <StatTile label="隐藏重复副本" value={report.migration.dedupHidden} />
               <StatTile label="已迁移空间" value={report.migration.spacesMoved} />
-              <StatTile label="映射库更新" value={report.migration.edgeMappingMoved} />
+              <StatTile label="关联记录更新" value={report.migration.edgeMappingMoved} />
             </div>
-          ) : (
-            <p className="text-[12px]" style={{ color: "var(--muted)" }}>
-              本次未迁移数据（目标账号无凭据，已仅切换登录或跳过迁移）。
-            </p>
-          )}
+          ) : null}
           <div
-            className="rounded-xl border px-3 py-2.5"
+            className="rounded-xl border px-3.5 py-3"
             style={{ borderColor: "var(--border)", background: "var(--panel-2)" }}
           >
-            <div className="text-[11px]" style={{ color: "var(--muted)" }}>
-              备份位置（整库 + 登录态 + 报告）
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[12px]">
+                <span className="font-medium">已自动备份</span>
+                <span className="ml-1.5" style={{ color: "var(--muted)" }}>
+                  如果出现异常，可从备份恢复
+                </span>
+              </div>
+              <div className="flex gap-2">
+                <Button size="sm" variant="soft" onClick={() => void openBackup()}>
+                  <ExternalIcon size={13} />
+                  打开备份目录
+                </Button>
+              </div>
             </div>
-            <div className="mt-1 break-all font-mono text-[11px]">{report.backup}</div>
+            <button
+              type="button"
+              className="mt-2 inline-flex items-center gap-1 text-[11px]"
+              style={{ color: "var(--muted)" }}
+              onClick={() => setBackupOpen((v) => !v)}
+            >
+              <span className={backupOpen ? "rotate-180 transition-transform" : "transition-transform"}>
+                <ChevronDownIcon size={13} />
+              </span>
+              {backupOpen ? "收起备份位置" : "查看备份位置"}
+            </button>
+            {backupOpen ? (
+              <div className="mt-1.5 break-all font-mono text-[10.5px]" style={{ color: "var(--muted)" }}>
+                {report.backup}
+              </div>
+            ) : null}
           </div>
           <div className="flex">
             <Button variant="soft" size="sm" onClick={() => setStep("pick")}>

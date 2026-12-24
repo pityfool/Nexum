@@ -391,8 +391,8 @@ pub fn run(target_uid: &str, variant: &str, confirm_uid: &str) -> Result<Value, 
     if source_uid == target_uid {
         return Err("目标账号已是当前登录账号，无需迁移".to_string());
     }
-    if confirm_uid.trim() != short(&source_uid) {
-        return Err("确认信息不匹配（应输入来源账号 uid 前 8 位），已取消迁移".to_string());
+    if !crate::accounts::confirm_matches(&source_uid, confirm_uid) {
+        return Err("确认信息不匹配（请输入来源账号名称，或 uid 前 8 位），已取消迁移".to_string());
     }
 
     let was_running = process::is_running(v);

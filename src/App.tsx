@@ -3,21 +3,50 @@ import {
   api,
   type AccountsPayload,
   type PlatformInfo,
-  type SystemStatus,
+  type SettingsPayload,
+  type Theme,
+  type UpdateInfo,
 } from "@/lib/api";
 import { AccountsPanel } from "@/components/AccountsPanel";
 import { MigratePanel } from "@/components/MigratePanel";
 import { PlatformSoon } from "@/components/PlatformSoon";
-import { Badge, Mono, Notice, StatTile } from "@/components/ui";
+import { SettingsPage } from "@/components/SettingsPage";
+import { UpdatesPage } from "@/components/UpdatesPage";
+import { Badge, Notice } from "@/components/ui";
 import { LogoMark, PlatformGlyph } from "@/components/brand";
+import {
+  DownloadIcon,
+  SettingsIcon,
+  SparklesIcon,
+  SwapIcon,
+  UsersIcon,
+} from "@/components/icons";
 
-const APP_VERSION = "0.2.0";
+type Page = "accounts" | "migrate" | "overview" | "settings" | "updates";
+
+const PAGE_META: Record<Page, { title: string; desc: string }> = {
+  accounts: { title: "账号管理", desc: "管理你的账号：OAuth 扫码添加、导入导出，或一键切换登录" },
+  migrate: { title: "切换与迁移", desc: "把当前账号的会话数据迁移给目标账号，并直接切换登录" },
+  overview: { title: "平台介绍", desc: "该平台的能力规划与接入进度" },
+  settings: { title: "设置", desc: "外观、更新与数据目录" },
+  updates: { title: "应用更新", desc: "检查 Nexum 新版本并获取安装包" },
+};
+
+function applyTheme(theme: Theme) {
+  const root = document.documentElement;
+  if (theme === "system") root.removeAttribute("data-theme");
+  else root.setAttribute("data-theme", theme);
+}
 
 export default function App() {
   const [platforms, setPlatforms] = useState<PlatformInfo[]>([]);
   const [activeId, setActiveId] = useState<string>("workbuddy");
+  const [page, setPage] = useState<Page>("accounts");
   const [payload, setPayload] = useState<AccountsPayload | null>(null);
-  const [status, setStatus] = useState<SystemStatus | null>(null);
+  const [status, setStatus] = useState<Awaited<ReturnType<typeof api.systemStatus>> | null>(null);
+  const [settings, setSettings] = useState<SettingsPayload | null>(null);
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   async function refresh() {
@@ -31,156 +60,234 @@ export default function App() {
     }
   }
 
+  async function runCheckUpdate(silent = false) {
+    setCheckingUpdate(true);
+    try {
+      const r = await api.checkUpdate();
+      setUpdate(r);
+      if (!silent && !r.ok) setError(r.error || "检查更新失败");
+      else if (!silent) setError(null);
+    } catch (e) {
+      if (!silent) setError(typeof e === "string" ? e : String(e));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
+
   useEffect(() => {
-    refresh();
+    void refresh();
     api
       .platformsList()
       .then((r) => setPlatforms(r.platforms))
       .catch(() => {});
+    api
+      .getSettings()
+      .then((s) => {
+        setSettings(s);
+        applyTheme(s.theme);
+        if (s.checkUpdatesOnStart) void runCheckUpdate(true);
+      })
+      .catch((e) => setError(typeof e === "string" ? e : String(e)));
   }, []);
 
-  const active = useMemo(
-    () => platforms.find((p) => p.id === activeId) || null,
-    [platforms, activeId]
-  );
+  async function changeSettings(
+    patch: Partial<Pick<SettingsPayload, "theme" | "checkUpdatesOnStart" | "proxy">>
+  ) {
+    try {
+      const next = await api.updateSettings(patch);
+      setSettings(next);
+      applyTheme(next.theme);
+      setError(null);
+      return next;
+    } catch (e) {
+      setError(typeof e === "string" ? e : String(e));
+      return settings;
+    }
+  }
 
-  const supportedCount = platforms.filter((p) => p.supported).length;
-  const plannedCount = platforms.filter((p) => !p.supported).length;
+  const active = useMemo(() => platforms.find((p) => p.id === activeId) || null, [platforms, activeId]);
+
+  function selectPlatform(p: PlatformInfo) {
+    setActiveId(p.id);
+    setPage(p.supported ? "accounts" : "overview");
+  }
+
+  const updateReady = !!(update?.ok && update.hasUpdate);
+  const meta = PAGE_META[page];
+  const showStatus = page === "accounts" || page === "migrate";
 
   return (
     <div className="flex h-full w-full">
-      {/* ================= 侧边栏 ================= */}
+      {/* ================= 一级侧栏：应用（平台）切换 ================= */}
       <aside
-        className="relative flex w-[236px] shrink-0 flex-col border-r"
-        style={{ borderColor: "var(--border)", background: "var(--panel)" }}
+        className="relative z-10 flex w-[92px] shrink-0 flex-col items-center gap-1 border-r px-2 pb-4 pt-5"
+        style={{ background: "var(--panel-2)", borderColor: "var(--border)" }}
       >
-        <div className="pointer-events-none absolute inset-x-0 top-0 h-40 brand-grid opacity-50" />
-
-        {/* 品牌 */}
-        <div className="relative flex items-center gap-2.5 px-4 pb-4 pt-5">
+        <div className="mb-4" title="Nexum · AI Agent Control">
           <LogoMark size={30} />
-          <div className="leading-none">
-            <div className="brand-text text-[17px] font-semibold tracking-tight">Nexum</div>
-            <div className="mt-1 text-[9.5px] tracking-[0.18em]" style={{ color: "var(--muted)" }}>
-              AI AGENT CONTROL
-            </div>
-          </div>
         </div>
-
-        {/* 平台导航 */}
-        <div className="relative px-3">
-          <div
-            className="px-2 pb-1.5 text-[10px] font-medium uppercase tracking-[0.16em]"
-            style={{ color: "var(--muted)" }}
-          >
-            平台 · Platforms
-          </div>
-          <nav className="flex flex-col gap-1">
-            {platforms.length === 0 ? (
-              <div className="px-2 py-1 text-[12px]" style={{ color: "var(--muted)" }}>
-                加载平台列表…
-              </div>
-            ) : (
-              platforms.map((p) => {
-                const on = p.id === activeId;
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => setActiveId(p.id)}
-                    title={p.tagline}
-                    className="group relative flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-all"
-                    style={{
-                      background: on ? "var(--brand-soft)" : "transparent",
-                      border: `1px solid ${on ? "var(--brand-border)" : "transparent"}`,
-                    }}
-                  >
-                    <PlatformGlyph id={p.id} name={p.name} size={28} active={on} />
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[13px] font-medium">{p.name}</span>
-                      <span className="block truncate text-[10.5px]" style={{ color: "var(--muted)" }}>
-                        {p.supported ? "已支持" : "规划中"}
-                      </span>
-                    </span>
-                    <span
-                      className="h-1.5 w-1.5 shrink-0 rounded-full"
-                      style={{ background: p.supported ? "var(--ok)" : "var(--border)" }}
-                    />
-                  </button>
-                );
-              })
-            )}
-          </nav>
+        <div
+          className="mb-1.5 text-[9px] font-medium uppercase tracking-[0.18em]"
+          style={{ color: "var(--muted)" }}
+        >
+          应用
         </div>
-
-        {/* 底部信息 */}
-        <div className="mt-auto p-3">
-          <div
-            className="rounded-xl border p-3"
-            style={{ borderColor: "var(--border)", background: "var(--panel-2)" }}
-          >
-            <div className="flex items-center gap-1.5">
-              <LogoMark size={14} />
-              <span className="text-[11.5px] font-semibold">Nexum</span>
-              <span
-                className="ml-auto rounded-md px-1.5 py-0.5 font-mono text-[10px]"
+        <nav className="flex w-full flex-col items-center gap-1.5">
+          {platforms.map((p) => {
+            const on = p.id === activeId;
+            return (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => selectPlatform(p)}
+                title={p.name + (p.supported ? "" : "（规划中）")}
+                className="flex w-full flex-col items-center gap-1 rounded-2xl px-1 py-2 transition-all"
                 style={{
-                  background: "var(--panel)",
-                  border: "1px solid var(--border)",
-                  color: "var(--muted)",
+                  background: on ? "var(--panel)" : "transparent",
+                  border: `1px solid ${on ? "var(--brand-border)" : "transparent"}`,
+                  boxShadow: on ? "var(--shadow-sm)" : "none",
                 }}
               >
-                v{APP_VERSION}
-              </span>
+                <PlatformGlyph id={p.id} name={p.name} size={32} active={on} />
+                <span
+                  className="w-full text-center text-[10px] leading-[1.15]"
+                  style={{ color: on ? "var(--text)" : "var(--muted)", fontWeight: on ? 600 : 400 }}
+                >
+                  {p.name}
+                </span>
+              </button>
+            );
+          })}
+        </nav>
+      </aside>
+
+      {/* ================= 二级侧栏：当前应用的导航 ================= */}
+      <aside
+        className="relative flex w-[212px] shrink-0 flex-col border-r"
+        style={{ background: "var(--panel)", borderColor: "var(--border)" }}
+      >
+        <div className="pointer-events-none absolute inset-x-0 top-0 h-32 brand-grid opacity-40" />
+        {/* 当前应用 */}
+        <div className="relative flex items-center gap-2.5 px-4 pb-4 pt-5">
+          {active ? (
+            <PlatformGlyph id={active.id} name={active.name} size={36} active />
+          ) : (
+            <LogoMark size={32} />
+          )}
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <span className="truncate text-[14px] font-semibold">{active ? active.name : "Nexum"}</span>
+              {active && !active.supported ? <Badge tone="warn">规划</Badge> : null}
             </div>
-            <p className="mt-2 text-[10.5px] leading-relaxed" style={{ color: "var(--muted)" }}>
-              多智能体平台 · 账号与会话管理面板
-            </p>
-            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-              <Badge tone="ok" dot>
-                {supportedCount} 已支持
-              </Badge>
-              <Badge tone="neutral" dot>
-                {plannedCount} 规划中
-              </Badge>
+            <div className="mt-0.5 truncate text-[11px]" style={{ color: "var(--muted)" }}>
+              {active ? active.tagline : "多智能体管理面板"}
             </div>
           </div>
+        </div>
+
+        <div className="mx-4 h-px" style={{ background: "var(--border)" }} />
+
+        <nav className="flex flex-1 flex-col gap-5 overflow-y-auto px-3 py-4">
+          {/* 平台功能 */}
+          <div className="flex flex-col gap-1">
+            <div
+              className="px-2.5 pb-1 text-[10px] font-medium uppercase tracking-[0.14em]"
+              style={{ color: "var(--muted)" }}
+            >
+              {active ? active.name : "平台"}
+            </div>
+            {active?.supported ? (
+              <>
+                <NavItem
+                  icon={<UsersIcon size={17} />}
+                  label="账号管理"
+                  active={page === "accounts"}
+                  onClick={() => setPage("accounts")}
+                />
+                <NavItem
+                  icon={<SwapIcon size={17} />}
+                  label="切换与迁移"
+                  active={page === "migrate"}
+                  onClick={() => setPage("migrate")}
+                />
+              </>
+            ) : (
+              <NavItem
+                icon={<SparklesIcon size={17} />}
+                label="平台介绍"
+                active={page === "overview"}
+                onClick={() => setPage("overview")}
+              />
+            )}
+          </div>
+
+          {/* 全局功能 */}
+          <div className="flex flex-col gap-1">
+            <div
+              className="px-2.5 pb-1 text-[10px] font-medium uppercase tracking-[0.14em]"
+              style={{ color: "var(--muted)" }}
+            >
+              应用
+            </div>
+            <NavItem
+              icon={<SettingsIcon size={17} />}
+              label="设置"
+              active={page === "settings"}
+              onClick={() => setPage("settings")}
+            />
+            <NavItem
+              icon={<DownloadIcon size={17} />}
+              label="应用更新"
+              active={page === "updates"}
+              onClick={() => setPage("updates")}
+              badge={updateReady ? <Badge tone="accent">新版本</Badge> : null}
+            />
+          </div>
+        </nav>
+
+        {/* 底部版本信息 */}
+        <div className="p-3">
+          <button
+            type="button"
+            onClick={() => setPage("updates")}
+            className="flex w-full items-center gap-2 rounded-xl border px-2.5 py-2.5 text-left transition-all hover:shadow-sm"
+            style={{ borderColor: "var(--border)", background: "var(--panel-2)" }}
+            title="查看应用更新"
+          >
+            <LogoMark size={16} />
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-[11.5px] font-semibold">
+                Nexum {settings ? `v${settings.appVersion}` : ""}
+              </span>
+              <span className="block truncate text-[10px]" style={{ color: "var(--muted)" }}>
+                {updateReady
+                  ? `发现新版本 v${update?.latest}`
+                  : checkingUpdate
+                  ? "正在检查更新…"
+                  : "已是最新版本"}
+              </span>
+            </span>
+            {updateReady ? (
+              <span
+                className="h-2 w-2 shrink-0 rounded-full"
+                style={{ background: "var(--brand-1)" }}
+              />
+            ) : null}
+          </button>
         </div>
       </aside>
 
-      {/* ================= 主区 ================= */}
+      {/* ================= 主内容区 ================= */}
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <header
-          className="sticky top-0 z-10 flex items-center justify-between gap-4 border-b px-6 py-3 backdrop-blur"
-          style={{
-            borderColor: "var(--border)",
-            background: "color-mix(in srgb, var(--bg) 76%, transparent)",
-          }}
-        >
-          <div className="flex min-w-0 items-center gap-3">
-            {active ? (
-              <PlatformGlyph id={active.id} name={active.name} size={34} active />
-            ) : (
-              <LogoMark size={30} />
-            )}
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h1 className="truncate text-[15px] font-semibold">
-                  {active ? active.name : "Nexum"}
-                </h1>
-                {active ? (
-                  <Badge tone={active.supported ? "ok" : "warn"}>
-                    {active.supported ? "已支持" : "规划中"}
-                  </Badge>
-                ) : null}
-              </div>
-              <p className="mt-0.5 truncate text-[12px]" style={{ color: "var(--muted)" }}>
-                {active ? active.tagline : "AI 智能体平台 · 账号与会话管理"}
-              </p>
-            </div>
+        <header className="flex items-center justify-between gap-4 px-7 pb-4 pt-5">
+          <div className="min-w-0">
+            <h1 className="truncate text-[19px] font-semibold tracking-tight">{meta.title}</h1>
+            <p className="mt-0.5 truncate text-[12.5px]" style={{ color: "var(--muted)" }}>
+              {page === "overview" && active ? active.tagline : meta.desc}
+            </p>
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            {status ? (
+            {showStatus && status ? (
               <>
                 <Badge tone={status.cn.hasDb ? "ok" : "neutral"} dot>
                   国内版 {status.cn.hasDb ? "已就绪" : "未发现"}
@@ -193,37 +300,45 @@ export default function App() {
           </div>
         </header>
 
-        <div className="flex-1 overflow-auto px-6 py-5">
-          <div className="mx-auto flex w-full max-w-4xl flex-col gap-4">
-            {error ? <Notice tone="danger">加载失败：{error}</Notice> : null}
+        <div className="flex-1 overflow-auto px-7 pb-7">
+          <div className="mx-auto flex w-full max-w-[860px] flex-col gap-4">
+            {error ? <Notice tone="danger">{error}</Notice> : null}
 
-            {active && active.supported ? (
-              <>
-                {payload ? <Overview payload={payload} /> : null}
-                {status ? (
-                  <div
-                    className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px]"
-                    style={{ color: "var(--muted)" }}
-                  >
-                    <span>
-                      国内版数据根 <Mono>{status.cn.dataRoot}</Mono>
-                    </span>
-                    <span>
-                      国际版数据根 <Mono>{status.ai.dataRoot}</Mono>
-                    </span>
-                  </div>
-                ) : null}
-                {payload ? <AccountsPanel payload={payload} onChanged={setPayload} /> : null}
-                {payload ? <MigratePanel payload={payload} onMigrated={refresh} /> : null}
-              </>
-            ) : active ? (
+            {page === "accounts" && active?.supported && payload ? (
+              <AccountsPanel payload={payload} onChanged={setPayload} />
+            ) : null}
+
+            {page === "migrate" && active?.supported && payload ? (
+              <MigratePanel payload={payload} onMigrated={refresh} />
+            ) : null}
+
+            {page === "overview" && active && !active.supported ? (
               <PlatformSoon platform={active} />
             ) : null}
 
-            <footer className="pb-2 text-[11px] leading-relaxed" style={{ color: "var(--muted)" }}>
-              切换与迁移会改写本地登录态与数据库，执行前自动整库备份到 ~/.nexum/backups/。
-              建议在 WorkBuddy 未保存内容时操作。
-            </footer>
+            {page === "settings" && settings ? (
+              <SettingsPage
+                settings={settings}
+                onChange={changeSettings}
+                onOpenUpdates={() => setPage("updates")}
+              />
+            ) : null}
+
+            {page === "updates" && settings ? (
+              <UpdatesPage
+                settings={settings}
+                update={update}
+                checking={checkingUpdate}
+                onCheck={() => void runCheckUpdate(false)}
+                onToggleAuto={(v) => void changeSettings({ checkUpdatesOnStart: v })}
+              />
+            ) : null}
+
+            {page !== "overview" && active?.supported ? (
+              <p className="px-1 pb-1 text-[11px] leading-relaxed" style={{ color: "var(--muted)" }}>
+                切换与迁移会改写本机登录态与数据库，执行前会自动备份；建议在 WorkBuddy 未保存内容时操作。
+              </p>
+            ) : null}
           </div>
         </div>
       </main>
@@ -231,20 +346,33 @@ export default function App() {
   );
 }
 
-/** 概览数据条：账号库规模、可切换数量、两档当前登录。 */
-function Overview({ payload }: { payload: AccountsPayload }) {
-  const total = payload.accounts.length;
-  const switchable = payload.accounts.filter((a) => a.hasToken).length;
-  const cn = payload.accounts.find((a) => a.uid === payload.currentUidCn);
-  const ai = payload.accounts.find((a) => a.uid === payload.currentUidAi);
-  const label = (acc: AccountsPayload["accounts"][number] | undefined, uid: string | null) =>
-    acc ? acc.name : uid ? `${uid.slice(0, 8)}…` : "未登录";
+function NavItem({
+  icon,
+  label,
+  active,
+  badge,
+  onClick,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  active: boolean;
+  badge?: React.ReactNode;
+  onClick: () => void;
+}) {
   return (
-    <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-      <StatTile label="账号库" value={total} hint="个账号" />
-      <StatTile label="可一键切换" value={switchable} hint="含凭据" />
-      <StatTile label="当前登录 · 国内版" value={label(cn, payload.currentUidCn)} />
-      <StatTile label="当前登录 · 国际版" value={label(ai, payload.currentUidAi)} />
-    </div>
+    <button
+      type="button"
+      onClick={onClick}
+      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition-all hover:bg-[var(--panel-2)]"
+      style={
+        active
+          ? { background: "var(--brand-soft)", color: "var(--accent)", border: "1px solid var(--brand-border)" }
+          : { color: "var(--text)", border: "1px solid transparent" }
+      }
+    >
+      <span style={{ color: active ? "var(--accent)" : "var(--muted)" }}>{icon}</span>
+      <span className="flex-1 font-medium">{label}</span>
+      {badge}
+    </button>
   );
 }

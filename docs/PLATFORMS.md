@@ -18,6 +18,7 @@ Nexum 定位为「多智能体平台 · 账号与会话管理面板」。当前�
   ├─ paths.rs       数据根 / 登录态路径解析（按平台扩展）
   ├─ auth_file.rs   登录态读写（按平台协议实现）
   ├─ accounts.rs    账号库（通用：按 variant 分档）
+  ├─ oauth.rs       OAuth 扫码登录（按平台登录协议实现）
   ├─ switch.rs      一键切换 / 切换并迁移（通用流程）
   ├─ migrate.rs     迁移执行（按平台数据模型实现）
   └─ dedup.rs       按关联组去重（通用策略）

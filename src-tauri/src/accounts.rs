@@ -142,9 +142,15 @@ pub fn list_payload() -> Value {
                 "name": display_name(acc),
                 "variant": v.as_str(),
                 "note": str_field(acc, "note").unwrap_or_default(),
+                "email": str_field(acc, "email").unwrap_or_default(),
+                "phone": str_field(acc, "phoneNumber")
+                    .or_else(|| str_field(acc, "phone"))
+                    .unwrap_or_default(),
+                "source": str_field(acc, "source").unwrap_or_default(),
                 "isCurrent": is_current,
                 "shortUid": short(&uid),
                 "hasToken": has_token(acc),
+                "createdAt": acc.get("createdAt").and_then(Value::as_i64),
             }))
         })
         .collect();
@@ -187,6 +193,44 @@ pub fn capture_current(variant: &str) -> Result<Value, String> {
     }
     save_vec(&list)?;
     Ok(list_payload())
+}
+
+/// 保存 OAuth 扫码登录采集到的账号记录：按 uid upsert，保留原有 id / note / createdAt。
+pub fn save_collected(collected: Value) -> Result<Value, String> {
+    let uid = uid_of(&collected).ok_or_else(|| "采集结果缺少 uid".to_string())?;
+    let mut list = load_vec();
+    if let Some(idx) = list
+        .iter()
+        .position(|a| uid_of(a).as_deref() == Some(uid.as_str()))
+    {
+        let keep_id = list[idx].get("id").cloned();
+        let keep_note = list[idx].get("note").cloned();
+        let keep_created = list[idx].get("createdAt").cloned();
+        let mut merged = collected;
+        if let Some(id) = keep_id {
+            merged["id"] = id;
+        }
+        if let Some(note) = keep_note {
+            merged["note"] = note;
+        }
+        if let Some(created) = keep_created {
+            merged["createdAt"] = created;
+        }
+        list[idx] = merged;
+    } else {
+        list.push(collected);
+    }
+    save_vec(&list)?;
+    Ok(list_payload())
+}
+
+/// 迁移确认文案校验：接受来源账号展示名或 uid 前 8 位（两者之一即可）。
+pub fn confirm_matches(uid: &str, input: &str) -> bool {
+    let input = input.trim();
+    if input.is_empty() {
+        return false;
+    }
+    input == short(uid) || input == name_for_uid(uid)
 }
 
 /// 手动添加账号（无凭据，仅作迁移目标 / 占位，不能用于切换）。

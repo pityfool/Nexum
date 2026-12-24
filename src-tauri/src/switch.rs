@@ -102,8 +102,8 @@ fn run_inner(
         let source = source_uid
             .clone()
             .ok_or_else(|| "未读取到 WorkBuddy 当前登录账号，无法确定迁移来源".to_string())?;
-        if confirm_uid.trim() != short(&source) {
-            return Err("确认信息不匹配（应输入来源账号 uid 前 8 位），已取消".to_string());
+        if !accounts::confirm_matches(&source, confirm_uid) {
+            return Err("确认信息不匹配（请输入来源账号名称，或 uid 前 8 位），已取消".to_string());
         }
         if source == target_uid {
             return Err("目标账号就是当前登录账号，无需迁移".to_string());

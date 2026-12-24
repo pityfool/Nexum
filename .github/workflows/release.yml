@@ -5,24 +5,22 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "发布标签（如 v0.2.1，必须是已存在或新建的版本号）"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   build:
-    name: Build desktop installers
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: windows-latest
-            args: ""
-          # 如需 macOS / Linux 安装包，取消下面注释（WorkBuddy 平台适配以 Windows 为准）
-          # - platform: macos-latest
-          #   args: "--target universal-apple-darwin"
-          # - platform: ubuntu-22.04
-          #   args: ""
-    runs-on: ${{ matrix.platform }}
+    name: Build & publish desktop installers
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
 
@@ -37,22 +35,71 @@ jobs:
         with:
           workspaces: src-tauri
 
-      - name: Install Linux deps
-        if: matrix.platform == 'ubuntu-22.04'
+      - name: Resolve release tag
+        id: tag
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "::error::缺少发布标签（tag），请填写如 v0.2.1"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
-      - run: npm ci
+      - name: Install dependencies
+        run: npm ci
 
-      - name: Build & publish installers
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build frontend asset (needed by tauri::generate_context!)
+        run: npm run build:desktop
+
+      - name: Rust tests
+        working-directory: src-tauri
+        run: cargo test --all-features
+
+      - name: Extract release notes from CHANGELOG
+        id: notes
+        shell: bash
+        run: |
+          VER="${{ steps.tag.outputs.version }}"
+          awk -v v="$VER" '
+            /^## \[/ { in_sec = (index($0, "[" v "]") > 0) }
+            in_sec { print }
+          ' CHANGELOG.md > release-notes.md || true
+          {
+            echo "body<<EOF"
+            if [ -s release-notes.md ]; then
+              cat release-notes.md
+            else
+              echo "## Nexum ${{ steps.tag.outputs.tag }}"
+              echo ""
+              echo "常规维护与修复版本。"
+            fi
+            echo ""
+            echo "---"
+            echo ""
+            echo "**安装说明**：下载下方 Assets 中的 Windows 安装包（\`*-setup.exe\` 或 \`.msi\`）安装即可；"
+            echo "完整变更记录见 [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/master/CHANGELOG.md)。"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build & publish release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "Nexum ${{ github.ref_name }}"
-          releaseBody: "见 CHANGELOG.md。"
-          releaseDraft: true
+          tagName: ${{ steps.tag.outputs.tag }}
+          releaseName: "Nexum ${{ steps.tag.outputs.tag }}"
+          releaseBody: ${{ steps.notes.outputs.body }}
+          # 正式发布（非 draft）：应用的「检查更新」读取 GitHub /releases/latest，
+          # draft / prerelease 不会被返回，所以这里直接发布。
+          releaseDraft: false
           prerelease: false
-          args: ${{ matrix.args }}
+          args: ""

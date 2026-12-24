@@ -1,15 +1,20 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type Variant = "cn" | "ai";
+export type Theme = "system" | "light" | "dark";
 
 export interface AccountItem {
   uid: string;
   name: string;
   variant: Variant;
   note: string;
+  email: string;
+  phone: string;
+  source: string;
   isCurrent: boolean;
   shortUid: string;
   hasToken: boolean;
+  createdAt?: number | null;
 }
 
 export interface AccountsPayload {
@@ -17,6 +22,19 @@ export interface AccountsPayload {
   currentUidCn: string | null;
   currentUidAi: string | null;
   accountsFile: string;
+}
+
+export interface OAuthStart {
+  loginId: string;
+  verificationUri: string;
+  expiresIn: number;
+}
+
+export interface OAuthPoll {
+  done: boolean;
+  result?: { uid: string; name: string; variant: Variant };
+  error?: string;
+  payload?: AccountsPayload;
 }
 
 export interface MigrationPreview {
@@ -109,6 +127,44 @@ export interface PlatformsPayload {
   platforms: PlatformInfo[];
 }
 
+export interface SettingsPayload {
+  theme: Theme;
+  checkUpdatesOnStart: boolean;
+  proxy: string;
+  appVersion: string;
+  repoUrl: string;
+  license: string;
+  dataDir: string;
+  accountsFile: string;
+  backupsDir: string;
+  backupCount: number;
+  backupBytes: number;
+}
+
+export interface UpdateAsset {
+  name: string;
+  size: number;
+  url: string;
+}
+
+export interface UpdateInfo {
+  ok: boolean;
+  current: string;
+  latest?: string;
+  hasUpdate?: boolean;
+  tag?: string;
+  title?: string;
+  url?: string;
+  notes?: string;
+  publishedAt?: string;
+  prerelease?: boolean;
+  assets?: UpdateAsset[];
+  downloadUrl?: string | null;
+  downloadName?: string | null;
+  checkedAt?: number;
+  error?: string;
+}
+
 export const api = {
   platformsList: () => invoke<PlatformsPayload>("platforms_list"),
   listAccounts: () => invoke<AccountsPayload>("list_accounts"),
@@ -143,4 +199,18 @@ export const api = {
     invoke<SwitchReport>("switch_account", { targetUid, variant }),
   migrateAndSwitch: (targetUid: string, variant: Variant, confirmUid: string) =>
     invoke<SwitchReport>("migrate_and_switch", { targetUid, variant, confirmUid }),
+
+  // OAuth 扫码添加
+  oauthStart: (variant: Variant) => invoke<OAuthStart>("oauth_start", { variant }),
+  oauthPoll: (loginId: string) => invoke<OAuthPoll>("oauth_poll", { loginId }),
+
+  // 设置 / 更新 / 打开外部资源
+  getSettings: () => invoke<SettingsPayload>("get_settings"),
+  updateSettings: (patch: Partial<Pick<SettingsPayload, "theme" | "checkUpdatesOnStart" | "proxy">>) =>
+    invoke<SettingsPayload>("update_settings", { patch }),
+  checkUpdate: () => invoke<UpdateInfo>("check_update"),
+  openUrl: (url: string) => invoke<void>("open_url", { url }),
+  openAppDir: (target?: "root" | "backups") =>
+    invoke<void>("open_app_dir", { target: target ?? "root" }),
+  openBackupPath: (path: string) => invoke<void>("open_backup_path", { path }),
 };
