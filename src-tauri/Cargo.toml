@@ -1,0 +1,33 @@
+[package]
+name = "nexum"
+version = "0.2.0"
+description = "Nexum — 多智能体平台 · 账号与会话管理面板"
+authors = ["Nexum Contributors"]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/your-org/nexum"
+readme = "../README.md"
+
+[lib]
+name = "nexum_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# 默认启用 custom-protocol：让 `cargo build` 产出的 exe 内嵌 ../dist 前端产物、
+# 独立运行；不开启时会去连 devUrl(http://localhost:1430)，未跑 vite 就会「拒绝连接」。
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+dirs = "5"
+# 与 workbuddy-switch 对齐：SQLite 在线备份 API 生成一致快照，不直接复制活动库。
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }

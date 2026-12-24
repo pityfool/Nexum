@@ -1,0 +1,230 @@
+<div align="center">
+
+<img src="./src-tauri/icons/128x128@2x.png" width="96" alt="Nexum" />
+
+# Nexum
+
+**多智能体平台的账号与会话管理面板 · AI Agent Control**
+
+一键切换账号、迁移会话数据、按逻辑会话去重 —— 当前完整支持 **WorkBuddy**，
+并为 **Claude Code / Codex / 等 CLI 与插件平台** 预留统一的操作框架。
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-7c3aed.svg)](./LICENSE)
+[![Tauri](https://img.shields.io/badge/Tauri-2.x-24C8D8.svg)](https://tauri.app)
+[![Rust](https://img.shields.io/badge/Rust-1.7x-b7410e.svg)](https://www.rust-lang.org)
+[![React](https://img.shields.io/badge/React-19-61dafb.svg)](https://react.dev)
+
+</div>
+
+---
+
+## 这是什么
+
+Nexum 是一个 **本地优先（local-first）** 的桌面工具，用来管理你在一台机器上使用多个
+AI 智能体平台 / 多个账号时产生的混乱：
+
+- **多个 WorkBuddy 账号**（国内版 / 国际版双档位）在同一台机器上切换使用时，
+  本地会话、空间分组、模型切换记录都绑在每个账号的 `user_id` 上，切号后就"看不到"了。
+- 用不同账号积累的历史会话彼此割裂，想合并又怕出现一堆重复副本。
+
+Nexum 解决三件事：
+
+| 能力 | 说明 |
+|---|---|
+| 🔁 **一键切换账号** | 点一下就以目标账号身份重启 WorkBuddy（本机保存登录凭据，可选）。 |
+| 📦 **切换并迁移** | 切换登录的同时，把来源账号的会话/空间数据改归属到目标账号。 |
+| 🧹 **逻辑会话去重** | 按「同一会话的多账号副本」只保留最新一份，其余软隐藏、可恢复。 |
+
+> 定位：一个可以把「账号库 / 登录态 / 会话数据」集中管理的 **AI Agent 控制台**，
+> 而不是只服务单一平台的脚本。WorkBuddy 是目前第一个完整接入的平台。
+
+---
+
+## 核心概念：为什么是「改归属」而不是「复制」
+
+- **复制**：每次合并都新增一批副本，越切越多，本地库迅速膨胀。
+- **改归属**：一条 `UPDATE ... SET user_id=...` 即可，秒级、零复制。
+
+代价是语义为「搬家」：迁移后来源账号的这批数据会被清空，工具**不做自动回填**。
+执行前会整库备份，需要时可以手动回滚。
+
+---
+
+## 多账号合并的重复问题
+
+实测本机 4 个账号：**164 条活跃会话，按「目录 + 标题」归一后只有 66 个逻辑会话**——
+同一个会话在多个账号上各有一份副本，且多数内容已经分叉（各自继续演进）。
+
+如果直接全量合并，目标账号侧栏会出现大量同名、不同版本的重复会话。Nexum 的处理策略
+（**按关联组去重，作用域限定来源+目标**）：
+
+1. 识别「哪些会话 id 属于同一个逻辑会话」（关联组）。
+2. 在**本次参与合并的两个账号**范围内，同一关联组只保留 `last_activity_at` 最新的一份。
+3. 其余副本用 `deleted_at` 隐藏 —— **不动正文 `projects/*.jsonl`，可恢复**。
+4. 迁移后把这些被隐藏的副本从关联组里移除（移除前先备份），避免悬空成员。
+
+> **作用域铁律**：只在「来源 + 目标」之间去重，绝不隐藏尚未合并的其它账号的行。
+> 多次「逐账号合并」会单调收敛到每组最新版。
+
+---
+
+## 不迁移 / 特殊处理的内容
+
+| 对象 | 处理 |
+|---|---|
+| `transport='cloud'` 会话 | **不迁移**（归属在服务端），原地保留并计数提示 |
+| `automations.*.owner_user_id` | **不处理**（与云端账号强绑定，风险高） |
+| `sessions` / `spaces` / `session_model_switch_events` | 改 `user_id` |
+| `edge-sync-mapping*.db` 的 `msg_channel`（`convmsg:<uid>`） | 同步改为目标 uid |
+| 正文 `projects/*/*.jsonl` | **不动**（按 cwd 存储，与 uid 无关） |
+
+---
+
+## 安全与隐私
+
+- **本地优先**：所有数据都在你本机，工具**不上传、不联网**（除读取本地文件外无网络请求）。
+- **凭据保存**：为实现一键切换，账号库会在本机保存登录 token（遵循 WorkBuddy 登录态协议，
+  含 5.6+ 的加密信封格式，原样读入原样写回）。账号库文件 `~/.nexum/accounts.json`
+  **请勿分享**；导出账号文件同样含凭据，请妥善保管。
+- **执行前关闭 WorkBuddy**：迁移/切换前工具会自动探测并关闭进程（`WorkBuddy-app.exe`）。
+- **整库备份**：每次迁移前在线备份到 `~/.nexum/backups/`（`workbuddy.db` + `edge-sync-mapping.db`
+  + 迁移报告），使用 SQLite 在线备份 API 生成一致快照。
+- **二次确认**：迁移要求输入来源账号 uid 前 8 位，防止选错账号。
+- **可恢复**：去重通过 `deleted_at` 软隐藏 + 关联组备份，理论上可回滚。
+
+> ⚠️ 这是操作本地数据库与登录态的工具，**请务必先在测试账号上试**，并对重要数据做好独立备份。
+
+---
+
+## 多平台路线图
+
+Nexum 的架构从第一天就按「多平台」设计：统一的账号库、切换、迁移、去重操作框架，
+每个平台实现自己的「数据位置探测 + 登录态读写 + 进程管理」适配层。
+
+| 平台 | 状态 | 说明 |
+|---|---|---|
+| **WorkBuddy**（国内版 / 国际版） | ✅ 已支持 | 账号捕获与切换、会话迁移、去重 |
+| Claude Code | 🧭 规划中 | `~/.claude` 配置与 `~/.claude.json` 账号/project 数据 |
+| Codex | 🧭 规划中 | `~/.codex` 认证与会话历史 |
+| Gemini CLI / 其他 CLI | 🧭 规划中 | 待调研数据格式 |
+| 插件 / 扩展数据 | 🧭 规划中 | 统一插件配置与凭据管理 |
+
+平台的适配层接口在 `src-tauri/src/providers.rs` 中定义（`PlatformDef`），新增平台只需：
+1. 在 `all_platforms()` 注册一条 `PlatformDef`；
+2. 实现该平台的数据路径探测、登录态读写、进程管理；
+3. 前端侧边栏会自动出现该平台入口，支持后即展示完整操作面板。
+
+详见 [docs/PLATFORMS.md](./docs/PLATFORMS.md)。
+
+---
+
+## 技术架构
+
+```
+┌─────────────────────────────────────────────────────────┐
+│  前端 (React 19 + TypeScript + Tailwind 4 + Vite)        │
+│  侧边栏平台切换 · 账号库 · 切换/迁移面板 · 品牌视觉         │
+└───────────────────────┬─────────────────────────────────┘
+                        │ Tauri IPC (invoke)
+┌───────────────────────▼─────────────────────────────────┐
+│  Rust 后端 (Tauri 2)                                     │
+│  providers  平台注册表（多平台骨架）                        │
+│  paths      数据根 / 登录态路径解析                        │
+│  auth_file  登录态读写（明文 / 加密信封 / 退出标记 / 原子写）│
+│  accounts   账号库（含凭据）· 捕获 / 导入 / 导出            │
+│  switch     一键切换 / 切换并迁移                          │
+│  migrate    预检 + 备份 + 事务改写 + 去重                    │
+│  dedup      按关联组去重（作用域限定）                      │
+│  process    进程探测与关闭 · exe 定位 · 脱离作业启动         │
+└─────────────────────────────────────────────────────────┘
+```
+
+**登录态文件协议**（WorkBuddy）：`~/.workbuddy/auth/workbuddy-desktop.info`，四段 JSON
+`{account, accounts, allAccounts, auth}`；国际版为 `workbuddy-desktop-ai.info` + `~/.workbuddy-ai`。
+token 有明文与 `{"$wbEncrypted":1,...}` 加密信封两种形态，**必须原样写回**。
+
+---
+
+## 快速开始
+
+### 环境要求
+
+- Node.js ≥ 20
+- Rust ≥ 1.77（stable）
+- Windows（当前主力平台；macOS/Linux 理论可编译，WorkBuddy 平台适配以 Windows 为准）
+
+### 开发
+
+```bash
+npm install
+npm run tauri dev       # 启动开发（前端热更新 + Rust 后端）
+```
+
+### 打包
+
+```bash
+npm run tauri build     # 产出 Windows .msi / .exe 安装包
+```
+
+产物位于 `src-tauri/target/release/bundle/`。
+
+### 测试
+
+```bash
+cd src-tauri && cargo test     # Rust 单元测试（13 项）
+npm run typecheck              # 前端类型检查
+```
+
+---
+
+## 使用流程
+
+1. **先登录 WorkBuddy**，在 Nexum 里点「捕获当前国内版/国际版登录」，把当前账号存入本地账号库（含凭据，可切换）。
+2. 切换账号登录到另一个账号，再次「捕获当前登录」。
+3. 现在账号库里有两个账号：
+   - 想**只切登录**：在目标账号行点「切换到此账号」。
+   - 想**切登录 + 把数据搬过去**：在「切换并迁移」面板选择来源与目标，确认后执行。
+4. 迁移完成后会自动重启 WorkBuddy，用目标账号查看合并后的会话。
+
+> 旧版本（无凭据）的账号记录只能做迁移目标，不能一键切换；请重新「捕获当前登录」以获得凭据。
+
+---
+
+## 项目结构
+
+```
+src/                     前端（React）
+  components/
+    brand.tsx            Nexum logo / 平台图标
+    ui.tsx               Card / Button / Badge / Field
+    AccountsPanel.tsx    账号库
+    MigratePanel.tsx     切换并迁移
+    PlatformSoon.tsx     规划中平台占位
+  lib/api.ts             Tauri 命令封装 + 类型
+src-tauri/src/           后端（Rust）
+  providers.rs           多平台注册表
+  paths.rs               路径解析
+  auth_file.rs           登录态读写
+  accounts.rs            账号库
+  switch.rs              切换 / 切换并迁移
+  migrate.rs             迁移执行
+  dedup.rs               去重
+  process.rs             进程管理
+```
+
+---
+
+## 贡献
+
+欢迎提交 Issue 与 PR。请先阅读 [CONTRIBUTING.md](./CONTRIBUTING.md)。
+
+- 新增平台适配：参考 `src-tauri/src/providers.rs` 的 `PlatformDef`。
+- 提交前请确保 `cargo test` 与 `npm run typecheck` 通过。
+
+---
+
+## 许可证
+
+[MIT](./LICENSE) © Nexum Contributors
+
+> 本项目为独立第三方工具，与 WorkBuddy 官方无隶属关系。使用前请自行评估风险并备份数据。
