@@ -1,9 +1,9 @@
-//! Tauri 命令层：账号库管理 + 迁移预检/执行。
+//! Tauri 命令层：账号库管理 + 迁移预检/执行 + 会话/空间/任务分组管理。
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{accounts, migrate, opener, paths, providers, settings, switch, updates};
+use crate::{accounts, migrate, opener, paths, providers, sessions, settings, spaces, switch, updates};
 
 /// OAuth 登录发起（返回 loginId 与浏览器授权链接）。
 #[tauri::command]
@@ -134,13 +134,24 @@ pub fn run_migration(target_uid: String, variant: String, confirm_uid: String) -
     migrate::run(&target_uid, &variant, &confirm_uid)
 }
 
-/// 切换登录到目标账号（不动数据归属），并重启 WorkBuddy。
+/// 合并范围预览：目标账号 + 本机所有其它账号（切换确认弹窗展示将并入的账号与数据量）。
 #[tauri::command]
-pub fn switch_account(target_uid: String, variant: String) -> Result<Value, String> {
-    switch::switch(&target_uid, &variant)
+pub fn merge_preview(variant: String, target_uid: String) -> Result<Value, String> {
+    migrate::scope_payload(&variant, &target_uid)
 }
 
-/// 一键切换并迁移：迁移当前账号数据到目标账号 + 去重，再切到目标账号登录并重启。
+/// 切换登录到目标账号并重启 WorkBuddy。
+/// `merge` 默认 `true`：先把本机所有账号的本地会话 / 空间合并到目标账号；`false` 时只换登录态。
+#[tauri::command]
+pub fn switch_account(
+    target_uid: String,
+    variant: String,
+    merge: Option<bool>,
+) -> Result<Value, String> {
+    switch::switch(&target_uid, &variant, merge)
+}
+
+/// 一键切换并迁移：合并本机所有账号的数据到目标账号 + 去重，再切到目标账号登录并重启。
 #[tauri::command]
 pub fn migrate_and_switch(
     target_uid: String,
@@ -148,6 +159,35 @@ pub fn migrate_and_switch(
     confirm_uid: String,
 ) -> Result<Value, String> {
     switch::migrate_and_switch(&target_uid, &variant, &confirm_uid)
+}
+
+/// 某账号在本机数据库里的本地会话 / 空间数量（切换前提示用）。
+#[tauri::command]
+pub fn account_data_stats(variant: String, uid: String) -> Value {
+    crate::db::account_data_counts(paths::Variant::from_str(&variant), &uid)
+}
+
+/// 探测目录状态（是否存在 / 是否目录 / 是否为空目录），用于空间编辑移除目录前的提示。
+#[tauri::command]
+pub fn space_folder_probe(path: String) -> Value {
+    spaces::folder_probe(&path)
+}
+
+/// 删除空目录（非空 / 符号链接 / 盘根等一律拒绝）。
+#[tauri::command]
+pub fn space_folder_delete_empty(path: String) -> Result<Value, String> {
+    spaces::delete_empty_folder(&path)
+}
+
+/// 移除空间的单个项目目录：只删点中的这一条关联（可选同时删除空目录），其余目录保留。
+#[tauri::command]
+pub fn space_folder_remove(
+    variant: String,
+    space_id: String,
+    path: String,
+    delete_dir: Option<bool>,
+) -> Result<Value, String> {
+    spaces::remove_folder(&variant, &space_id, &path, delete_dir.unwrap_or(false))
 }
 
 /// 系统信息：数据根是否存在、是否有登录态，用于前端首屏提示。
@@ -170,6 +210,170 @@ pub fn system_status() -> Value {
         },
         "accountsFile": accounts::accounts_file().to_string_lossy(),
     })
+}
+
+// ---------------------------------------------------------------------------
+// 会话管理（WorkBuddy 会话表的 CRUD）
+// ---------------------------------------------------------------------------
+
+/// 列出某账号的会话（搜索 / 空间 / 任务分组 / 回收站过滤）。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn sessions_list(
+    variant: String,
+    uid: String,
+    query: Option<String>,
+    space: Option<String>,
+    group: Option<String>,
+    include_deleted: Option<bool>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    sessions::list(
+        &variant,
+        &uid,
+        query,
+        space,
+        group,
+        include_deleted.unwrap_or(false),
+        limit,
+    )
+}
+
+/// 更新单条会话：标题（自定义）/ 置顶 / 归属空间 / 任务分组。
+#[tauri::command]
+pub fn session_update(variant: String, session_id: String, patch: Value) -> Result<Value, String> {
+    sessions::update(&variant, &session_id, patch)
+}
+
+/// 删除会话：`hard = false` 软删除（可恢复），`hard = true` 彻底删除（先备份整库）。
+#[tauri::command]
+pub fn sessions_delete(variant: String, ids: Vec<String>, hard: Option<bool>) -> Result<Value, String> {
+    sessions::delete(&variant, ids, hard.unwrap_or(false))
+}
+
+/// 从回收站恢复会话。
+#[tauri::command]
+pub fn sessions_restore(variant: String, ids: Vec<String>) -> Result<Value, String> {
+    sessions::restore(&variant, ids)
+}
+
+/// 批量把会话分配到空间（`space_id = null` 表示移出空间）。
+#[tauri::command]
+pub fn sessions_assign_space(
+    variant: String,
+    ids: Vec<String>,
+    space_id: Option<String>,
+) -> Result<Value, String> {
+    sessions::assign_space(&variant, ids, space_id)
+}
+
+/// 批量把会话加入任务分组（`group_id = null` 表示移出分组）。
+#[tauri::command]
+pub fn sessions_assign_group(
+    variant: String,
+    ids: Vec<String>,
+    group_id: Option<String>,
+) -> Result<Value, String> {
+    sessions::assign_group(&variant, ids, group_id)
+}
+
+/// 会话去重预检：按正文指纹扫描重复副本，列出要保留 / 隐藏的会话（不写库）。
+#[tauri::command]
+pub fn sessions_dedup_preview(variant: String, uid: String) -> Result<Value, String> {
+    sessions::dedup_preview(&variant, &uid)
+}
+
+/// 会话去重执行：每组只保留最新活跃的一份，其余副本移入回收站（可恢复），执行前自动备份。
+#[tauri::command]
+pub fn sessions_dedup_run(variant: String, uid: String) -> Result<Value, String> {
+    sessions::dedup_run(&variant, &uid)
+}
+
+// ---------------------------------------------------------------------------
+// 空间管理
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn spaces_list(variant: String, uid: String) -> Result<Value, String> {
+    spaces::list(&variant, &uid)
+}
+
+#[tauri::command]
+pub fn space_create(
+    variant: String,
+    uid: String,
+    name: String,
+    folders: Vec<String>,
+) -> Result<Value, String> {
+    spaces::create(&variant, &uid, &name, &folders)
+}
+
+#[tauri::command]
+pub fn space_update(
+    variant: String,
+    space_id: String,
+    name: Option<String>,
+    folders: Option<Vec<String>>,
+) -> Result<Value, String> {
+    spaces::update(&variant, &space_id, name, folders)
+}
+
+/// 软删除空间（`restore = false`，会话变为未分组）或恢复已删除空间（`restore = true`）。
+#[tauri::command]
+pub fn space_delete(variant: String, space_id: String, restore: Option<bool>) -> Result<Value, String> {
+    spaces::delete(&variant, &space_id, restore.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn space_restore(variant: String, space_id: String) -> Result<Value, String> {
+    spaces::delete(&variant, &space_id, true)
+}
+
+/// 彻底删除空间（不可恢复，删除前自动备份整库）。
+#[tauri::command]
+pub fn space_purge(variant: String, space_id: String) -> Result<Value, String> {
+    spaces::purge(&variant, &space_id)
+}
+
+/// 合并某账号下重复的空间分组（同名同目录，或一方未填目录）。
+#[tauri::command]
+pub fn spaces_merge_duplicates(variant: String, uid: String) -> Result<Value, String> {
+    spaces::merge_duplicates(&variant, &uid)
+}
+
+// ---------------------------------------------------------------------------
+// 任务管理（任务分组：sessions.group_id / group_title）
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn task_groups_list(variant: String, uid: String) -> Result<Value, String> {
+    spaces::task_groups_list(&variant, &uid)
+}
+
+#[tauri::command]
+pub fn task_group_create(
+    variant: String,
+    uid: String,
+    title: String,
+    session_ids: Vec<String>,
+) -> Result<Value, String> {
+    spaces::task_group_create(&variant, &uid, &title, &session_ids)
+}
+
+#[tauri::command]
+pub fn task_group_update(
+    variant: String,
+    group_id: String,
+    title: Option<String>,
+    add_ids: Option<Vec<String>>,
+    remove_ids: Option<Vec<String>>,
+) -> Result<Value, String> {
+    spaces::task_group_update(&variant, &group_id, title, add_ids, remove_ids)
+}
+
+#[tauri::command]
+pub fn task_group_delete(variant: String, group_id: String) -> Result<Value, String> {
+    spaces::task_group_delete(&variant, &group_id)
 }
 
 #[allow(dead_code)]

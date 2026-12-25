@@ -1,7 +1,7 @@
 {
   "name": "nexum",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "description": "Nexum — 多智能体平台 · 账号与会话管理面板（当前完整支持 WorkBuddy）",
   "scripts": {

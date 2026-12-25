@@ -129,8 +129,37 @@ export function Button({
   );
 }
 
-/** 方形图标按钮（更多、关闭等）。 */
-export function IconButton({
+/** 轻量文字按钮（行内操作：置顶、编辑、删除、恢复等）。 */
+export function TextButton({
+  children,
+  onClick,
+  tone = "muted",
+  disabled,
+  title,
+}: {
+  children: React.ReactNode;
+  onClick?: () => void;
+  tone?: "muted" | "danger" | "accent";
+  disabled?: boolean;
+  title?: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      title={title}
+      className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-[12px] font-medium transition-colors hover:bg-[var(--panel)] disabled:cursor-not-allowed disabled:opacity-40"
+      style={{
+        color: tone === "danger" ? "var(--danger)" : tone === "accent" ? "var(--accent)" : "var(--muted)",
+      }}
+    >
+      {children}
+    </button>
+  );
+}
+
+/** 方形图标按钮（更多、关闭等）。 */export function IconButton({
   children,
   onClick,
   title,

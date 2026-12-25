@@ -67,12 +67,13 @@ fn record_live_snapshot(variant: Variant) {
     }
 }
 
-/// 纯切换：只改登录态并重启，不动数据归属。
-pub fn switch(target_uid: &str, variant: &str) -> Result<Value, String> {
-    run_inner(target_uid, variant, false, "")
+/// 切换登录（默认**合并迁移**）：先把本机所有账号的本地会话 / 空间归并到目标账号（自动去重），
+/// 再写入目标登录态并重启 WorkBuddy。`merge = Some(false)` 时只换登录态、不动数据归属。
+pub fn switch(target_uid: &str, variant: &str, merge: Option<bool>) -> Result<Value, String> {
+    run_inner(target_uid, variant, merge.unwrap_or(true), "")
 }
 
-/// 一键切换并迁移：迁移当前登录账号的数据到目标账号，再切到目标账号并重启。
+/// 一键切换并迁移：合并本机所有账号的本地数据到目标账号，再切到目标账号并重启。
 /// `confirm_uid` 需等于来源账号 uid 前 8 位（防误操作）。
 pub fn migrate_and_switch(target_uid: &str, variant: &str, confirm_uid: &str) -> Result<Value, String> {
     run_inner(target_uid, variant, true, confirm_uid)
@@ -97,15 +98,17 @@ fn run_inner(
     // 2) 记录当前登录快照（供切回时恢复最新 token）
     record_live_snapshot(v);
 
-    // 3) 迁移前校验（若需要）
+    // 3) 合并前校验（仅需要迁移时；来源可能读不到，合并本身按数据库里的所有账号进行）
     if do_migrate {
-        let source = source_uid
-            .clone()
-            .ok_or_else(|| "未读取到 WorkBuddy 当前登录账号，无法确定迁移来源".to_string())?;
-        if !accounts::confirm_matches(&source, confirm_uid) {
-            return Err("确认信息不匹配（请输入来源账号名称，或 uid 前 8 位），已取消".to_string());
+        if !confirm_uid.is_empty() {
+            let source = source_uid
+                .clone()
+                .ok_or_else(|| "未读取到 WorkBuddy 当前登录账号，无法确定来源账号".to_string())?;
+            if !accounts::confirm_matches(&source, confirm_uid) {
+                return Err("确认信息不匹配（请输入来源账号名称，或 uid 前 8 位），已取消".to_string());
+            }
         }
-        if source == target_uid {
+        if source_uid.as_deref() == Some(target_uid.as_str()) {
             return Err("目标账号就是当前登录账号，无需迁移".to_string());
         }
     }
@@ -116,10 +119,10 @@ fn run_inner(
         process::close(v, 20)?;
     }
 
-    // 5) 迁移数据归属（仅在需要且来源≠目标时）
+    // 5) 合并数据归属：本机所有账号的本地数据 → 目标账号（仅在需要时）
     let mut migration: Option<Value> = None;
     if do_migrate {
-        let source = source_uid.clone().unwrap();
+        let source = source_uid.clone().unwrap_or_default();
         match migrate::execute(v, &source, &target_uid, &backup_dir) {
             Ok(report) => migration = Some(report),
             Err(e) => {
@@ -151,6 +154,8 @@ fn run_inner(
     };
 
     let target_name = accounts::name_for_uid(&target_uid);
+    // 目标账号在本机的数据概况：切换前弹窗提示 + 切换回执解释（例如目标本身没有任何本地会话）。
+    let target_stats = crate::db::account_data_counts(v, &target_uid);
     let mut result = json!({
         "ok": true,
         "mode": if do_migrate { "migrate-and-switch" } else { "switch" },
@@ -163,6 +168,7 @@ fn run_inner(
         "launched": launched,
         "backup": backup_dir.to_string_lossy().to_string(),
         "authBackup": auth_backup.map(|p| p.to_string_lossy().to_string()),
+        "targetStats": target_stats,
     });
     if let Some(m) = migration {
         result["migration"] = m;

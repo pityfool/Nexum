@@ -176,7 +176,7 @@ export function MigratePanel({
         <div className="min-w-0">
           <h2 className="whitespace-nowrap text-[14px] font-semibold">一键切换并迁移</h2>
           <p className="mt-1 text-[12px] leading-relaxed" style={{ color: "var(--muted)" }}>
-            把当前登录账号的本地会话数据转移到目标账号（自动去重），随后切换到目标账号登录并重启 WorkBuddy。
+            把本机所有账号的本地会话数据统一合并到目标账号（自动去重、合并同名空间），随后切换到目标账号登录并重启 WorkBuddy。
           </p>
         </div>
         <StepBar step={step} />
@@ -243,7 +243,7 @@ export function MigratePanel({
         </Field>
       </div>
       <p className="-mt-1 text-[11.5px]" style={{ color: "var(--muted)" }}>
-        迁移完成后，当前账号的会话数据会归到目标账号名下，并登录到目标账号。
+        合并完成后，本机各账号的本地会话数据都会归到目标账号名下，并登录到目标账号。
       </p>
 
       {candidates.length === 0 && (currentUid ? currentAccount : true) ? (
@@ -285,10 +285,32 @@ export function MigratePanel({
         <div className="flex flex-col gap-3">
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             <StatTile label="当前账号会话" value={preview.sessions.localActive} />
+            <StatTile label="将并入户数" value={preview.scope?.mergeAccounts ?? 0} />
+            <StatTile label="合计并入会话" value={preview.scope?.localSessions ?? 0} />
             <StatTile label="目标已有会话" value={preview.sessions.targetLocalActive} />
+          </div>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             <StatTile label="空间分组" value={preview.spaces} />
+            <StatTile label="目标已有空间" value={preview.scope?.targetSpaces ?? 0} />
             <StatTile label="关联记录" value={preview.edgeMappingRows} />
           </div>
+
+          {preview.scope && preview.scope.mergeAccounts > 0 ? (
+            <Notice tone="info">
+              <div className="flex flex-col gap-1">
+                <span className="font-medium">
+                  本机还有 {preview.scope.mergeAccounts} 个账号的数据会一并合并到「{preview.targetName}」
+                </span>
+                <span>
+                  {preview.scope.accounts
+                    .filter((a) => !a.isTarget)
+                    .map((a) => `${a.name}（${a.localSessions} 会话 · ${a.spaces} 空间）`)
+                    .join("、")}
+                  。合并后各账号名下的本地会话都会归到目标账号，侧栏变成一个完整的会话库。
+                </span>
+              </div>
+            </Notice>
+          ) : null}
 
           {preview.dedup.hideCount > 0 ? (
             <Notice tone="warn">
@@ -297,18 +319,32 @@ export function MigratePanel({
                   发现 {preview.dedup.groups} 组重复会话，将隐藏 {preview.dedup.hideCount} 条旧副本
                 </span>
                 <span>
-                  同一段会话在两边都有记录时，只保留最新的一份，其余 {preview.dedup.hideCount} 条会自动隐藏（可恢复）。
-                  迁移后大约可见 {preview.dedup.estimatedVisible} 条会话，避免列表里出现大量重复。
+                  同一段会话在多个账号下都有记录时，只保留最新的一份，其余 {preview.dedup.hideCount} 条会自动隐藏（可恢复）。
+                  合并后大约可见 {preview.dedup.estimatedVisible} 条会话，避免列表里出现大量重复。
                 </span>
               </div>
             </Notice>
           ) : (
-            <Notice tone="info">未发现重复会话，迁移后会话列表不会出现重复。</Notice>
+            <Notice tone="info">未发现重复会话，合并后会话列表不会出现重复。</Notice>
           )}
 
           {preview.sessions.cloud > 0 ? (
             <Notice tone="warn">
-              另有 {preview.sessions.cloud} 条云端会话归属在服务端，不会被迁移，会继续留在当前账号。
+              另有 {preview.sessions.cloud} 条云端会话归属在服务端，不会被迁移，会继续留在原账号。
+            </Notice>
+          ) : null}
+
+          {preview.spaceMerge && preview.spaceMerge.mergedSpaces > 0 ? (
+            <Notice tone="info">
+              <div className="flex flex-col gap-1">
+                <span className="font-medium">
+                  发现 {preview.spaceMerge.mergedGroups} 组同名重复空间，将自动合并 {preview.spaceMerge.mergedSpaces} 个
+                </span>
+                <span>
+                  迁移后同一账号下不会出现两个同名空间；重复空间里的会话与目录会并入保留的那个（优先保留会话更多、目录更完整的一项），
+                  被合并的空壳会移入空间回收站，可在「空间管理」中恢复。
+                </span>
+              </div>
             </Notice>
           ) : null}
         </div>
@@ -323,10 +359,16 @@ export function MigratePanel({
                 此操作会关闭 WorkBuddy、改写本地数据并切换登录账号，执行前会自动备份原数据。
               </span>
               <span>
-                当前账号「{preview.sourceName}」的 {preview.sessions.localActive} 条本地会话与 {preview.spaces}{" "}
-                个空间分组将归到「{preview.targetName}」。
+                {(preview.scope?.mergeAccounts ?? 0) > 0
+                  ? `本机 ${preview.scope?.mergeAccounts} 个账号的 ${
+                      preview.scope?.localSessions ?? 0
+                    } 条本地会话与 ${preview.spaces} 个空间分组将统一合并到「${preview.targetName}」。`
+                  : `本机其余账号没有可合并的本地数据，仅对「${preview.targetName}」自身的数据做去重与重复空间整理。`}
                 {preview.dedup.hideCount > 0
                   ? `其中 ${preview.dedup.hideCount} 条重复副本会被隐藏。`
+                  : ""}
+                {preview.spaceMerge && preview.spaceMerge.mergedSpaces > 0
+                  ? `合并时还会自动归并 ${preview.spaceMerge.mergedSpaces} 个同名重复空间。`
                   : ""}
                 {targetAccount && !targetHasToken
                   ? "目标账号没有登录凭据，本次只迁移数据，不会切换登录。"
@@ -371,10 +413,14 @@ export function MigratePanel({
           </Notice>
           {report.migration ? (
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <StatTile label="合并账号" value={report.migration.accountsMerged ?? 0} />
               <StatTile label="已迁移会话" value={report.migration.sessionsMoved} />
               <StatTile label="隐藏重复副本" value={report.migration.dedupHidden} />
               <StatTile label="已迁移空间" value={report.migration.spacesMoved} />
               <StatTile label="关联记录更新" value={report.migration.edgeMappingMoved} />
+              {report.migration.spacesMerged ? (
+                <StatTile label="合并重复空间" value={report.migration.spacesMerged} />
+              ) : null}
             </div>
           ) : null}
           <div

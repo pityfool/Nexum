@@ -10,7 +10,7 @@
 //!
 //! 本工具用到的关键字段：`uid`（迁移目标 / 切换目标）、`variant`、以及切换所需的凭据字段。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -89,6 +89,7 @@ fn variant_of(acc: &Value) -> Variant {
 }
 
 /// 展示名：优先 displayName → email → nickname → uid。
+/// 昵称缺失时用「未命名账号 + uid 前 8 位」，避免直接暴露整串 uid。
 fn display_name(acc: &Value) -> String {
     let field = str_field(acc, "displayField");
     let by_field = match field.as_deref() {
@@ -99,8 +100,108 @@ fn display_name(acc: &Value) -> String {
     by_field
         .or_else(|| str_field(acc, "email"))
         .or_else(|| str_field(acc, "nickname"))
-        .or_else(|| uid_of(acc))
+        .or_else(|| uid_of(acc).map(|uid| format!("未命名账号 {}", short(&uid))))
         .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// 空值判定：null 或去空白后为空字符串。
+fn is_empty_val(v: &Value) -> bool {
+    v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())
+}
+
+fn has_nickname(acc: &Value) -> bool {
+    str_field(acc, "nickname").is_some()
+}
+
+/// 从本机 WorkBuddy 运行日志里尽力找回账号昵称。
+///
+/// WorkBuddy 5.6+ 会把登录态里的 `nickname` 存成 `$wbEncrypted` 加密信封，本工具无法解密；
+/// 但 WorkBuddy 自己写出的遥测日志里带有 `userId → userNickname`。仅在账号库缺少昵称时
+/// 读取本机日志补充，找到后写回账号库（纯本机读取，不联网、不上传）。
+/// 从单行 WorkBuddy 日志（`[TelemetryDebug] ... payload={...}`）中提取 `userId → 昵称`。
+fn nickname_from_log_line(line: &str, uids: &HashSet<String>) -> Option<(String, String)> {
+    if !line.contains("userNickname") && !line.contains("\"username\"") {
+        return None;
+    }
+    if !uids.iter().any(|uid| line.contains(uid.as_str())) {
+        return None;
+    }
+    let root = serde_json::from_str::<Value>(line).ok()?;
+    let messages = root.get("message").and_then(Value::as_array)?;
+    for m in messages.iter().filter_map(Value::as_str) {
+        let Some(idx) = m.find("payload={") else {
+            continue;
+        };
+        let Ok(payload) = serde_json::from_str::<Value>(&m[idx + "payload=".len()..]) else {
+            continue;
+        };
+        let Some(uid) = payload.get("userId").and_then(Value::as_str) else {
+            continue;
+        };
+        if !uids.contains(uid) {
+            continue;
+        }
+        let nick = payload
+            .get("userNickname")
+            .and_then(Value::as_str)
+            .or_else(|| payload.get("username").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        return Some((uid.to_string(), nick.to_string()));
+    }
+    None
+}
+
+fn recover_nicknames_from_logs(uids: &HashSet<String>) -> HashMap<String, String> {
+    let mut found: HashMap<String, String> = HashMap::new();
+    if uids.is_empty() {
+        return found;
+    }
+    for variant in [Variant::Cn, Variant::Ai] {
+        let dir = variant.data_root().join("logs");
+        for name in ["main.log", "main.old.log"] {
+            let Ok(file) = std::fs::File::open(dir.join(name)) else {
+                continue;
+            };
+            let reader = std::io::BufReader::new(file);
+            for line in std::io::BufRead::lines(reader).map_while(Result::ok) {
+                if let Some((uid, nick)) = nickname_from_log_line(&line, uids) {
+                    found.entry(uid).or_insert(nick);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// 账号库里缺昵称的账号，尝试从本机 WorkBuddy 日志补齐；有变化返回 true。
+fn backfill_nicknames(list: &mut [Value]) -> bool {
+    let missing: HashSet<String> = list
+        .iter()
+        .filter(|a| !has_nickname(a))
+        .filter_map(uid_of)
+        .collect();
+    if missing.is_empty() {
+        return false;
+    }
+    let found = recover_nicknames_from_logs(&missing);
+    if found.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for acc in list.iter_mut() {
+        let Some(uid) = uid_of(acc) else { continue };
+        if has_nickname(acc) {
+            continue;
+        }
+        let Some(name) = found.get(&uid) else { continue };
+        acc["nickname"] = json!(name);
+        if str_field(acc, "displayField").is_none() {
+            acc["displayField"] = json!("nickname");
+        }
+        changed = true;
+    }
+    changed
 }
 
 fn short(uid: &str) -> String {
@@ -109,11 +210,20 @@ fn short(uid: &str) -> String {
 
 /// 按 uid 取展示名（找不到则回退 uid）。
 pub fn name_for_uid(uid: &str) -> String {
-    load_vec()
+    load_vec_with_names()
         .iter()
-        .find(|a| uid_of(a).as_deref() == Some(uid))
+        .find(|a| uid_of(a).as_deref() == Some(uid.trim()))
         .map(display_name)
         .unwrap_or_else(|| uid.to_string())
+}
+
+/// 读取账号库并在有账号缺昵称时尝试从本机 WorkBuddy 日志补齐（补到则写回）。
+fn load_vec_with_names() -> Vec<Value> {
+    let mut list = load_vec();
+    if backfill_nicknames(&mut list) {
+        let _ = save_vec(&list);
+    }
+    list
 }
 
 /// 按 uid 取整条账号记录（切换时读取凭据）。
@@ -127,7 +237,8 @@ pub fn find_by_uid(uid: &str) -> Option<Value> {
 pub fn list_payload() -> Value {
     let current_cn = crate::auth::current_uid(Variant::Cn);
     let current_ai = crate::auth::current_uid(Variant::Ai);
-    let list = load_vec();
+    // 加密信封读不出昵称时，从本机 WorkBuddy 日志补齐并写回，避免展示成 uid。
+    let list = load_vec_with_names();
     let items: Vec<Value> = list
         .iter()
         .filter_map(|acc| {
@@ -177,15 +288,21 @@ pub fn capture_current(variant: &str) -> Result<Value, String> {
         .iter()
         .position(|a| uid_of(a).as_deref() == Some(uid.as_str()))
     {
-        // 保留原有 id / note，更新凭据与资料。
-        let keep_id = list[idx].get("id").cloned();
-        let keep_note = list[idx].get("note").cloned();
+        // 保留原有 id / note / createdAt / source；昵称、邮箱、手机号在登录态里可能是
+        // `$wbEncrypted` 加密信封（读不出明文），新值缺失时保留账号库原值，避免把显示名清空。
         let mut merged = captured;
-        if let Some(id) = keep_id {
-            merged["id"] = id;
+        for key in ["id", "note", "createdAt", "source"] {
+            if let Some(prev) = list[idx].get(key).filter(|v| !is_empty_val(v)) {
+                merged[key] = prev.clone();
+            }
         }
-        if let Some(note) = keep_note {
-            merged["note"] = note;
+        for key in ["nickname", "email", "phoneNumber", "phone", "displayField"] {
+            let fresh_missing = merged.get(key).is_none_or(is_empty_val);
+            if fresh_missing {
+                if let Some(prev) = list[idx].get(key).filter(|v| !is_empty_val(v)) {
+                    merged[key] = prev.clone();
+                }
+            }
         }
         list[idx] = merged;
     } else {
@@ -203,18 +320,20 @@ pub fn save_collected(collected: Value) -> Result<Value, String> {
         .iter()
         .position(|a| uid_of(a).as_deref() == Some(uid.as_str()))
     {
-        let keep_id = list[idx].get("id").cloned();
-        let keep_note = list[idx].get("note").cloned();
-        let keep_created = list[idx].get("createdAt").cloned();
         let mut merged = collected;
-        if let Some(id) = keep_id {
-            merged["id"] = id;
+        for key in ["id", "note", "createdAt"] {
+            if let Some(prev) = list[idx].get(key).filter(|v| !is_empty_val(v)) {
+                merged[key] = prev.clone();
+            }
         }
-        if let Some(note) = keep_note {
-            merged["note"] = note;
-        }
-        if let Some(created) = keep_created {
-            merged["createdAt"] = created;
+        // OAuth 资料缺昵称 / 邮箱时保留账号库原值，避免覆盖掉已有显示名。
+        for key in ["nickname", "email"] {
+            let fresh_missing = merged.get(key).is_none_or(is_empty_val);
+            if fresh_missing {
+                if let Some(prev) = list[idx].get(key).filter(|v| !is_empty_val(v)) {
+                    merged[key] = prev.clone();
+                }
+            }
         }
         list[idx] = merged;
     } else {
@@ -368,5 +487,42 @@ mod tests {
         assert_eq!(variant_of(&json!({"domain": "www.workbuddy.ai"})), Variant::Ai);
         assert_eq!(variant_of(&json!({"domain": "www.codebuddy.cn"})), Variant::Cn);
         assert_eq!(variant_of(&json!({"variant": "ai"})), Variant::Ai);
+    }
+
+    #[test]
+    fn display_name_falls_back_to_friendly_placeholder() {
+        let acc = json!({"uid": "3c6e341e-0575-40a1-bb99-c25c9b1a072c", "nickname": null});
+        assert_eq!(display_name(&acc), "未命名账号 3c6e341e");
+        let named = json!({"uid": "u", "nickname": "Pity fool"});
+        assert_eq!(display_name(&named), "Pity fool");
+        // 加密信封形态的昵称不能直接当字符串展示
+        let enc = json!({"uid": "u", "nickname": {"$wbEncrypted": 1, "envelope": "x"}});
+        assert!(display_name(&enc).starts_with("未命名账号"));
+    }
+
+    #[test]
+    fn parses_nickname_from_workbuddy_log_line() {
+        let payload = json!({
+            "eventCode": "plugin_status",
+            "userId": "41fdcf69-b5b8-4198-bd93-5f1cc61e9044",
+            "username": "Pity fool",
+            "userNickname": "Pity fool"
+        });
+        let log = json!({
+            "timestamp": "2026-12-25T03:52:17.457Z",
+            "level": "info",
+            "scope": "celljs",
+            "message": [format!("[Report Service] [TelemetryDebug] report payload={payload}")]
+        });
+        let line = serde_json::to_string(&log).unwrap();
+        let mut uids = HashSet::new();
+        uids.insert("41fdcf69-b5b8-4198-bd93-5f1cc61e9044".to_string());
+        let parsed = nickname_from_log_line(&line, &uids).unwrap();
+        assert_eq!(parsed.0, "41fdcf69-b5b8-4198-bd93-5f1cc61e9044");
+        assert_eq!(parsed.1, "Pity fool");
+
+        let mut other = HashSet::new();
+        other.insert("someone-else".to_string());
+        assert!(nickname_from_log_line(&line, &other).is_none());
     }
 }

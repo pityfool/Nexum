@@ -1,6 +1,6 @@
 [package]
 name = "nexum"
-version = "0.3.0"
+version = "0.4.0"
 description = "Nexum — 多智能体平台 · 账号与会话管理面板"
 authors = ["Nexum Contributors"]
 edition = "2021"

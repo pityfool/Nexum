@@ -73,6 +73,40 @@ export const CloseIcon = (p: IconProps) => (
   </Svg>
 );
 
+export const ChatIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M3.4 5.4c0-.9.7-1.6 1.6-1.6h10c.9 0 1.6.7 1.6 1.6v6.4c0 .9-.7 1.6-1.6 1.6H9.3l-3.5 3.1v-3.1h-.8c-.9 0-1.6-.7-1.6-1.6V5.4Z" />
+    <path d="M6.8 7.7h6.4M6.8 10.3h4" />
+  </Svg>
+);
+
+export const FolderIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M2.8 6.2c0-.9.7-1.6 1.6-1.6h3.1l1.6 1.8h6.5c.9 0 1.6.7 1.6 1.6v6.2c0 .9-.7 1.6-1.6 1.6H4.4c-.9 0-1.6-.7-1.6-1.6V6.2Z" />
+  </Svg>
+);
+
+export const ChecklistIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M8.4 5.6h8.2M8.4 10h8.2M8.4 14.4h8.2" />
+    <path d="M2.9 5.4l1.3 1.3 2.2-2.4M2.9 9.9l1.3 1.3 2.2-2.4M2.9 14.3l1.3 1.3 2.2-2.4" />
+  </Svg>
+);
+
+export const PinIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M12.4 3.6 16.4 7.6l-1.6.9-2.2 2.2-.4 2.9-1.2 1.2-3.1-3.1-4.3 4.3-1-1 4.3-4.3-3.1-3.1 1.2-1.2 2.9-.4 2.2-2.2.9-1.6Z" />
+  </Svg>
+);
+
+export const MergeIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M4 4v2.4c0 2.2 1.8 4 4 4h4c2.2 0 4 1.8 4 4V17" />
+    <path d="M16 4v2.4c0 2.2-1.8 4-4 4" />
+    <path d="M13.4 14.4 16 17l2.6-2.6" />
+  </Svg>
+);
+
 export const CopyIcon = (p: IconProps) => (
   <Svg {...p}>
     <rect x="7" y="7" width="9" height="9" rx="2" />

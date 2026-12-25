@@ -10,23 +10,32 @@ import {
 import { AccountsPanel } from "@/components/AccountsPanel";
 import { MigratePanel } from "@/components/MigratePanel";
 import { PlatformSoon } from "@/components/PlatformSoon";
+import { SessionsPage } from "@/components/SessionsPage";
 import { SettingsPage } from "@/components/SettingsPage";
+import { SpacesPage } from "@/components/SpacesPage";
+import { TasksPage } from "@/components/TasksPage";
 import { UpdatesPage } from "@/components/UpdatesPage";
 import { Badge, Notice } from "@/components/ui";
 import { LogoMark, PlatformGlyph } from "@/components/brand";
 import {
+  ChatIcon,
+  ChecklistIcon,
   DownloadIcon,
+  FolderIcon,
   SettingsIcon,
   SparklesIcon,
   SwapIcon,
   UsersIcon,
 } from "@/components/icons";
 
-type Page = "accounts" | "migrate" | "overview" | "settings" | "updates";
+type Page = "accounts" | "migrate" | "sessions" | "spaces" | "tasks" | "overview" | "settings" | "updates";
 
 const PAGE_META: Record<Page, { title: string; desc: string }> = {
   accounts: { title: "账号管理", desc: "管理你的账号：OAuth 扫码添加、导入导出，或一键切换登录" },
-  migrate: { title: "切换与迁移", desc: "把当前账号的会话数据迁移给目标账号，并直接切换登录" },
+  migrate: { title: "切换与迁移", desc: "把本机所有账号的会话数据合并到目标账号，并直接切换登录" },
+  sessions: { title: "会话管理", desc: "查看、搜索、改标题、置顶、换空间 / 任务分组，软删可恢复" },
+  spaces: { title: "空间管理", desc: "管理空间分组与目录，合并同名重复空间，删除进入回收站" },
+  tasks: { title: "任务管理", desc: "用任务分组把一组会话归到一起，随时增删成员" },
   overview: { title: "平台介绍", desc: "该平台的能力规划与接入进度" },
   settings: { title: "设置", desc: "外观、更新与数据目录" },
   updates: { title: "应用更新", desc: "检查 Nexum 新版本并获取安装包" },
@@ -210,6 +219,24 @@ export default function App() {
                   active={page === "migrate"}
                   onClick={() => setPage("migrate")}
                 />
+                <NavItem
+                  icon={<ChatIcon size={17} />}
+                  label="会话管理"
+                  active={page === "sessions"}
+                  onClick={() => setPage("sessions")}
+                />
+                <NavItem
+                  icon={<FolderIcon size={17} />}
+                  label="空间管理"
+                  active={page === "spaces"}
+                  onClick={() => setPage("spaces")}
+                />
+                <NavItem
+                  icon={<ChecklistIcon size={17} />}
+                  label="任务管理"
+                  active={page === "tasks"}
+                  onClick={() => setPage("tasks")}
+                />
               </>
             ) : (
               <NavItem
@@ -305,11 +332,23 @@ export default function App() {
             {error ? <Notice tone="danger">{error}</Notice> : null}
 
             {page === "accounts" && active?.supported && payload ? (
-              <AccountsPanel payload={payload} onChanged={setPayload} />
+              <AccountsPanel payload={payload} onChanged={setPayload} onRefreshed={refresh} />
             ) : null}
 
             {page === "migrate" && active?.supported && payload ? (
               <MigratePanel payload={payload} onMigrated={refresh} />
+            ) : null}
+
+            {page === "sessions" && active?.supported && payload ? (
+              <SessionsPage payload={payload} />
+            ) : null}
+
+            {page === "spaces" && active?.supported && payload ? (
+              <SpacesPage payload={payload} />
+            ) : null}
+
+            {page === "tasks" && active?.supported && payload ? (
+              <TasksPage payload={payload} />
             ) : null}
 
             {page === "overview" && active && !active.supported ? (
