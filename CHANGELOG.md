@@ -4,8 +4,74 @@
 
 ## [未发布]
 
+### 构建与发布
+
+- **适配 GitHub Release 多平台发布**：发布流程从仅 Windows 扩展为多平台矩阵，在各自原生 runner 上编译并
+  上传到同一个 GitHub Release：
+  - **Windows x64**：`*-setup.exe` / `.msi`
+  - **macOS Apple Silicon（arm64）**：`*_aarch64.dmg`
+  - **macOS Intel（x64）**：`*_x64.dmg`
+  - **Linux x64**：`.AppImage` / `.deb`
+  见 `.github/workflows/release.yml`（`tauri-action` + `--bundles` 按平台裁剪产物）。
+- **修复跨平台编译阻塞**：`base64` 依赖原只在 `[target.'cfg(windows)'.dependencies]` 声明，但
+  `tool_sessions.rs` 在跨平台代码里用它回解扩展命名空间的 base64 工作区路径，会导致 macOS/Linux 编译失败；
+  已将 `base64` 提升为通用依赖。
+- **应用内更新检查按平台挑选安装包**：`updates.rs` 不再固定推荐 Windows 的 `.exe`，改为按当前运行平台/架构
+  选择对应安装包（Windows exe/msi、macOS dmg、Linux AppImage/deb/rpm），避免把错误平台的包推给用户。
+- **CI 增加非 Windows 编译校验**：`.github/workflows/ci.yml` 新增 macOS / Linux 的 `cargo test` 任务，
+  及时发现只在非 Windows 平台暴露的编译或测试问题。
+
 ### 新增
 
+- **统一账号管理：16 个 AI 工具应用全部接入「账号管理」**（与 WorkBuddy 账号页同一套操作习惯）：
+  侧栏每个 AI 工具应用下都有「账号管理」入口（此前仅 CodeBuddy IDE / CLI / VS Code 插件支持账号切换），支持
+  **捕获当前账号**（把本机此刻的登录 / 配置保存为账号档案）、**一键切换**（先备份本机当前文件，再整体写回目标档案；
+  快照里没有的账号文件会一并清理，避免残留旧登录态）、**重命名 / 备注**、**用当前状态更新快照**与**删除档案**
+  （只删 Nexum 保存的快照，不改动本机当前登录 / 配置）。
+  - 覆盖 16 个来源：Claude Code（`.claude/.credentials.json`、`config.json`、`settings.json`）、Codex（`auth.json`、`config.toml`）、
+    Gemini CLI（`.env`、`settings.json`、`oauth_creds.json`、`google_accounts.json`）、GitHub Copilot CLI（`config.json`、`providers.json`）、
+    Qoder CLI（`~/.qoder/.auth/*`、`~/.qoder-cn/.auth/*`、两侧 `settings.json`）、OpenCode（`auth.json`、`opencode.json(c)`）、
+    OpenClaw（`openclaw.json`）、Hermes（`.env`、`config.yaml`）、Pi（`auth.json`、`settings.json`、`models.json`）、
+    Oh My Pi（默认 agent 目录与 `profiles/<name>/agent` 下的同名文件）、MiniMax Code（`config.yaml`）、
+    Kimi Code（`config.toml`、`credentials/*.json`）、DeepSeek Harness（`.credentials.yaml`、`cordis.patch.yml`、`profiles/*/cordis.patch.yml`）、
+    Antigravity（`~/.gemini/config/config.json`、`antigravity-cli/settings.json`）、Grok Build（`auth.json`、`config.toml`）、
+    ZCode（`provider_config.json`、`credentials.json`）。只读写这些账号 / 配置文件，不触碰会话记录。
+  - 账号档案保存在 `~/.nexum/tool-accounts.json` 与 `~/.nexum/tool-accounts/<tool>/<id>/`；切换前把本机当前文件备份到
+    `~/.nexum/backups/tool-accounts/<tool>/<时间>/`（含 `manifest.json`），可一键打开备份目录。
+    列表只显示脱敏摘要（邮箱 / 登录名 · 基础地址域名 · Key 末 4 位），不展示明文凭据。
+  - 本机当前文件与某份档案逐文件哈希一致时自动标为「当前使用」（此前登录的不同账号也会被识别为「尚未保存为账号」）；
+    快照缺失或损坏会明确报错且不改动本机文件；切换后会复核写入结果。
+  - Copilot CLI / Antigravity 的官方登录令牌由工具保存在系统凭据存储，页面会明确提示这里管理的是其本机配置文件档案。
+- **平台能力与导航同步**：`providers.rs` 中 16 个 AI 工具平台均声明账号管理与会话管理能力；应用页二级导航统一为
+  「账号管理」+「会话管理」，WorkBuddy 与 CodeBuddy 系列继续沿用原有账号库与工具切换面板。
+- **对齐 cc-switch 工具矩阵：剩余 11 个 AI 工具接入「会话管理」**：侧栏「应用」新增 **OpenCode、OpenClaw、Hermes、Pi、
+  Oh My Pi（omp）、MiniMax Code、Kimi Code、DeepSeek Harness、Antigravity、Grok Build、ZCode** 11 个独立入口（带图标），
+  每个应用页下只扫描并管理自己的会话，能力与已有 5 个 CLI 应用一致（搜索、正文滚动懒加载、重命名、置顶、回收站、恢复、
+  彻底删除前备份、复制恢复命令）。
+  - **文件型来源**：Pi / Oh My Pi（v2 沿 `parentId` 回溯活动分支，支持 `session_info` / `title` 显式标题）、Kimi Code（`state.json` + `wire.jsonl`）、
+    DeepSeek Harness（`session.jsonl[.zstd]` 与 `session.vN.jsonl[.zstd]`，单 / 多 zstd 帧、去重、跳过 `subagent`/`delegationDepth` 子会话）、
+    Antigravity（`transcript_full.jsonl`，`USER_INPUT` / `PLANNER_RESPONSE`，无 `content` 时回退 `thinking`）、Grok Build（`summary.json` + `chat_history.jsonl`，含归档目录）。
+    软删把会话文件 / 整个会话目录移入 `~/.nexum/trash/agent-sessions/`，恢复按原路径移回。
+  - **SQLite 型来源**：OpenCode（`opencode.db` v1/v2 与旧版 `storage/session` JSON）、OpenClaw（`openclaw-agent.sqlite` 的 zstd 事件 + 旧版 JSONL）、
+    Hermes（`state.db`，含 `active/compacted` 过滤与 `\0json:` 结构化内容 + JSONL）、MiniMax Code（`runtime-state.sqlite`）、ZCode（`db.sqlite`，过滤 `time_deleted`、父任务与非交互任务）。
+    这些来源采用「虚拟回收站」：软删只在 `~/.nexum/agent-sessions-state.json` 里标记、不改第三方数据库；彻底删除前先把数据库文件备份到
+    `~/.nexum/backups/agent-sessions/`，再尽力删除库内会话 / 消息 / 分区记录并保留隐藏墓碑，防止被重新扫描出来。
+  - 每条会话可复制恢复命令：`opencode -s <id>`、`pi --session <path>`、`omp --resume <path>`、`mcode --session <id>`、
+    `kimi --session <id>`、`agy --conversation=<id>`、`grok --resume <id>` 等。
+- **更多 AI 应用接入：每个应用页下都有完整的「会话管理」**（对标 cc-switch 工具矩阵的第一步）：
+  侧栏「应用」新增 **Claude Code**、**Codex**、**Gemini CLI**、**GitHub Copilot CLI**、**Qoder CLI** 五个独立应用入口
+  （各有官方图标），进入后与该应用的账号 / 其他能力并列展示「会话管理」页签，只扫描并管理本应用自己的会话：
+  Claude Code（`~/.claude/projects`）、Codex（`~/.codex/sessions` 与 `archived_sessions`，识别 `session_index.jsonl` 线程标题）、
+  Gemini CLI（`~/.gemini/tmp/*/chats`，支持旧版 `.json` 与新版 `.jsonl` 回放 / rewind）、
+  GitHub Copilot CLI（`~/.copilot/session-state/<sid>/`）与 Qoder CLI（`~/.qoder` / `~/.qoder-cn`）。
+  会话管理支持搜索（标题 / 目录 / 会话 ID / 恢复命令）、正常 / 回收站切换、批量操作；正文沿用滚动懒加载分页且不截断；
+  重命名与置顶写入 `~/.nexum/agent-sessions-state.json`（不改原始会话文件）；移入回收站把会话文件 / 侧目录 /
+  Copilot 整个会话目录移动到 `~/.nexum/trash/agent-sessions/`，恢复时按原路径移回；彻底删除前自动备份到
+  `~/.nexum/backups/agent-sessions/`；每条会话可一键复制恢复命令（`claude --resume`、`codex resume`、
+  `gemini --resume`、`copilot --resume=`、`qodercli/qoderclicn --resume`）。
+- **cc-switch 能力适配蓝图**：新增 `docs/cc-switch-adaptation.md`，梳理 cc-switch 的 19 个工具矩阵与
+  供应商 / 授权中心 / 路由聚合 / MCP / 提示词 / Skills / 会话 / 用量 / 工作区 / 同步 / 工具管理能力，
+  对照 Nexum 定位（个人 AI 会话资产管理器）给出 P1–P4 分阶段适配路线与已完成清单。
 - **会话正文改为滚动懒加载**：会话详情不再一次性载入并提示「仅显示前 400 条消息、超长单条已截断」。现在默认只加载最新一页
   （每页 60 条），优先显示最新消息并滚动到底部，向上滚动时按需加载更早的历史（游标翻页、滚动位置自动锚定不跳动），
   取消条数与单条长度上限，超长单条消息完整显示。WorkBuddy 会话、VS Code 扩展 / CodeBuddy IDE 会话与 CodeBuddy CLI 会话统一生效。

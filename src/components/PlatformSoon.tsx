@@ -22,9 +22,11 @@ export function PlatformSoon({ platform }: { platform: PlatformInfo }) {
       </div>
 
       <Notice tone="info">
-        该平台的账号 / 会话数据管理尚在规划中。当前版本仅完整支持 <strong>WorkBuddy</strong>。
+        该平台的数据管理尚在规划中。当前版本已支持 WorkBuddy、CodeBuddy IDE / CLI、VS Code 插件的账号与会话管理，
+        以及 Claude Code、Codex、Gemini CLI、Copilot CLI、Qoder CLI、OpenCode、OpenClaw、Hermes、Pi、Oh My Pi、
+        MiniMax Code、Kimi Code、DeepSeek Harness、Antigravity、Grok Build、ZCode 共 16 个来源的账号管理与会话管理。
         <br />
-        本面板已为其预留统一的操作框架（账号库、切换、迁移、去重），后续接入后即可在此管理。
+        本面板已为其预留统一的操作框架（账号库、切换、迁移、去重、会话管理），后续接入后即可在此管理。
       </Notice>
 
       <div>

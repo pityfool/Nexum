@@ -47,3 +47,45 @@ jobs:
       - name: cargo clippy
         working-directory: src-tauri
         run: cargo clippy --all-targets -- -D warnings
+
+  # 跨平台编译 + 测试校验：release 会在 macOS / Linux 上构建，这里提前在 PR / master
+  # 上跑一遍，尽早发现只在非 Windows 平台暴露的编译或测试问题（如依赖 cfg 作用域、路径处理）。
+  cross-platform:
+    name: Build & test (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS arm64
+            os: macos-latest
+          - label: Linux x64
+            os: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Install Linux system dependencies
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libgtk-3-dev \
+            libsoup-3.0-dev \
+            build-essential
+      - name: Build frontend asset (needed by tauri::generate_context!)
+        run: npm ci && npm run build:desktop
+      - name: cargo test
+        working-directory: src-tauri
+        run: cargo test --all-features
+

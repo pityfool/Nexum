@@ -505,6 +505,98 @@ pub async fn tool_sessions_restore(source: String, ids: Vec<String>) -> Result<V
     run_blocking(move || crate::tool_sessions::restore(&source, &ids)).await
 }
 
+// ---------------------------------------------------------------------------
+// 通用 AI 工具会话资产：Claude Code / Codex / Gemini CLI / Copilot CLI / Qoder CLI
+// ---------------------------------------------------------------------------
+
+/// 列出某个应用（AI 工具）的会话（正常 + 回收站）；`tool` 为空时列出全部工具。
+#[tauri::command]
+pub async fn agent_sessions_list(tool: Option<String>) -> Result<Value, String> {
+    run_blocking(move || crate::agent_sessions::list_for(tool.as_deref())).await
+}
+
+/// 读取某条会话的正文（游标分页：默认最新一页，`before` 向前翻页）。
+#[tauri::command]
+pub async fn agent_session_transcript(
+    tool: String,
+    sid: String,
+    before: Option<usize>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    run_blocking(move || crate::agent_sessions::transcript(&tool, &sid, before, limit)).await
+}
+
+/// 修改会话资产（自定义标题 / 置顶）。
+#[tauri::command]
+pub async fn agent_session_update(tool: String, sid: String, patch: Value) -> Result<Value, String> {
+    run_blocking(move || crate::agent_sessions::update(&tool, &sid, &patch)).await
+}
+
+/// 删除会话资产：软删移入回收站，或彻底删除（先备份）。
+#[tauri::command]
+pub async fn agent_sessions_delete(ids: Vec<String>, hard: Option<bool>) -> Result<Value, String> {
+    let hard = hard.unwrap_or(false);
+    run_blocking(move || crate::agent_sessions::delete(&ids, hard)).await
+}
+
+/// 从回收站恢复会话资产。
+#[tauri::command]
+pub async fn agent_sessions_restore(ids: Vec<String>) -> Result<Value, String> {
+    run_blocking(move || crate::agent_sessions::restore(&ids)).await
+}
+
+// ---------------------------------------------------------------------------
+// 通用 AI 工具账号管理（16 个会话来源的账号档案捕获 / 切换 / 编辑 / 删除）
+// ---------------------------------------------------------------------------
+
+/// 列出某工具保存的账号档案、当前生效账号与账号相关文件清单。
+#[tauri::command]
+pub async fn agent_accounts_list(tool: String) -> Result<Value, String> {
+    run_blocking(move || crate::tool_accounts::list(&tool)).await
+}
+
+/// 把本机当前登录 / 配置捕获为一份账号档案。
+#[tauri::command]
+pub async fn agent_account_capture(
+    tool: String,
+    name: String,
+    note: String,
+) -> Result<Value, String> {
+    run_blocking(move || crate::tool_accounts::capture(&tool, &name, &note)).await
+}
+
+/// 切换到指定账号档案：先备份本机当前文件，再整体写回目标档案。
+#[tauri::command]
+pub async fn agent_account_switch(tool: String, id: String) -> Result<Value, String> {
+    run_blocking(move || crate::tool_accounts::switch(&tool, &id)).await
+}
+
+/// 修改账号名称 / 备注。
+#[tauri::command]
+pub async fn agent_account_update(
+    tool: String,
+    id: String,
+    name: Option<String>,
+    note: Option<String>,
+) -> Result<Value, String> {
+    run_blocking(move || {
+        crate::tool_accounts::update(&tool, &id, name.as_deref(), note.as_deref())
+    })
+    .await
+}
+
+/// 用本机当前登录 / 配置更新指定账号档案的快照。
+#[tauri::command]
+pub async fn agent_account_recapture(tool: String, id: String) -> Result<Value, String> {
+    run_blocking(move || crate::tool_accounts::recapture(&tool, &id)).await
+}
+
+/// 删除账号档案（只删 Nexum 保存的快照，不改动本机当前登录 / 配置）。
+#[tauri::command]
+pub async fn agent_account_remove(tool: String, id: String) -> Result<Value, String> {
+    run_blocking(move || crate::tool_accounts::remove(&tool, &id)).await
+}
+
 #[allow(dead_code)]
 #[derive(Deserialize)]
 pub struct _Unused;

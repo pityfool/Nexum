@@ -1,5 +1,13 @@
 name: Release
 
+# 触发方式：
+# 1) 推送版本 tag（如 v0.5.0）
+# 2) 手动 workflow_dispatch 并填写 tag
+#
+# 多平台矩阵：Windows / macOS(Apple Silicon) / macOS(Intel) / Linux 各自在原生 runner 上
+# 编译并打出对应安装包，全部上传到同一个 GitHub Release（tagName 相同，tauri-action 会自动
+# 创建或追加到已存在的 Release）。
+
 on:
   push:
     tags:
@@ -7,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "发布标签（如 v0.2.1，必须是已存在或新建的版本号）"
+        description: "发布标签（如 v0.5.0，必须是已存在或新建的版本号）"
         required: true
         type: string
 
@@ -19,8 +27,24 @@ env:
 
 jobs:
   build:
-    name: Build & publish desktop installers
-    runs-on: windows-latest
+    name: Build & publish (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64
+            os: windows-latest
+            bundles: nsis,msi
+          - label: macOS Apple Silicon (arm64)
+            os: macos-latest
+            bundles: dmg
+          - label: macOS Intel (x64)
+            os: macos-15-intel
+            bundles: dmg
+          - label: Linux x64
+            os: ubuntu-22.04
+            bundles: deb,appimage
     steps:
       - uses: actions/checkout@v5
 
@@ -35,6 +59,21 @@ jobs:
         with:
           workspaces: src-tauri
 
+      # Tauri v2 在 Linux 上需要 webkit2gtk-4.1 / appindicator 等系统库。
+      - name: Install Linux system dependencies
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libgtk-3-dev \
+            libsoup-3.0-dev \
+            build-essential \
+            curl wget file
+
       - name: Resolve release tag
         id: tag
         shell: bash
@@ -45,7 +84,7 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
           if [ -z "$TAG" ]; then
-            echo "::error::缺少发布标签（tag），请填写如 v0.2.1"
+            echo "::error::缺少发布标签（tag），请填写如 v0.5.0"
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -57,6 +96,7 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      # tauri::generate_context!() 编译期需要前端产物（../dist），dist 被 .gitignore 忽略，先构建。
       - name: Build frontend asset (needed by tauri::generate_context!)
         run: npm run build:desktop
 
@@ -85,7 +125,13 @@ jobs:
             echo ""
             echo "---"
             echo ""
-            echo "**安装说明**：下载下方 Assets 中的 Windows 安装包（\`*-setup.exe\` 或 \`.msi\`）安装即可；"
+            echo "**安装说明**："
+            echo "- **Windows**：下载 \`*-setup.exe\`（推荐）或 \`.msi\` 安装。"
+            echo "- **macOS**：Apple Silicon（M 系列）下载 \`*_aarch64.dmg\`，Intel 下载 \`*_x64.dmg\`；"
+            echo "  首次打开若提示「已损坏 / 无法验证开发者」（安装包未做 Apple 签名公证），"
+            echo "  在终端执行 \`xattr -dr com.apple.quarantine /Applications/Nexum.app\` 后重新打开。"
+            echo "- **Linux**：下载 \`.AppImage\`（\`chmod +x\` 后直接运行）或 \`.deb\`（\`sudo dpkg -i\` 安装）。"
+            echo ""
             echo "完整变更记录见 [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/master/CHANGELOG.md)。"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
@@ -102,4 +148,4 @@ jobs:
           # draft / prerelease 不会被返回，所以这里直接发布。
           releaseDraft: false
           prerelease: false
-          args: ""
+          args: "--bundles ${{ matrix.bundles }}"

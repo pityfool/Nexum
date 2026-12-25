@@ -56,6 +56,70 @@ fn split_pre(v: &str) -> (&str, &str) {
     }
 }
 
+/// 当前编译目标平台的安装包匹配（只知道「自己的」平台，无需读远端元数据）。
+///
+/// 返回按优先级排列的匹配闭包列表，取第一个命中的资源：
+/// - Windows：优先 `-setup.exe`，其次 `.msi`
+/// - macOS：优先当前架构的 `.dmg`，其次任意 `.dmg`
+/// - Linux：`.AppImage` / `.deb` / `.rpm` / `.tar.gz`
+fn pick_asset_for_current_platform<'a, F>(assets: &'a [Value], name_of: &F) -> Option<&'a Value>
+where
+    F: Fn(& &Value) -> String,
+{
+    #[cfg(target_os = "windows")]
+    {
+        let rules: [&dyn Fn(&str) -> bool; 2] = [
+            &|n: &str| n.ends_with("-setup.exe"),
+            &|n: &str| n.ends_with(".msi"),
+        ];
+        for rule in rules {
+            if let Some(a) = assets.iter().find(|a| rule(&name_of(a))) {
+                return Some(a);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let arch_arm = cfg!(any(target_arch = "aarch64", target_arch = "arm"));
+        let arch_hit = |n: &str| {
+            if arch_arm {
+                n.contains("aarch64") || n.contains("arm64")
+            } else {
+                n.contains("x64") || n.contains("x86_64") || n.contains("intel")
+            }
+        };
+        // 先按架构精确命中 .dmg，再退回任意 .dmg。
+        assets
+            .iter()
+            .find(|a| {
+                let n = name_of(a);
+                n.ends_with(".dmg") && arch_hit(&n)
+            })
+            .or_else(|| assets.iter().find(|a| name_of(a).ends_with(".dmg")))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let rules: [&dyn Fn(&str) -> bool; 4] = [
+            &|n: &str| n.ends_with(".appimage"),
+            &|n: &str| n.ends_with(".deb"),
+            &|n: &str| n.ends_with(".rpm"),
+            &|n: &str| n.ends_with(".tar.gz"),
+        ];
+        for rule in rules {
+            if let Some(a) = assets.iter().find(|a| rule(&name_of(a))) {
+                return Some(a);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (assets, name_of);
+        None
+    }
+}
+
 /// 从 GitHub Release JSON 里提取给前端展示的精简结构。
 fn parse_release(release: &Value, current: &str) -> Value {
     let tag = release
@@ -84,13 +148,10 @@ fn parse_release(release: &Value, current: &str) -> Value {
         })
         .unwrap_or_default();
 
-    // 优先挑 Windows 安装包作为主下载按钮（setup.exe 优先于 msi）。
+    // 按当前运行平台（含架构）挑选合适的安装包作为主下载按钮，
+    // 避免把 Windows 的 .exe 推荐给 macOS / Linux 用户。找不到平台专属包时退回第一个资源。
     let name_of = |a: &&Value| a["name"].as_str().unwrap_or("").to_ascii_lowercase();
-    let pick = assets
-        .iter()
-        .find(|a| name_of(a).ends_with("-setup.exe"))
-        .or_else(|| assets.iter().find(|a| name_of(a).ends_with(".msi")))
-        .or_else(|| assets.first());
+    let pick = pick_asset_for_current_platform(&assets, &name_of).or_else(|| assets.first());
 
     json!({
         "current": current,
@@ -187,14 +248,42 @@ mod tests {
             "published_at": "2026-01-01T00:00:00Z",
             "assets": [
                 {"name": "Nexum_0.3.0_x64_en-US.msi", "size": 10, "browser_download_url": "https://x/a.msi"},
-                {"name": "Nexum_0.3.0_x64-setup.exe", "size": 20, "browser_download_url": "https://x/setup.exe"}
+                {"name": "Nexum_0.3.0_x64-setup.exe", "size": 20, "browser_download_url": "https://x/setup.exe"},
+                {"name": "Nexum_0.3.0_aarch64.dmg", "size": 30, "browser_download_url": "https://x/aarch64.dmg"},
+                {"name": "Nexum_0.3.0_x64.AppImage", "size": 40, "browser_download_url": "https://x/x64.AppImage"}
             ]
         });
         let out = parse_release(&release, "0.2.0");
         assert_eq!(out["hasUpdate"], true);
         assert_eq!(out["latest"], "0.3.0");
+        // 主下载包按当前运行平台挑选，不会把 Windows 的 exe 推荐给 macOS / Linux。
+        #[cfg(target_os = "windows")]
         assert_eq!(out["downloadName"], "Nexum_0.3.0_x64-setup.exe");
+        #[cfg(target_os = "macos")]
+        assert!(out["downloadName"].as_str().unwrap_or("").ends_with(".dmg"));
+        #[cfg(target_os = "linux")]
+        assert!(out["downloadName"].as_str().unwrap_or("").ends_with(".AppImage"));
         let same = parse_release(&release, "0.3.0");
         assert_eq!(same["hasUpdate"], false);
+    }
+
+    #[test]
+    fn pick_asset_matches_current_platform() {
+        let name_of = |a: &&Value| a["name"].as_str().unwrap_or("").to_ascii_lowercase();
+        let assets = vec![
+            json!({"name": "Nexum_1.0.0_x64_en-US.msi"}),
+            json!({"name": "Nexum_1.0.0_x64-setup.exe"}),
+            json!({"name": "Nexum_1.0.0_aarch64.dmg"}),
+            json!({"name": "Nexum_1.0.0_x64.AppImage"}),
+        ];
+        let picked = pick_asset_for_current_platform(&assets, &name_of)
+            .and_then(|a| a["name"].as_str())
+            .unwrap_or("");
+        #[cfg(target_os = "windows")]
+        assert_eq!(picked, "Nexum_1.0.0_x64-setup.exe");
+        #[cfg(target_os = "macos")]
+        assert!(picked.ends_with(".dmg"));
+        #[cfg(target_os = "linux")]
+        assert!(picked.ends_with(".AppImage"));
     }
 }

@@ -38,6 +38,15 @@
       "icons/icon.ico"
     ],
     "shortDescription": "多智能体平台 · 账号与会话管理面板",
-    "longDescription": "Nexum 是一个多智能体平台的账号与会话管理面板，当前完整支持 WorkBuddy（国内版/国际版），并为 Claude Code、Codex 等平台预留统一操作框架。"
+    "longDescription": "Nexum 是一个多智能体平台的账号与会话管理面板，当前完整支持 WorkBuddy（国内版/国际版），并为 Claude Code、Codex 等平台预留统一操作框架。",
+    "category": "DeveloperTool",
+    "macOS": {
+      "minimumSystemVersion": "10.15"
+    },
+    "windows": {
+      "nsis": {
+        "languages": ["SimpChinese", "English"]
+      }
+    }
   }
 }

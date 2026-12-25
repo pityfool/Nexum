@@ -1,4 +1,5 @@
 mod accounts;
+mod agent_sessions;
 mod auth;
 mod auth_file;
 mod codebuddy_cli;
@@ -20,6 +21,7 @@ mod sessions;
 mod settings;
 mod spaces;
 mod switch;
+mod tool_accounts;
 mod tool_process;
 mod tool_sessions;
 mod updates;
@@ -108,6 +110,19 @@ pub fn run() {
             commands::tool_session_update,
             commands::tool_sessions_delete,
             commands::tool_sessions_restore,
+            // 通用 AI 工具会话资产（Claude Code / Codex / Gemini CLI / Copilot CLI / Qoder CLI）
+            commands::agent_sessions_list,
+            commands::agent_session_transcript,
+            commands::agent_session_update,
+            commands::agent_sessions_delete,
+            commands::agent_sessions_restore,
+            // 通用 AI 工具账号管理
+            commands::agent_accounts_list,
+            commands::agent_account_capture,
+            commands::agent_account_switch,
+            commands::agent_account_update,
+            commands::agent_account_recapture,
+            commands::agent_account_remove,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nexum");

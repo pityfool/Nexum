@@ -31,14 +31,17 @@ chrono = "0.4"
 dirs = "5"
 # 与 workbuddy-switch 对齐：SQLite 在线备份 API 生成一致快照，不直接复制活动库。
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+zstd = "0.13"
 # OAuth 扫码登录 / 应用更新检查：rustls 避免依赖系统 OpenSSL。
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# 跨平台使用：工具会话解析（扩展命名空间 base64 工作区路径回解）在所有平台都会用到，
+# 因此 base64 必须是通用依赖，不能只放在 windows 目标下（否则 macOS/Linux 编译失败）。
+base64 = "0.22"
 
 # CodeBuddy IDE / VS Code CodeBuddy 插件：Chromium Safe Storage 加解密（state.vscdb 注入）。
 # Windows 走 DPAPI + AES-256-GCM（v10），macOS/Linux 走 PBKDF2-SHA1 + AES-128-CBC。
 [target.'cfg(windows)'.dependencies]
 aes-gcm = "0.10"
-base64 = "0.22"
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(not(windows))'.dependencies]

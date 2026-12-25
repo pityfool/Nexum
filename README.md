@@ -10,7 +10,7 @@
 顺手去重、整理空间和任务分组 —— 全部在本机完成，不上传任何数据。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-7c3aed.svg)](./LICENSE)
-[![平台](https://img.shields.io/badge/平台-Windows-0078D4.svg)](#下载安装)
+[![平台](https://img.shields.io/badge/平台-Windows%20%7C%20macOS%20%7C%20Linux-0078D4.svg)](#下载安装)
 [![最新版本](https://img.shields.io/badge/下载-最新版本-2ea44f.svg)](https://github.com/pityfool/Nexum/releases/latest)
 
 </div>
@@ -30,6 +30,8 @@ Nexum 就是为这些场景做的一个桌面小工具：
 |---|---|
 | ➕ **添加账号** | 扫码登录（国内版 / 国际版）、一键捕获当前 WorkBuddy 登录，或导入已有账号文件。 |
 | 🔁 **一键切换账号** | 点「切换」就以目标账号身份重启 WorkBuddy；**默认顺便把本机所有账号的会话和空间合并到目标账号**，不想合并可以把开关关掉。 |
+| 🗂️ **更多 AI 应用的会话管理** | 侧栏「应用」内置 16 个会话来源（Claude Code、Codex、Gemini CLI、Copilot CLI、Qoder CLI、OpenCode、OpenClaw、Hermes、Pi、Oh My Pi、MiniMax Code、Kimi Code、DeepSeek Harness、Antigravity、Grok Build、ZCode），每个应用有独立入口与自己的「会话管理」：搜索、正文滚动懒加载、重命名、置顶、回收站、恢复、彻底删除（先自动备份）与一键复制恢复命令。 |
+| 👤 **统一的账号管理** | 16 个 AI 工具应用均带「账号管理」页（与 WorkBuddy 账号页同一套操作习惯）：捕获本机当前登录 / 配置为账号档案、一键切换（切换前自动备份当前文件、清理残留的旧登录文件）、重命名 / 备注、用当前状态更新快照、删除档案；列表只显示脱敏摘要，凭据仅保存在本机 `~/.nexum/`。 |
 | 📦 **跨平台迁移（规划中）** | 预留用于不同 AI 智能体平台之间的记录迁移（例如 WorkBuddy ↔ Codex / Claude Code），目前仍在开发中。 |
 | 🧩 **其它工具账号切换** | 侧边栏新增 **CodeBuddy IDE**、**CodeBuddy CLI**、**VS Code CodeBuddy 插件** 三个入口：检测安装与运行状态、读取当前登录账号，并把账号库里的账号一键切换到该工具。 |
 | 🧹 **会话去重** | 合并后出现重复会话？会话管理页有「去重」按钮，先预览要保留哪份、其余哪些会移入回收站，再一键处理。 |
@@ -42,14 +44,23 @@ Nexum 就是为这些场景做的一个桌面小工具：
 
 ## 下载安装
 
-**系统要求**：Windows 10 / 11（64 位）。
+**支持平台**：Windows 10 / 11（64 位）、macOS（Apple Silicon / Intel）、Linux（64 位，AppImage / deb）。
 
 1. 打开 **[最新版本发布页](https://github.com/pityfool/Nexum/releases/latest)**。
-2. 在页面下方的「Assets / 资源」里下载 Windows 安装包，推荐：
-   - `Nexum_x.y.z_x64-setup.exe`（安装版，推荐）
-   - 或者 `Nexum_x.y.z_x64_en-US.msi`
-3. 双击安装包按提示安装即可。如果 Windows 弹出"已保护你的电脑"，点「更多信息 → 仍要运行」。
-4. 安装完成后从桌面或开始菜单打开 **Nexum**。
+2. 在「Assets / 资源」里按你的系统下载对应安装包：
+
+   | 平台 | 推荐下载 |
+   |---|---|
+   | **Windows** | `Nexum_x.y.z_x64-setup.exe`（安装版，推荐）或 `Nexum_x.y.z_x64_en-US.msi` |
+   | **macOS · Apple Silicon（M 系列）** | `Nexum_x.y.z_aarch64.dmg` |
+   | **macOS · Intel** | `Nexum_x.y.z_x64.dmg` |
+   | **Linux** | `Nexum_x.y.z_amd64.AppImage`（`chmod +x` 后直接运行）或 `.deb`（`sudo dpkg -i`） |
+
+3. **Windows**：双击安装包按提示安装；若弹出"已保护你的电脑"，点「更多信息 → 仍要运行」。
+   **macOS**：打开 `.dmg` 把 Nexum 拖入「应用程序」。安装包未做 Apple 签名公证，首次打开若提示
+   「已损坏 / 无法验证开发者」，在终端执行 `xattr -dr com.apple.quarantine /Applications/Nexum.app` 后重新打开。
+   **Linux**：AppImage 赋予执行权限后直接运行；deb 用 `sudo dpkg -i` 安装。
+4. 安装完成后从桌面 / 启动台 / 应用菜单打开 **Nexum**。
 5. 以后不用手动来下载：在应用左侧「应用更新」里点「检查更新」，有新版本直接点「下载安装包」，
    运行安装包覆盖安装即可，**账号和设置都不会丢**。
 
@@ -205,10 +216,12 @@ A：每次合并、迁移和彻底删除之前 Nexum 都会自动备份数据库
 | 平台 | 状态 |
 |---|---|
 | **WorkBuddy**（国内版 / 国际版） | ✅ 已完整支持：添加与切换账号、合并迁移、去重、会话 / 空间 / 任务管理、查看对话内容 |
-| **CodeBuddy IDE**（国内版 / 国际版） | ✅ 已支持：检测安装与运行状态、读取当前登录账号、从账号库一键切换（明文 token 账号） |
-| **CodeBuddy CLI** | ✅ 已支持：检测配置与运行状态、读取当前登录账号、一键切换默认账号并同步档位缓存（明文 token 账号） |
-| **VS Code CodeBuddy 插件** | ✅ 已支持：检测插件与运行状态、读取当前登录账号、一键切换（明文 token 账号） |
-| 跨平台记录迁移（Codex / Claude Code / Gemini CLI）与这些平台的账号管理 | 🧭 规划中 |
+| **CodeBuddy IDE**（国内版 / 国际版） | ✅ 已支持：检测安装与运行状态、读取当前登录账号、从账号库一键切换（明文 token 账号）、会话管理 |
+| **CodeBuddy CLI** | ✅ 已支持：检测配置与运行状态、读取当前登录账号、一键切换默认账号并同步档位缓存（明文 token 账号）、会话管理 |
+| **VS Code CodeBuddy 插件** | ✅ 已支持：检测插件与运行状态、读取当前登录账号、一键切换（明文 token 账号）、会话管理 |
+| **Claude Code / Codex / Gemini CLI / GitHub Copilot CLI / Qoder CLI** | ✅ 已支持：各应用页下的账号管理（捕获当前登录 / 配置、一键切换并自动备份、重命名、更新快照、删除档案）与会话管理（查看正文、重命名、置顶、回收站、恢复、彻底删除、复制恢复命令） |
+| **OpenCode / OpenClaw / Hermes / Pi / Oh My Pi / MiniMax Code / Kimi Code / DeepSeek Harness / Antigravity / Grok Build / ZCode** | ✅ 已支持：各应用页下的账号管理（账号配置文件档案捕获 / 切换 / 备份）与会话管理（与 cc-switch 对齐的 16 个会话来源；SQLite 型来源采用虚拟回收站，彻底删除前先备份数据库） |
+| 上述 AI 工具的账号切换与配置管理、Cursor 接入、跨平台记录迁移 | 🧭 规划中 |
 
 > Nexum 是独立第三方工具，与 WorkBuddy 官方没有隶属关系。使用前请自行评估风险并备份好重要数据。
 
@@ -221,14 +234,18 @@ A：每次合并、迁移和彻底删除之前 Nexum 都会自动备份数据库
 <details>
 <summary>给开发者：从源码构建</summary>
 
-需要 Node.js ≥ 20、Rust ≥ 1.77。
+需要 Node.js ≥ 20、Rust ≥ 1.77。**Linux** 构建还需先安装 Tauri 系统依赖
+（`libwebkit2gtk-4.1-dev`、`libappindicator3-dev`、`librsvg2-dev`、`patchelf`、`libgtk-3-dev`、`libsoup-3.0-dev`）。
 
 ```bash
 npm install
 npm run tauri dev       # 本地开发运行
-npm run tauri build     # 打包 Windows 安装包（src-tauri/target/release/bundle/）
+npm run tauri build     # 打包当前平台安装包（src-tauri/target/release/bundle/）
 cd src-tauri && cargo test
 ```
+
+在 Windows 上产出 `nsis`/`msi`；macOS 上产出 `.dmg`；Linux 上产出 `.AppImage`/`.deb`。
+正式发布由 GitHub Actions 多平台矩阵在各自原生 runner 上构建（见 `.github/workflows/release.yml`）。
 
 多平台适配说明见 [docs/PLATFORMS.md](./docs/PLATFORMS.md)，更新记录见 [CHANGELOG.md](./CHANGELOG.md)。
 

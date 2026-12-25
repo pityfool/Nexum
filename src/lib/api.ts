@@ -141,6 +141,10 @@ export interface PlatformInfo {
   tagline: string;
   status: "supported" | "planned";
   supported: boolean;
+  /** 是否支持在本工具内切换 / 管理登录账号。 */
+  accounts: boolean;
+  /** 是否支持在本工具内管理会话（应用页下的「会话管理」）。 */
+  sessions: boolean;
   variants: { id: string; label: string }[];
   capabilities: PlatformCapability[];
   locations: { label: string; path: string }[];
@@ -553,6 +557,118 @@ export interface ToolSessionTranscript extends TranscriptPage {
   sessionId: string;
 }
 
+/** AI 工具应用会话管理（Claude Code / Codex / Gemini CLI / Copilot CLI / Qoder CLI）。 */
+export interface AgentToolInfo {
+  id: string;
+  name: string;
+  /** 正常会话数。 */
+  count: number;
+  /** 回收站会话数。 */
+  trashCount: number;
+}
+
+export interface AgentSessionItem {
+  /** 复合定位键：`tool|sid`。 */
+  id: string;
+  tool: string;
+  toolName: string;
+  sid: string;
+  /** 展示标题：自定义标题优先，否则为默认标题。 */
+  title: string;
+  /** 从会话文件提取的默认标题（编辑框留空时回退到这里）。 */
+  rawTitle: string;
+  /** 自定义标题（保存在 Nexum 本地状态，不改原始文件）。 */
+  customTitle: string | null;
+  projectDir: string | null;
+  projectName: string | null;
+  createdAt: number;
+  lastActiveAt: number;
+  pinned: boolean;
+  pinnedAt: number | null;
+  /** 软删除时间（非空表示在回收站）。 */
+  deletedAt: number | null;
+  /** 继续对话的恢复命令（如 `claude --resume <sid>`）。 */
+  resumeCommand: string | null;
+  /** 原始会话文件路径（回收站条目为原路径）。 */
+  sourcePath: string;
+}
+
+export interface AgentSessionsPayload {
+  tools: AgentToolInfo[];
+  sessions: AgentSessionItem[];
+  total: number;
+}
+
+export interface AgentSessionTranscript extends TranscriptPage {
+  tool: string;
+  sessionId: string;
+}
+
+export interface AgentSessionsDeleteResult {
+  ok: boolean;
+  changed: number;
+  failed: string[];
+  /** 彻底删除前的备份目录（未触发备份时为 null）。 */
+  backup: string | null;
+}
+
+export interface AgentSessionsRestoreResult {
+  ok: boolean;
+  changed: number;
+  failed: string[];
+}
+
+/** 账号档案里保存的一个配置文件（顺序即快照文件序号）。 */
+export interface AgentAccountStoredFile {
+  key: string;
+  /** 捕获时的本机绝对路径。 */
+  path: string;
+  size: number;
+  hash: string;
+}
+
+export interface AgentAccountItem {
+  id: string;
+  name: string;
+  note: string;
+  createdAt: number;
+  updatedAt: number;
+  /** 脱敏摘要（邮箱 / 登录名 · 域名 · Key 末四位）。 */
+  summary: string;
+  files: AgentAccountStoredFile[];
+  /** 本机当前文件与该账号快照逐文件一致时为 true。 */
+  isCurrent: boolean;
+}
+
+/** 本机某工具的一个账号相关文件（含尚未生成的）。 */
+export interface AgentAccountEntry {
+  key: string;
+  path: string;
+  exists: boolean;
+}
+
+export interface AgentAccountsPayload {
+  tool: string;
+  accounts: AgentAccountItem[];
+  /** 本机当前生效的账号档案 id；未收录时为 null。 */
+  currentId: string | null;
+  /** 本机是否已存在可捕获的账号文件。 */
+  hasLiveConfig: boolean;
+  entries: AgentAccountEntry[];
+  notes: string[];
+  stateFile: string;
+  snapshotRoot: string;
+  backupRoot: string;
+}
+
+export interface AgentAccountActionResult {
+  ok: boolean;
+  message: string;
+  /** 切换前备份目录（没有本机文件可备份时为 null）。 */
+  backup: string | null;
+  payload: AgentAccountsPayload;
+}
+
 export const api = {
   platformsList: () => invoke<PlatformsPayload>("platforms_list"),
   listAccounts: () => invoke<AccountsPayload>("list_accounts"),
@@ -733,4 +849,61 @@ export const api = {
   /** 从回收站恢复扩展会话。 */
   toolSessionsRestore: (source: string, ids: string[]) =>
     invoke<{ ok: boolean; changed: number }>("tool_sessions_restore", { source, ids }),
+
+  // 通用 AI 工具会话管理（Claude Code / Codex / Gemini CLI / Copilot CLI / Qoder CLI）
+  /** 列出某个工具的会话（正常 + 回收站）；不传 `tool` 时列出全部工具。 */
+  agentSessionsList: (tool?: string) =>
+    invoke<AgentSessionsPayload>("agent_sessions_list", { tool: tool ?? null }),
+  agentSessionTranscript: (
+    tool: string,
+    sid: string,
+    before?: number | null,
+    limit?: number | null
+  ) =>
+    invoke<AgentSessionTranscript>("agent_session_transcript", {
+      tool,
+      sid,
+      before: before ?? null,
+      limit: limit ?? null,
+    }),
+  /** 修改会话：重命名（title 留空恢复默认标题）与置顶（pin）。 */
+  agentSessionUpdate: (tool: string, sid: string, patch: { title?: string; pin?: boolean }) =>
+    invoke<{
+      ok: boolean;
+      id: string;
+      customTitle: string | null;
+      pinned: boolean;
+      pinnedAt: number | null;
+    }>("agent_session_update", { tool, sid, patch }),
+  /** 删除会话：默认移入回收站，`hard` 为彻底删除（先备份再删除）。 */
+  agentSessionsDelete: (ids: string[], hard = false) =>
+    invoke<AgentSessionsDeleteResult>("agent_sessions_delete", { ids, hard }),
+  /** 从回收站恢复会话。 */
+  agentSessionsRestore: (ids: string[]) =>
+    invoke<AgentSessionsRestoreResult>("agent_sessions_restore", { ids }),
+
+  // 通用 AI 工具账号管理（16 个会话来源）
+  /** 列出某工具保存的账号档案、当前生效账号与账号相关文件清单。 */
+  agentAccountsList: (tool: string) =>
+    invoke<AgentAccountsPayload>("agent_accounts_list", { tool }),
+  /** 把本机当前登录 / 配置捕获为账号档案（名称留空自动命名）。 */
+  agentAccountCapture: (tool: string, name: string, note: string) =>
+    invoke<AgentAccountActionResult>("agent_account_capture", { tool, name, note }),
+  /** 切换到指定账号档案：先备份本机当前文件，再整体写回目标档案。 */
+  agentAccountSwitch: (tool: string, id: string) =>
+    invoke<AgentAccountActionResult>("agent_account_switch", { tool, id }),
+  /** 修改账号名称 / 备注。 */
+  agentAccountUpdate: (tool: string, id: string, patch: { name?: string; note?: string }) =>
+    invoke<AgentAccountActionResult>("agent_account_update", {
+      tool,
+      id,
+      name: patch.name ?? null,
+      note: patch.note ?? null,
+    }),
+  /** 用本机当前登录 / 配置更新指定账号档案的快照。 */
+  agentAccountRecapture: (tool: string, id: string) =>
+    invoke<AgentAccountActionResult>("agent_account_recapture", { tool, id }),
+  /** 删除账号档案（只删 Nexum 保存的快照，不改动本机当前配置）。 */
+  agentAccountRemove: (tool: string, id: string) =>
+    invoke<AgentAccountActionResult>("agent_account_remove", { tool, id }),
 };

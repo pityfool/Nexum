@@ -8,6 +8,8 @@ import {
   type UpdateInfo,
 } from "@/lib/api";
 import { AccountsPanel } from "@/components/AccountsPanel";
+import { AgentAccountsPanel } from "@/components/AgentAccountsPanel";
+import { AgentSessionsPage } from "@/components/AgentSessionsPage";
 import { CrossMigratePanel } from "@/components/CrossMigratePanel";
 import { PlatformSoon } from "@/components/PlatformSoon";
 import { SessionsPage } from "@/components/SessionsPage";
@@ -42,14 +44,37 @@ type Page =
   | "settings"
   | "updates";
 
-/** 仅做「账号切换」的工具平台（不提供 WorkBuddy 的会话 / 空间 / 任务管理）。 */
+/** 账号切换 + 会话管理的工具平台（不提供 WorkBuddy 的空间 / 任务管理）。 */
 const TOOL_PLATFORM_IDS = ["codebuddy-ide", "codebuddy-cli", "vscode-codebuddy"];
+
+/** 仅提供「会话管理」的 AI 工具应用（与 cc-switch 已支持平台对齐的 16 个会话来源）。 */
+const AGENT_TOOL_PLATFORM_IDS = [
+  "claude-code",
+  "codex",
+  "gemini-cli",
+  "copilot-cli",
+  "qoder-cli",
+  "opencode",
+  "openclaw",
+  "hermes",
+  "pi",
+  "omp",
+  "mcode",
+  "kimi",
+  "dsh",
+  "agy",
+  "grokbuild",
+  "zcode",
+];
 
 const PAGE_META: Record<Page, { title: string; desc: string }> = {
   accounts: { title: "账号管理", desc: "管理你的账号：OAuth 扫码添加、导入导出，或一键切换登录" },
   cross: { title: "跨平台迁移", desc: "把会话记录与项目分组在不同 AI 智能体平台之间迁移（例如 WorkBuddy ↔ Codex），规划中" },
   sessions: { title: "会话管理", desc: "查看、搜索、改标题、置顶、换空间 / 任务分组，软删可恢复" },
-  "tool-sessions": { title: "会话管理", desc: "只读浏览该工具保存在本机的会话记录" },
+  "tool-sessions": {
+    title: "会话管理",
+    desc: "管理该应用保存在本机的会话：查看正文、重命名、置顶、移入回收站、恢复与彻底删除",
+  },
   spaces: { title: "空间管理", desc: "管理空间分组与目录，合并同名重复空间，删除进入回收站" },
   tasks: { title: "任务管理", desc: "用任务分组把一组会话归到一起，随时增删成员" },
   overview: { title: "平台介绍", desc: "该平台的能力规划与接入进度" },
@@ -135,24 +160,32 @@ export default function App() {
 
   const active = useMemo(() => platforms.find((p) => p.id === activeId) || null, [platforms, activeId]);
   const isToolPlatform = !!active && TOOL_PLATFORM_IDS.includes(active.id);
+  const isAgentToolPlatform = !!active && AGENT_TOOL_PLATFORM_IDS.includes(active.id);
 
   function selectPlatform(p: PlatformInfo) {
     setActiveId(p.id);
-    setPage(p.supported ? "accounts" : "overview");
+    // 有账号切换能力的进账号页；仅会话管理的直接进入该应用的「会话管理」；其余展示平台介绍。
+    if (p.accounts) setPage("accounts");
+    else if (p.sessions) setPage("tool-sessions");
+    else setPage("overview");
   }
 
   const updateReady = !!(update?.ok && update.hasUpdate);
   const meta =
     isToolPlatform && page === "accounts" && active
-      ? { title: "账号切换", desc: active.tagline }
-      : PAGE_META[page];
+      ? { title: "账号管理", desc: active.tagline }
+      : isAgentToolPlatform && page === "accounts" && active
+        ? { title: "账号管理", desc: `${active.name} · 捕获本机登录 / 配置并一键切换，切换前自动备份` }
+        : isAgentToolPlatform && page === "tool-sessions" && active
+          ? { title: "会话管理", desc: `${active.name} · 查看正文、重命名、置顶、移入回收站与彻底删除` }
+          : PAGE_META[page];
   const showStatus = page === "accounts" && activeId === "workbuddy";
 
   return (
     <div className="flex h-full w-full">
       {/* ================= 一级侧栏：应用（平台）切换 ================= */}
       <aside
-        className="relative z-10 flex w-[92px] shrink-0 flex-col items-center gap-1 border-r px-2 pb-4 pt-5"
+        className="relative z-10 flex w-[92px] shrink-0 flex-col items-center gap-1 overflow-y-auto border-r px-2 pb-4 pt-5"
         style={{ background: "var(--panel-2)", borderColor: "var(--border)" }}
       >
         <div className="mb-4" title="Nexum · AI Agent Control">
@@ -229,48 +262,52 @@ export default function App() {
               {active ? active.name : "平台"}
             </div>
             {active?.supported ? (
-              isToolPlatform ? (
+              active.id === "workbuddy" ? (
                 <>
                   <NavItem
-                    icon={<SwapIcon size={17} />}
-                    label="账号切换"
+                    icon={<UsersIcon size={17} />}
+                    label="账号管理"
                     active={page === "accounts"}
                     onClick={() => setPage("accounts")}
                   />
                   <NavItem
                     icon={<ChatIcon size={17} />}
                     label="会话管理"
-                    active={page === "tool-sessions"}
-                    onClick={() => setPage("tool-sessions")}
+                    active={page === "sessions"}
+                    onClick={() => setPage("sessions")}
+                  />
+                  <NavItem
+                    icon={<FolderIcon size={17} />}
+                    label="空间管理"
+                    active={page === "spaces"}
+                    onClick={() => setPage("spaces")}
+                  />
+                  <NavItem
+                    icon={<ChecklistIcon size={17} />}
+                    label="任务管理"
+                    active={page === "tasks"}
+                    onClick={() => setPage("tasks")}
                   />
                 </>
               ) : (
-              <>
-                <NavItem
-                  icon={<UsersIcon size={17} />}
-                  label="账号管理"
-                  active={page === "accounts"}
-                  onClick={() => setPage("accounts")}
-                />
-                <NavItem
-                  icon={<ChatIcon size={17} />}
-                  label="会话管理"
-                  active={page === "sessions"}
-                  onClick={() => setPage("sessions")}
-                />
-                <NavItem
-                  icon={<FolderIcon size={17} />}
-                  label="空间管理"
-                  active={page === "spaces"}
-                  onClick={() => setPage("spaces")}
-                />
-                <NavItem
-                  icon={<ChecklistIcon size={17} />}
-                  label="任务管理"
-                  active={page === "tasks"}
-                  onClick={() => setPage("tasks")}
-                />
-              </>
+                <>
+                  {active.accounts ? (
+                    <NavItem
+                      icon={<UsersIcon size={17} />}
+                      label="账号管理"
+                      active={page === "accounts"}
+                      onClick={() => setPage("accounts")}
+                    />
+                  ) : null}
+                  {active.sessions ? (
+                    <NavItem
+                      icon={<ChatIcon size={17} />}
+                      label="会话管理"
+                      active={page === "tool-sessions"}
+                      onClick={() => setPage("tool-sessions")}
+                    />
+                  ) : null}
+                </>
               )
             ) : (
               <NavItem
@@ -379,14 +416,22 @@ export default function App() {
               <AccountsPanel payload={payload} onChanged={setPayload} onRefreshed={refresh} />
             ) : null}
 
+            {page === "accounts" && isAgentToolPlatform && active ? (
+              <AgentAccountsPanel key={active.id} platformId={active.id} />
+            ) : null}
+
             {page === "cross" ? <CrossMigratePanel platforms={platforms} /> : null}
 
             {page === "sessions" && active?.supported && payload ? (
               <SessionsPage payload={payload} />
             ) : null}
 
-            {page === "tool-sessions" && isToolPlatform ? (
+            {page === "tool-sessions" && isToolPlatform && active ? (
               <ToolSessionsPage platformId={active.id} />
+            ) : null}
+
+            {page === "tool-sessions" && isAgentToolPlatform && active ? (
+              <AgentSessionsPage key={active.id} platformId={active.id} />
             ) : null}
 
             {page === "spaces" && active?.supported && payload ? (
@@ -419,7 +464,7 @@ export default function App() {
               />
             ) : null}
 
-            {page === "accounts" && active?.supported && !isToolPlatform ? (
+            {page === "accounts" && activeId === "workbuddy" && active?.supported ? (
               <p className="px-1 pb-1 text-[11px] leading-relaxed" style={{ color: "var(--muted)" }}>
                 切换与合并会改写本机登录态与数据库，执行前会自动备份；建议在 WorkBuddy 未保存内容时操作。
               </p>

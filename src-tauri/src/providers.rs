@@ -1,12 +1,13 @@
 //! 多平台（AI 智能体工具）注册表。
 //!
-//! 本工具定位是「多智能体平台 · 账号与会话数据管理面板」。目前只完整实现 **WorkBuddy**
-//! （国内版 / 国际版）；Codex、Claude Code、Gemini CLI、Cursor 等作为**计划中**平台预留：
-//! 侧边栏可切换、可展示能力矩阵，但操作入口会提示未实现。
+//! 本工具定位是「个人 AI 会话资产管理器 · 多智能体平台账号与会话管理面板」。
+//! 每个平台/应用有各自的能力开关：
+//! - `accounts`：是否支持在本工具内管理 / 切换账号（WorkBuddy、CodeBuddy IDE / CLI、VS Code 插件，
+//!   以及 16 个 AI 工具平台的账号档案管理）；
+//! - `sessions`：是否支持在本工具内管理会话（WorkBuddy + 上述工具 + 16 个 AI 工具平台）。
 //!
-//! 扩展一个新平台时，理想的做法是为该平台提供一套与 `accounts / auth_file / migrate /
-//! switch` 同形的实现，并在这里把 `status` 从 `planned` 改为 `supported`。
-//! 前端仅依赖本注册表返回的元数据渲染，无需为每个平台写死 UI。
+//! 尚未接入任何能力的平台保持 `status: "planned"`（例如 Cursor）：侧边栏可切换、可展示能力矩阵，
+//! 但操作入口会提示未实现。前端仅依赖本注册表返回的元数据渲染，新增平台/能力时只改这里与对应后端模块。
 
 use serde_json::{json, Value};
 
@@ -24,6 +25,10 @@ struct PlatformDef {
     tagline: &'static str,
     /// 状态：supported / planned。
     status: &'static str,
+    /// 是否支持在本工具内切换 / 管理登录账号。
+    accounts: bool,
+    /// 是否支持在本工具内管理会话（对应应用页下的「会话管理」）。
+    sessions: bool,
     /// 该平台内的档位/变体（如 WorkBuddy 的国内版/国际版）。
     variants: Vec<(&'static str, &'static str)>,
     /// 能力矩阵：(能力名, 是否已实现)。
@@ -39,12 +44,15 @@ fn all_platforms() -> Vec<PlatformDef> {
             name: "WorkBuddy",
             tagline: "CodeBuddy 桌面客户端 · 单库多账号",
             status: SUPPORTED,
+            accounts: true,
+            sessions: true,
             variants: vec![("cn", "国内版"), ("ai", "国际版")],
             capabilities: vec![
                 ("账号库（含凭据）", true),
                 ("一键切换登录", true),
                 ("数据归属迁移", true),
                 ("按组去重", true),
+                ("会话 / 空间 / 任务管理", true),
             ],
             locations: vec![
                 ("国内版数据根", "~/.workbuddy"),
@@ -57,12 +65,15 @@ fn all_platforms() -> Vec<PlatformDef> {
             name: "CodeBuddy IDE",
             tagline: "CodeBuddy 桌面 IDE · 一键切换登录",
             status: SUPPORTED,
+            accounts: true,
+            sessions: true,
             variants: vec![("cn", "国内版"), ("ai", "国际版")],
             capabilities: vec![
                 ("检测安装与运行状态", true),
                 ("读取当前登录账号", true),
                 ("一键切换账号", true),
                 ("关闭并重启客户端", true),
+                ("会话管理（重命名 / 置顶 / 回收站）", true),
             ],
             locations: vec![
                 ("国内版数据目录", "%APPDATA%\\CodeBuddy CN"),
@@ -75,17 +86,21 @@ fn all_platforms() -> Vec<PlatformDef> {
             name: "CodeBuddy CLI",
             tagline: "CodeBuddy 命令行智能体 · 一键切换默认账号",
             status: SUPPORTED,
+            accounts: true,
+            sessions: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("检测配置与运行状态", true),
                 ("读取当前登录账号", true),
                 ("一键切换默认账号", true),
                 ("自动同步档位缓存", true),
+                ("会话管理（重命名 / 置顶 / 回收站）", true),
             ],
             locations: vec![
                 ("配置文件", "~/.codebuddy/settings.json"),
                 ("状态记录", "~/.codebuddy-rotate/state.json"),
                 ("运行时缓存", "~/.codebuddy/local_storage"),
+                ("会话目录", "~/.codebuddy/projects"),
             ],
         },
         PlatformDef {
@@ -93,12 +108,15 @@ fn all_platforms() -> Vec<PlatformDef> {
             name: "VS Code CodeBuddy 插件",
             tagline: "VS Code 内的 CodeBuddy 扩展 · 一键切换登录",
             status: SUPPORTED,
+            accounts: true,
+            sessions: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("检测插件与运行状态", true),
                 ("读取当前登录账号", true),
                 ("一键切换账号", true),
                 ("关闭并重启 VS Code", true),
+                ("会话管理（重命名 / 置顶 / 回收站）", true),
             ],
             locations: vec![
                 ("数据目录", "%APPDATA%\\Code"),
@@ -109,47 +127,315 @@ fn all_platforms() -> Vec<PlatformDef> {
         PlatformDef {
             id: "claude-code",
             name: "Claude Code",
-            tagline: "Anthropic 官方 CLI 智能体",
-            status: PLANNED,
+            tagline: "Anthropic 官方 CLI 智能体 · 账号与会话管理",
+            status: SUPPORTED,
+            accounts: true,
+            sessions: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
-                ("账号/凭据管理", false),
-                ("会话历史管理", false),
+                ("会话管理（查看 / 重命名 / 置顶 / 回收站）", true),
+                ("复制恢复命令（claude --resume）", true),
+                ("账号管理（捕获当前 / 一键切换 / 备份）", true),
                 ("配置迁移", false),
             ],
-            locations: vec![("配置目录", "~/.claude")],
+            locations: vec![
+                ("配置目录", "~/.claude"),
+                ("会话目录", "~/.claude/projects"),
+            ],
         },
         PlatformDef {
             id: "codex",
-            name: "Codex CLI",
-            tagline: "OpenAI 官方 CLI 智能体",
-            status: PLANNED,
+            name: "Codex",
+            tagline: "OpenAI 官方 CLI 智能体 · 账号与会话管理",
+            status: SUPPORTED,
+            accounts: true,
+            sessions: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
-                ("账号/凭据管理", false),
-                ("会话历史管理", false),
+                ("会话管理（查看 / 重命名 / 置顶 / 回收站）", true),
+                ("复制恢复命令（codex resume）", true),
+                ("账号管理（捕获当前 / 一键切换 / 备份）", true),
                 ("配置迁移", false),
             ],
-            locations: vec![("配置目录", "~/.codex")],
+            locations: vec![
+                ("配置目录", "~/.codex"),
+                ("会话目录", "~/.codex/sessions"),
+                ("归档会话", "~/.codex/archived_sessions"),
+            ],
         },
         PlatformDef {
             id: "gemini-cli",
             name: "Gemini CLI",
-            tagline: "Google 官方 CLI 智能体",
-            status: PLANNED,
+            tagline: "Google 官方 CLI 智能体 · 账号与会话管理",
+            status: SUPPORTED,
+            accounts: true,
+            sessions: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
-                ("账号/凭据管理", false),
-                ("会话历史管理", false),
+                ("会话管理（查看 / 重命名 / 置顶 / 回收站）", true),
+                ("复制恢复命令（gemini --resume）", true),
+                ("账号管理（捕获当前 / 一键切换 / 备份）", true),
                 ("配置迁移", false),
             ],
-            locations: vec![("配置目录", "~/.gemini")],
+            locations: vec![
+                ("配置目录", "~/.gemini"),
+                ("会话目录", "~/.gemini/tmp"),
+            ],
+        },
+        PlatformDef {
+            id: "copilot-cli",
+            name: "GitHub Copilot CLI",
+            tagline: "GitHub 官方 CLI 智能体 · 账号与会话管理",
+            status: SUPPORTED,
+            accounts: true,
+            sessions: true,
+            variants: vec![("default", "默认")],
+            capabilities: vec![
+                ("会话管理（查看 / 重命名 / 置顶 / 回收站）", true),
+                ("复制恢复命令（copilot --resume=）", true),
+                ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("配置迁移", false),
+            ],
+            locations: vec![
+                ("配置目录", "~/.copilot"),
+                ("会话目录", "~/.copilot/session-state"),
+            ],
+        },
+        PlatformDef {
+            id: "qoder-cli",
+            name: "Qoder CLI",
+            tagline: "Qoder 命令行智能体 · 账号与会话管理",
+            status: SUPPORTED,
+            accounts: true,
+            sessions: true,
+            variants: vec![("default", "默认")],
+            capabilities: vec![
+                ("会话管理（查看 / 重命名 / 置顶 / 回收站）", true),
+                ("复制恢复命令（qodercli / qoderclicn --resume）", true),
+                ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("配置迁移", false),
+            ],
+            locations: vec![
+                ("国际版会话目录", "~/.qoder/projects"),
+                ("国内版会话目录", "~/.qoder-cn/projects"),
+            ],
+        },
+        PlatformDef {
+            id: "opencode",
+            name: "OpenCode",
+            tagline: "开源终端编程智能体 · 账号与会话管理",
+            status: SUPPORTED,
+            accounts: true,
+            sessions: true,
+            variants: vec![("default", "默认")],
+            capabilities: vec![
+                ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
+                ("复制恢复命令（opencode -s <id>）", true),
+                ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("配置迁移", false),
+            ],
+            locations: vec![
+                ("会话目录（JSON）", "~/.local/share/opencode/storage"),
+                ("会话数据库（SQLite）", "~/.local/share/opencode/opencode.db"),
+            ],
+        },
+        PlatformDef {
+            id: "openclaw",
+            name: "OpenClaw",
+            tagline: "OpenClaw 智能体网关 · 账号与会话管理",
+            status: SUPPORTED,
+            accounts: true,
+            sessions: true,
+            variants: vec![("default", "默认")],
+            capabilities: vec![
+                ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
+                ("复制恢复命令（在网关侧恢复）", true),
+                ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("配置迁移", false),
+            ],
+            locations: vec![
+                ("数据目录", "~/.openclaw"),
+                ("会话存储", "~/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite"),
+            ],
+        },
+        PlatformDef {
+            id: "hermes",
+            name: "Hermes",
+            tagline: "Hermes 智能体 · 账号与会话管理",
+            status: SUPPORTED,
+            accounts: true,
+            sessions: true,
+            variants: vec![("default", "默认")],
+            capabilities: vec![
+                ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
+                ("复制恢复命令（在 Hermes 内恢复）", true),
+                ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("配置迁移", false),
+            ],
+            locations: vec![
+                ("数据目录（Windows）", "%LOCALAPPDATA%\\hermes"),
+                ("数据目录（macOS / Linux）", "~/.hermes"),
+            ],
+        },
+        PlatformDef {
+            id: "pi",
+            name: "Pi",
+            tagline: "Pi 终端编程智能体 · 账号与会话管理",
+            status: SUPPORTED,
+            accounts: true,
+            sessions: true,
+            variants: vec![("default", "默认")],
+            capabilities: vec![
+                ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
+                ("复制恢复命令（pi --session <path>）", true),
+                ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("配置迁移", false),
+            ],
+            locations: vec![
+                ("会话目录", "~/.pi/agent/sessions"),
+                ("恢复命令", "pi --session <path>"),
+            ],
+        },
+        PlatformDef {
+            id: "omp",
+            name: "Oh My Pi",
+            tagline: "Pi 的分支智能体 · 账号与会话管理",
+            status: SUPPORTED,
+            accounts: true,
+            sessions: true,
+            variants: vec![("default", "默认")],
+            capabilities: vec![
+                ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
+                ("复制恢复命令（omp --resume <path>）", true),
+                ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("配置迁移", false),
+            ],
+            locations: vec![
+                ("会话目录", "~/.omp/agent/sessions"),
+                ("恢复命令", "omp --resume <path>"),
+            ],
+        },
+        PlatformDef {
+            id: "mcode",
+            name: "MiniMax Code",
+            tagline: "MiniMax Code TUI / 桌面端 · 账号与会话管理",
+            status: SUPPORTED,
+            accounts: true,
+            sessions: true,
+            variants: vec![("default", "默认")],
+            capabilities: vec![
+                ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
+                ("复制恢复命令（mcode --session <id>）", true),
+                ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("配置迁移", false),
+            ],
+            locations: vec![
+                ("数据目录", "~/.minimax"),
+                ("会话数据库", "~/.minimax/v2/sqlite/runtime-state.sqlite"),
+            ],
+        },
+        PlatformDef {
+            id: "kimi",
+            name: "Kimi Code",
+            tagline: "Kimi Code 命令行智能体 · 账号与会话管理",
+            status: SUPPORTED,
+            accounts: true,
+            sessions: true,
+            variants: vec![("default", "默认")],
+            capabilities: vec![
+                ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
+                ("复制恢复命令（kimi --session <id>）", true),
+                ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("配置迁移", false),
+            ],
+            locations: vec![
+                ("数据目录", "~/.kimi-code"),
+                ("会话目录", "~/.kimi-code/sessions/<workspace>/<sid>"),
+            ],
+        },
+        PlatformDef {
+            id: "dsh",
+            name: "DeepSeek Harness",
+            tagline: "DeepSeek Harness 编程智能体 · 账号与会话管理",
+            status: SUPPORTED,
+            accounts: true,
+            sessions: true,
+            variants: vec![("default", "默认")],
+            capabilities: vec![
+                ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
+                ("复制恢复命令（在 Web UI 内恢复）", true),
+                ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("配置迁移", false),
+            ],
+            locations: vec![
+                ("数据目录", "~/.dsh"),
+                ("会话目录", "~/.dsh/sessions/<project>/<sid>/session.jsonl[.zstd]、session.vN.jsonl[.zstd]"),
+            ],
+        },
+        PlatformDef {
+            id: "agy",
+            name: "Antigravity",
+            tagline: "Google Antigravity 智能体 · 账号与会话管理",
+            status: SUPPORTED,
+            accounts: true,
+            sessions: true,
+            variants: vec![("default", "默认")],
+            capabilities: vec![
+                ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
+                ("复制恢复命令（agy --conversation=<id>）", true),
+                ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("配置迁移", false),
+            ],
+            locations: vec![
+                ("CLI 会话目录", "~/.gemini/antigravity-cli/brain"),
+                ("桌面端会话目录", "~/.gemini/antigravity/brain"),
+            ],
+        },
+        PlatformDef {
+            id: "grokbuild",
+            name: "Grok Build",
+            tagline: "Grok Build 命令行智能体 · 账号与会话管理",
+            status: SUPPORTED,
+            accounts: true,
+            sessions: true,
+            variants: vec![("default", "默认")],
+            capabilities: vec![
+                ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
+                ("复制恢复命令（grok --resume <id>）", true),
+                ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("配置迁移", false),
+            ],
+            locations: vec![
+                ("会话目录", "~/.grok/sessions"),
+                ("归档目录", "~/.grok/archived_sessions"),
+            ],
+        },
+        PlatformDef {
+            id: "zcode",
+            name: "ZCode",
+            tagline: "ZCode 编程智能体 · 账号与会话管理",
+            status: SUPPORTED,
+            accounts: true,
+            sessions: true,
+            variants: vec![("default", "默认")],
+            capabilities: vec![
+                ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
+                ("复制恢复命令（在 ZCode 内恢复）", true),
+                ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("配置迁移", false),
+            ],
+            locations: vec![
+                ("数据目录", "~/.zcode"),
+                ("会话数据库", "~/.zcode/cli/db/db.sqlite"),
+            ],
         },
         PlatformDef {
             id: "cursor",
             name: "Cursor",
             tagline: "AI 代码编辑器",
             status: PLANNED,
+            accounts: false,
+            sessions: false,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("账号/凭据管理", false),
@@ -172,6 +458,8 @@ pub fn platforms_payload() -> Value {
                 "tagline": p.tagline,
                 "status": p.status,
                 "supported": p.status == SUPPORTED,
+                "accounts": p.accounts,
+                "sessions": p.sessions,
                 "variants": p.variants.iter().map(|(id, label)| json!({
                     "id": id, "label": label,
                 })).collect::<Vec<Value>>(),
@@ -192,19 +480,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workbuddy_and_tool_platforms_supported_others_planned() {
+    fn platforms_declare_account_and_session_capabilities() {
         let payload = platforms_payload();
         let list = payload["platforms"].as_array().unwrap();
-        let supported = ["workbuddy", "codebuddy-ide", "codebuddy-cli", "vscode-codebuddy"];
-        for id in supported {
-            let p = list.iter().find(|p| p["id"] == id).unwrap();
+        let find = |id: &str| list.iter().find(|p| p["id"] == id).unwrap_or_else(|| panic!("缺少平台 {id}"));
+
+        // 账号切换 + 会话管理都具备的平台（WorkBuddy 与 CodeBuddy 系列）
+        for id in ["workbuddy", "codebuddy-ide", "codebuddy-cli", "vscode-codebuddy"] {
+            let p = find(id);
             assert_eq!(p["supported"], true, "{id} 应为 supported");
+            assert_eq!(p["accounts"], true, "{id} 应支持账号");
+            assert_eq!(p["sessions"], true, "{id} 应支持会话管理");
         }
-        for p in list {
-            let id = p["id"].as_str().unwrap_or("");
-            if !supported.contains(&id) {
-                assert_eq!(p["supported"], false, "{id} 应为 planned");
-            }
+        // 账号管理 + 会话管理都具备的 AI 工具平台（16 个会话来源）
+        for id in [
+            "claude-code", "codex", "gemini-cli", "copilot-cli", "qoder-cli",
+            "opencode", "openclaw", "hermes", "pi", "omp", "mcode", "kimi", "dsh", "agy",
+            "grokbuild", "zcode",
+        ] {
+            let p = find(id);
+            assert_eq!(p["supported"], true, "{id} 应为 supported");
+            assert_eq!(p["accounts"], true, "{id} 应支持账号管理");
+            assert_eq!(p["sessions"], true, "{id} 应支持会话管理");
         }
+        // 仅支持会话管理的工具应用不存在（保留能力声明的完整性检查）
+        let tool_platforms = list
+            .iter()
+            .filter(|p| p["id"] != "workbuddy" && p["sessions"] == true)
+            .count();
+        assert_eq!(tool_platforms, 19, "16 个 AI 工具 + CodeBuddy IDE / CLI / VS Code 插件");
+        // 尚未接入的平台仍为规划中
+        let cursor = find("cursor");
+        assert_eq!(cursor["supported"], false);
+        assert_eq!(cursor["sessions"], false);
     }
 }
