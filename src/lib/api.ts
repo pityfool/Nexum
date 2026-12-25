@@ -249,21 +249,29 @@ export interface SessionPatch {
 
 /** 会话正文中的一条消息（只读查看用）。 */
 export interface TranscriptMessage {
+  /** 消息在整个会话中的顺序号（0 起，按时间正序）。 */
+  seq: number;
   role: string;
   text: string;
   timestamp: number | null;
 }
 
-export interface SessionTranscript {
-  variant: Variant;
-  sessionId: string;
+/** 正文分页返回：首屏为最新一页，`nextCursor` 传给下一次的 `before` 继续取更早的消息。 */
+export interface TranscriptPage {
   /** 本机是否找到该会话的正文文件（云端 / 已清理的会话可能没有）。 */
   found: boolean;
   messages: TranscriptMessage[];
   count: number;
   totalMessages: number;
-  truncated: boolean;
-  maxMessages: number;
+  /** 是否还有更早的消息未加载。 */
+  hasMore: boolean;
+  /** 下一页游标（取更早一页时作为 `before` 传入）；无更多消息时为 null。 */
+  nextCursor: number | null;
+}
+
+export interface SessionTranscript extends TranscriptPage {
+  variant: Variant;
+  sessionId: string;
 }
 
 /** 去重组的单个会话成员。 */
@@ -507,7 +515,7 @@ export interface ToolSessionItem {
   archived: boolean;
   /** 是否已有扩展会话目录（`codebuddy.db`）记录；旧版历史索引里的会话为 false。 */
   dbBacked: boolean;
-  /** 是否支持在 Nexum 中修改（扩展类来源可改，CLI 只读）。 */
+  /** 是否支持在 Nexum 中修改（现在所有来源都支持，恒为 true；保留字段向后兼容）。 */
   canEdit: boolean;
 }
 
@@ -518,7 +526,8 @@ export interface ToolSessionUpdateResult {
   updated: number;
   customTitle: string | null;
   pinned: boolean;
-  revision: number;
+  /** 扩展目录 revision；写入历史索引 / CLI 时为 null。 */
+  revision: number | null;
 }
 
 /** 扩展会话删除返回：`backup` 为彻底删除前的数据库备份路径。 */
@@ -539,15 +548,9 @@ export interface ToolSessionsPayload {
   sessions: ToolSessionItem[];
 }
 
-export interface ToolSessionTranscript {
+export interface ToolSessionTranscript extends TranscriptPage {
   source: string;
   sessionId: string;
-  found: boolean;
-  messages: TranscriptMessage[];
-  count: number;
-  totalMessages: number;
-  truncated: boolean;
-  maxMessages: number;
 }
 
 export const api = {
@@ -618,9 +621,19 @@ export const api = {
       includeDeleted: opts.includeDeleted ?? false,
       limit: opts.limit ?? null,
     }),
-  /** 只读查看会话正文（解析本地 projects/*.jsonl，不改任何内容）。 */
-  sessionTranscript: (variant: Variant, sessionId: string) =>
-    invoke<SessionTranscript>("session_transcript", { variant, id: sessionId }),
+  /** 只读查看会话正文（解析本地 projects/*.jsonl，不改任何内容）；默认最新一页，`before` 向前翻页。 */
+  sessionTranscript: (
+    variant: Variant,
+    sessionId: string,
+    before?: number | null,
+    limit?: number | null
+  ) =>
+    invoke<SessionTranscript>("session_transcript", {
+      variant,
+      id: sessionId,
+      before: before ?? null,
+      limit: limit ?? null,
+    }),
   sessionUpdate: (variant: Variant, sessionId: string, patch: SessionPatch) =>
     invoke<{ ok: boolean; id: string }>("session_update", { variant, sessionId, patch }),
   sessionsDelete: (variant: Variant, ids: string[], hard = false) =>
@@ -699,8 +712,18 @@ export const api = {
   // 其它工具平台会话
   toolSessionsList: (source: string) =>
     invoke<ToolSessionsPayload>("tool_sessions_list", { source }),
-  toolSessionTranscript: (source: string, id: string) =>
-    invoke<ToolSessionTranscript>("tool_session_transcript", { source, id }),
+  toolSessionTranscript: (
+    source: string,
+    id: string,
+    before?: number | null,
+    limit?: number | null
+  ) =>
+    invoke<ToolSessionTranscript>("tool_session_transcript", {
+      source,
+      id,
+      before: before ?? null,
+      limit: limit ?? null,
+    }),
   /** 修改扩展会话：重命名（title 留空恢复默认标题）与置顶（pin）。 */
   toolSessionUpdate: (source: string, id: string, patch: { title?: string; pin?: boolean }) =>
     invoke<ToolSessionUpdateResult>("tool_session_update", { source, id, patch }),

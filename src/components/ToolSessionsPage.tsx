@@ -3,10 +3,10 @@ import {
   api,
   type ToolSessionItem,
   type ToolSessionsPayload,
-  type ToolSessionTranscript,
 } from "@/lib/api";
 import { formatTime } from "@/lib/format";
 import { Badge, Button, Card, Field, Modal, Notice, Spinner, Switch, TextButton, inputStyle } from "./ui";
+import { TranscriptViewer } from "./TranscriptViewer";
 
 /** 工具平台 id → 会话数据来源。 */
 const PLATFORM_SOURCE: Record<string, string> = {
@@ -17,9 +17,9 @@ const PLATFORM_SOURCE: Record<string, string> = {
 
 const SOURCE_HINT: Record<string, string> = {
   "vscode-ext":
-    "管理 VS Code 内 CodeBuddy 扩展保存在本机的会话（%LOCALAPPDATA%\\CodeBuddyExtension\\Data\\<账号>\\VSCode\\…）：重命名、置顶、移入回收站、恢复与彻底删除，写入扩展自己的会话目录（codebuddy.db）。",
+    "管理 VS Code 内 CodeBuddy 扩展保存在本机的会话（%LOCALAPPDATA%\\CodeBuddyExtension\\Data\\<账号>\\VSCode\\…）：重命名、置顶、移入回收站、恢复与彻底删除。有目录记录的写入扩展会话目录（codebuddy.db），只存在于旧版历史索引的写入索引与本地状态。",
   "codebuddy-cli":
-    "浏览 CodeBuddy CLI 保存在本机的会话（~/.codebuddy/projects/…）。CLI 会话是本地 .jsonl 记录，当前版本仅支持浏览与查看对话内容。",
+    "管理 CodeBuddy CLI 保存在本机的会话（~/.codebuddy/projects/…）：重命名会向 .jsonl 追加 custom-title 记录，置顶记在本地状态，移入回收站会把会话文件移到 ~/.nexum/trash/，恢复时移回，彻底删除前先备份。",
   "codebuddy-ide":
     "管理 CodeBuddy IDE 保存在本机的会话：重命名、置顶、移入回收站、恢复与彻底删除，写入 IDE 的扩展会话目录（codebuddy.db）。",
 };
@@ -177,7 +177,7 @@ export function ToolSessionsPage({ platformId }: { platformId: string }) {
       if (kind === "purge") {
         const warn = r.warnings && r.warnings.length > 0 ? `；${r.warnings.join("；")}` : "";
         ok(
-          `已彻底删除 ${r.changed} 条会话${r.backup ? "（删除前已备份扩展会话数据库）" : ""}${warn}`
+          `已彻底删除 ${r.changed} 条会话${r.backup ? "（删除前已自动备份）" : ""}${warn}`
         );
       } else {
         ok(`已把 ${r.changed} 条会话移入回收站，可在「回收站」里恢复`);
@@ -431,7 +431,6 @@ export function ToolSessionsPage({ platformId }: { platformId: string }) {
                     {s.model ? <Badge tone="neutral">{s.model}</Badge> : null}
                     {s.deletedAt !== null ? <Badge tone="danger">回收站</Badge> : null}
                     {!s.dbBacked && editable ? <Badge tone="neutral">旧版索引</Badge> : null}
-                    {editable && !s.canEdit ? <Badge tone="warn">只读</Badge> : null}
                   </span>
                   <span
                     className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px]"
@@ -488,7 +487,7 @@ export function ToolSessionsPage({ platformId }: { platformId: string }) {
 
         <p className="text-[11px] leading-relaxed" style={{ color: "var(--muted)" }}>
           {editable
-            ? "点击会话标题或内容区可查看对话记录（只读）。重命名 / 置顶 / 删除会直接写入扩展自己的会话目录（codebuddy.db），并沿用扩展的版本号（revision）与写入方标记；如果 VS Code（或 CodeBuddy IDE）正打开对应工作区，重新加载窗口后即可看到变化。会话正文内容不会被修改，彻底删除前会自动备份扩展会话数据库。"
+            ? "点击会话标题或内容区可查看对话记录（只读）。重命名 / 置顶 / 删除都可以直接操作：有目录记录的扩展会话写入 codebuddy.db（沿用扩展的 revision 与写入方标记），只存在于旧版索引的会话写入历史索引与本地状态，CLI 会话写入 .jsonl 与本地状态；会话正文内容不会被修改，彻底删除前会自动备份。"
             : "点击会话标题或内容区可查看对话记录（只读）。"}
         </p>
       </Card>
@@ -537,8 +536,8 @@ export function ToolSessionsPage({ platformId }: { platformId: string }) {
       >
         {confirm?.kind === "purge" ? (
           <Notice tone="danger">
-            将彻底删除 {confirmCount} 条会话：删除扩展会话目录记录（及关联记录），并删除本机的历史会话目录（含消息正文与附件），无法恢复。
-            删除前会自动备份扩展会话数据库（~/.nexum/backups/tool-sessions/）。
+            将彻底删除 {confirmCount} 条会话：删除会话目录记录 / 历史索引 / CLI 会话文件（含消息正文与附件），无法恢复。
+            删除前会自动备份到 ~/.nexum/backups/tool-sessions/。
           </Notice>
         ) : (
           <p className="text-[13px] leading-relaxed">
@@ -636,7 +635,7 @@ function ToolSessionEditDialog({
         </div>
         {!session.dbBacked ? (
           <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--muted)" }}>
-            这条会话目前只存在于旧版历史索引中，保存时会按扩展的导入格式在扩展会话目录里补一条记录。
+            这条会话没有扩展目录记录：能确定工作区路径时会按导入格式补建记录，否则写入旧版历史索引与 Nexum 本地状态。
           </p>
         ) : null}
       </div>
@@ -644,7 +643,7 @@ function ToolSessionEditDialog({
   );
 }
 
-/** 只读查看单条工具会话的对话内容。 */
+/** 只读查看单条工具会话的对话内容：默认最新消息，向上滚动懒加载更早的消息。 */
 function ToolSessionViewer({
   source,
   session,
@@ -654,31 +653,6 @@ function ToolSessionViewer({
   session: ToolSessionItem;
   onClose: () => void;
 }) {
-  const [loading, setLoading] = useState(true);
-  const [data, setData] = useState<ToolSessionTranscript | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let alive = true;
-    setLoading(true);
-    setData(null);
-    setError(null);
-    api
-      .toolSessionTranscript(source, session.id)
-      .then((r) => {
-        if (alive) setData(r);
-      })
-      .catch((e) => {
-        if (alive) setError(errText(e));
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [source, session.id]);
-
   const meta = [
     session.uid ? session.accountLabel : null,
     session.workspace ? `工作区 · ${session.workspace}` : null,
@@ -712,47 +686,20 @@ function ToolSessionViewer({
         </>
       }
     >
-      {loading ? (
-        <div className="flex flex-col items-center gap-2 py-12 text-[12px]" style={{ color: "var(--muted)" }}>
-          <Spinner size={16} />
-          <span>正在读取会话内容…</span>
-        </div>
-      ) : error ? (
-        <Notice tone="danger">读取会话内容失败：{error}</Notice>
-      ) : !data || !data.found ? (
-        <Notice tone="info">本机没有找到这条会话的正文文件，可能已被清理或只保留了索引记录。</Notice>
-      ) : data.messages.length === 0 ? (
-        <Notice tone="info">这个会话里没有可显示的用户 / 助手消息（可能只有工具调用，或对话尚未开始）。</Notice>
-      ) : (
-        <div className="flex flex-col gap-3">
-          {data.truncated ? (
-            <Notice tone="warn">
-              会话内容较长，仅显示前 {data.messages.length} 条消息（共 {data.totalMessages} 条），超长单条消息也已截断。
-            </Notice>
-          ) : null}
-          {data.messages.map((m, i) => {
-            const isUser = m.role === "user";
-            const label = isUser ? "你" : m.role === "assistant" ? "助手" : m.role;
-            return (
-              <div key={i} className="flex flex-col gap-1">
-                <div className="flex items-center gap-2 text-[11px]" style={{ color: "var(--muted)" }}>
-                  <Badge tone={isUser ? "accent" : "neutral"}>{label}</Badge>
-                  {m.timestamp ? <span>{formatTime(m.timestamp)}</span> : null}
-                </div>
-                <div
-                  className="whitespace-pre-wrap break-words rounded-xl border px-3.5 py-2.5 text-[13px] leading-relaxed"
-                  style={{
-                    borderColor: isUser ? "var(--brand-border)" : "var(--border)",
-                    background: isUser ? "var(--brand-soft)" : "var(--panel-2)",
-                  }}
-                >
-                  {m.text}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
+      <TranscriptViewer
+        resetKey={`${source}:${session.id}`}
+        load={(before) => api.toolSessionTranscript(source, session.id, before)}
+        notFound={
+          <Notice tone="info">
+            本机没有找到这条会话的正文文件，可能已被清理或只保留了索引记录。
+          </Notice>
+        }
+        empty={
+          <Notice tone="info">
+            这个会话里没有可显示的用户 / 助手消息（可能只有工具调用，或对话尚未开始）。
+          </Notice>
+        }
+      />
     </Modal>
   );
 }

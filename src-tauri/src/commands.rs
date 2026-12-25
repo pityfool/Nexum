@@ -241,10 +241,15 @@ pub fn sessions_list(
     )
 }
 
-/// 只读查看某个会话的对话内容（解析本地正文 jsonl）。
+/// 只读查看某个会话的对话内容（本地正文 jsonl），从最新消息开始分页返回。
 #[tauri::command]
-pub fn session_transcript(variant: String, id: String) -> Result<Value, String> {
-    sessions::transcript(&variant, &id)
+pub fn session_transcript(
+    variant: String,
+    id: String,
+    before: Option<usize>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    sessions::transcript(&variant, &id, before, limit)
 }
 
 /// 更新单条会话：标题（自定义）/ 置顶 / 归属空间 / 任务分组。
@@ -466,10 +471,15 @@ pub async fn tool_sessions_list(source: String) -> Result<Value, String> {
     run_blocking(move || crate::tool_sessions::list(&source)).await
 }
 
-/// 只读查看某个工具平台会话的对话内容。
+/// 只读查看某个工具平台会话的对话内容（默认最新一页，`before` 向前翻页）。
 #[tauri::command]
-pub async fn tool_session_transcript(source: String, id: String) -> Result<Value, String> {
-    run_blocking(move || crate::tool_sessions::transcript(&source, &id)).await
+pub async fn tool_session_transcript(
+    source: String,
+    id: String,
+    before: Option<usize>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    run_blocking(move || crate::tool_sessions::transcript(&source, &id, before, limit)).await
 }
 
 /// 修改扩展会话（重命名 / 置顶）。

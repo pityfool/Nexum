@@ -2,20 +2,29 @@
 //!
 //! 数据布局：
 //! - VS Code 插件与 CodeBuddy IDE：`%LOCALAPPDATA%\CodeBuddyExtension\Data\<uid>\<VSCode|CodeBuddyIDE>\<ns>\history\<wsHash>\...`
-//!   - 列表：`<wsHash>/index.json` 的 `conversations`（id / name / type / createdAt / lastMessageAt）
+//!   - 列表：`<wsHash>/index.json` 的 `conversations`（id / name / nameSource / type / createdAt / lastMessageAt）
 //!   - 扩展自己的会话目录：`<uid>/<VSCode|CodeBuddyIDE>/codebuddy.db` 的 `conversations` 表
 //!     （`custom_title` 重命名、`pinned` 置顶、`deleted_at` 软删、`revision` 乐观锁、`updated_by` 写入方）
 //!   - 版本号：`catalog_metadata.head_revision`（每次写入前 `+1`，`conversations.revision` 写同一值）
 //!   - 消息数：`<wsHash>/<convId>/index.json` 的 `messages`（跳过 `tool` 角色）
 //!   - 正文：`<wsHash>/<convId>/messages/<msgId>.json`（`message` 为字符串化 JSON，`extra.isHelperMessage` 过滤辅助消息）
-//! - CodeBuddy CLI：`~/.codebuddy/projects/<编码 cwd>/<sessionId>.jsonl`（`type == "message"` 行，只读）
+//! - CodeBuddy CLI：`~/.codebuddy/projects/<编码 cwd>/<sessionId>.jsonl`（`type == "message"` 行；
+//!   `custom-title` 行为重命名记录；同目录还有 `<sid>.file-rollback.ndjson`、`<sid>/` 侧目录与
+//!   `~/.codebuddy/file-history/<sid>/` 文件历史）
 //!
-//! 写入策略：与扩展自身的 catalog 命令保持一致（先递增 `head_revision`、按旧 `revision` 做条件更新、
-//! 写 `updated_by`）；旧版只在历史索引里出现的会话在首次写入时按扩展导入格式补一条目录记录。
-//! 列表按置顶优先、最近消息时间倒序。
+//! 写入策略：
+//! - 扩展类来源与扩展 catalog 命令保持一致（先递增 `head_revision`、按旧 `revision` 做条件更新、
+//!   写 `updated_by`）；旧版只在历史索引里的会话在首次写入时按扩展导入格式补一条目录记录。
+//!   既没有目录记录、也无法确定工作区路径的旧版空会话，直接改历史索引（`name` / `nameSource: "user"`）
+//!   并把置顶 / 回收站状态记在 `~/.nexum/tool-sessions-state.json`。
+//! - CLI 来源：重命名向 `.jsonl` 追加 `custom-title` 记录（清空标题时先备份再去掉旧记录）；
+//!   软删把会话文件移入 `~/.nexum/trash/tool-sessions-cli/`，恢复时移回；彻底删除前备份到
+//!   `~/.nexum/backups/tool-sessions/`；置顶与暂存元数据记在本地状态文件。
+//! - 列表按置顶优先、最近消息时间倒序。
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use base64::{engine::general_purpose, Engine as _};
@@ -25,8 +34,7 @@ use serde_json::{json, Value};
 use crate::db;
 use crate::paths;
 use crate::sessions::{
-    clean_user_text, content_text, parse_transcript, strip_blocks, TRANSCRIPT_MAX_CHARS,
-    TRANSCRIPT_MAX_MESSAGES,
+    clean_user_text, content_text, paginate_transcript, parse_transcript, strip_blocks,
 };
 
 pub const SOURCE_VSCODE_EXT: &str = "vscode-ext";
@@ -48,8 +56,99 @@ fn ext_data_root() -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| d.join("CodeBuddyExtension").join("Data"))
 }
 
-fn cli_projects_root() -> PathBuf {
-    paths::home_dir().join(".codebuddy").join("projects")
+/// 一次工具会话操作涉及的全部本机路径（真实环境或测试临时目录）。
+struct ToolEnv {
+    ext_root: Option<PathBuf>,
+    cli_projects: PathBuf,
+    state_path: PathBuf,
+    cli_trash_root: PathBuf,
+    backup_root: PathBuf,
+}
+
+impl ToolEnv {
+    fn real() -> Self {
+        let home = paths::home_dir();
+        let nexum = home.join(".nexum");
+        Self {
+            ext_root: ext_data_root(),
+            cli_projects: home.join(".codebuddy").join("projects"),
+            state_path: nexum.join("tool-sessions-state.json"),
+            cli_trash_root: nexum.join("trash").join("tool-sessions-cli"),
+            backup_root: nexum.join("backups").join("tool-sessions"),
+        }
+    }
+
+    fn ext_root(&self) -> Result<&Path, String> {
+        self.ext_root
+            .as_deref()
+            .ok_or_else(|| "找不到本机数据目录".to_string())
+    }
+
+    /// 每次操作独立的备份目录（时间戳 + 标签，避免同一秒内覆盖）。
+    fn new_backup_dir(&self, tag: &str) -> PathBuf {
+        let stamp = format!(
+            "{}-{}",
+            chrono::Local::now().format("%Y%m%d-%H%M%S"),
+            db::now_ms().rem_euclid(1000)
+        );
+        self.backup_root.join(format!("{stamp}-{tag}"))
+    }
+}
+
+/// 本地状态文件结构（`~/.nexum/tool-sessions-state.json`）：
+/// - `sessions[<复合 id>]`：扩展旧版索引会话的 `customTitle` / `baseName` / `pinned` / `pinnedAt` /
+///   `deletedAt` / `stash`（软删时从历史索引摘下来的原始条目），以及 CLI 会话的 `pinned` / `pinnedAt`；
+/// - `cliTrash[<复合 id>]`：CLI 软删会话的元数据快照与在其回收站目录里的位置。
+fn empty_local_state() -> Value {
+    json!({ "version": 1, "sessions": {}, "cliTrash": {} })
+}
+
+fn load_local_state(path: &Path) -> Value {
+    let mut state = read_json(path)
+        .filter(|v| v.is_object())
+        .unwrap_or_else(empty_local_state);
+    if let Some(obj) = state.as_object_mut() {
+        obj.entry("version".to_string()).or_insert(json!(1));
+        for key in ["sessions", "cliTrash"] {
+            if !obj.get(key).map(Value::is_object).unwrap_or(false) {
+                obj.insert(key.to_string(), json!({}));
+            }
+        }
+    }
+    state
+}
+
+fn save_local_state(path: &Path, state: &Value) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建本地会话状态目录失败：{e}"))?;
+    }
+    write_json_atomic(path, state)
+}
+
+fn state_get<'a>(state: &'a Value, section: &str, key: &str) -> Option<&'a Value> {
+    state.get(section).and_then(|m| m.get(key))
+}
+
+/// 取出（必要时创建）本地状态里的一个条目。
+fn state_entry<'a>(state: &'a mut Value, section: &str, key: &str) -> &'a mut Value {
+    let obj = state.as_object_mut().expect("state 必须是对象");
+    let sec = obj
+        .entry(section.to_string())
+        .or_insert_with(|| json!({}));
+    if !sec.is_object() {
+        *sec = json!({});
+    }
+    let map = sec.as_object_mut().expect("section 必须是对象");
+    map.entry(key.to_string()).or_insert_with(|| json!({}));
+    map.get_mut(key).expect("条目必须存在")
+}
+
+fn state_remove(state: &mut Value, section: &str, key: &str) -> bool {
+    state
+        .get_mut(section)
+        .and_then(|v| v.as_object_mut())
+        .map(|m| m.remove(key).is_some())
+        .unwrap_or(false)
 }
 
 fn ext_segment(source: &str) -> Option<&'static str> {
@@ -350,8 +449,8 @@ fn composite_key(source: &str, uid: &str, ns: &str, ws: &str, conv_id: &str) -> 
     format!("{source}|{uid}|{ns}|{ws}|{conv_id}")
 }
 
-fn list_ext(source: &str) -> Result<Value, String> {
-    let Some(root) = ext_data_root() else {
+fn list_ext(source: &str, env: &ToolEnv) -> Result<Value, String> {
+    let Some(root) = env.ext_root.as_deref() else {
         return Ok(json!({
             "source": source,
             "sourceLabel": source_label(source),
@@ -361,11 +460,13 @@ fn list_ext(source: &str) -> Result<Value, String> {
             "sessions": [],
         }));
     };
-    list_ext_at(source, &root)
+    list_ext_at(source, root, &env.state_path)
 }
 
-fn list_ext_at(source: &str, root: &Path) -> Result<Value, String> {
+fn list_ext_at(source: &str, root: &Path, state_path: &Path) -> Result<Value, String> {
     let segment = ext_segment(source).unwrap_or("VSCode");
+    let state = load_local_state(state_path);
+    let sessions_state = state.get("sessions").and_then(|v| v.as_object());
     let mut sessions: Vec<Value> = Vec::new();
     let mut total_convs = 0usize;
 
@@ -431,7 +532,31 @@ fn list_ext_at(source: &str, root: &Path) -> Result<Value, String> {
                     let Some(convs) = index.get("conversations").and_then(|v| v.as_array()) else {
                         continue;
                     };
-                    for conv in convs {
+                    let mut conv_list: Vec<Value> = convs.clone();
+                    // 追加本地暂存（软删）的旧版索引会话，便于在回收站里查看 / 恢复 / 彻底删除
+                    let prefix = format!("{source}|{uid}|{ns}|{ws}|");
+                    if let Some(map) = sessions_state {
+                        for (k, ov) in map {
+                            if !k.starts_with(&prefix) {
+                                continue;
+                            }
+                            let Some(stash) = ov.get("stash").filter(|v| v.is_object()) else {
+                                continue;
+                            };
+                            let stash_id = stash.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                            if stash_id.is_empty() {
+                                continue;
+                            }
+                            if conv_list
+                                .iter()
+                                .any(|c| c.get("id").and_then(|v| v.as_str()) == Some(stash_id))
+                            {
+                                continue;
+                            }
+                            conv_list.push(stash.clone());
+                        }
+                    }
+                    for conv in &conv_list {
                         let Some(conv_id) = conv
                             .get("id")
                             .and_then(|v| v.as_str())
@@ -449,7 +574,10 @@ fn list_ext_at(source: &str, root: &Path) -> Result<Value, String> {
                             .unwrap_or("")
                             .trim()
                             .to_string();
-                        let db_title = meta
+                        let idx_is_custom = conv.get("nameSource").and_then(|v| v.as_str())
+                            == Some("user")
+                            && !idx_name.is_empty();
+                        let mut db_title = meta
                             .and_then(|m| m.title.as_deref())
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
@@ -458,8 +586,13 @@ fn list_ext_at(source: &str, root: &Path) -> Result<Value, String> {
                             .and_then(|m| m.workspace.clone())
                             .filter(|s| !s.trim().is_empty())
                             .or_else(|| ns_workspace.clone());
+                        let session_key = composite_key(source, &uid, &ns, &ws, conv_id);
+                        let ov = sessions_state.and_then(|m| m.get(&session_key));
                         let mut first_user_text: Option<String> = None;
-                        if (idx_name.is_empty() && db_title.is_none()) || workspace.is_none() {
+                        if (idx_name.is_empty() && db_title.is_none())
+                            || workspace.is_none()
+                            || idx_is_custom
+                        {
                             if let Some(mid) = first_user_id.as_deref() {
                                 if let Some(msg) = read_ext_message(&conv_dir, mid) {
                                     if workspace.is_none() {
@@ -472,23 +605,47 @@ fn list_ext_at(source: &str, root: &Path) -> Result<Value, String> {
                                 }
                             }
                         }
-                        // 自动标题：历史索引名 → 扩展目录标题 → 首条用户消息
-                        let auto_title = if !idx_name.is_empty() {
-                            idx_name
-                        } else if let Some(t) = db_title {
-                            t
+                        let first_line_title = first_user_text
+                            .as_deref()
+                            .map(|t| truncate_chars(t.lines().next().unwrap_or(t), 60))
+                            .filter(|t| !t.is_empty());
+                        // 自动（默认）标题：历史索引的自动名 → 扩展目录标题 → 首条用户消息
+                        let mut auto_title = if idx_is_custom {
+                            None
+                        } else if !idx_name.is_empty() {
+                            Some(idx_name.clone())
                         } else {
-                            first_user_text
-                                .as_deref()
-                                .map(|t| truncate_chars(t.lines().next().unwrap_or(t), 60))
-                                .filter(|t| !t.is_empty())
-                                .unwrap_or_else(|| "未命名会话".to_string())
+                            db_title.clone()
                         };
-                        let custom_title = meta
+                        if auto_title.is_none() {
+                            auto_title = ov
+                                .and_then(|v| v.get("baseName"))
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                        }
+                        if auto_title.is_none() {
+                            auto_title = db_title.take().or_else(|| first_line_title.clone());
+                        }
+                        let auto_title = auto_title.unwrap_or_else(|| "未命名会话".to_string());
+                        let db_custom = meta
                             .and_then(|m| m.custom_title.as_deref())
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
+                        let local_custom = ov
+                            .and_then(|v| v.get("customTitle"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        // 目录记录中的 custom_title 优先；旧版仅索引会话使用索引 nameSource=user / 本地记录
+                        let custom_title = if meta.is_some() {
+                            db_custom
+                        } else {
+                            local_custom.or_else(|| idx_is_custom.then(|| idx_name.clone()))
+                        };
                         let title = custom_title.clone().unwrap_or_else(|| auto_title.clone());
                         let created_at = parse_ts(conv.get("createdAt"));
                         let mut last_message_at = parse_ts(conv.get("lastMessageAt"));
@@ -506,8 +663,24 @@ fn list_ext_at(source: &str, root: &Path) -> Result<Value, String> {
                             .and_then(|v| v.as_str())
                             .unwrap_or("craft")
                             .to_string();
+                        let (pinned, pinned_at, deleted_at, archived) = match meta {
+                            Some(m) => (
+                                m.pinned,
+                                m.pinned_at,
+                                m.deleted_at,
+                                m.archived_at.is_some(),
+                            ),
+                            None => (
+                                ov.and_then(|v| v.get("pinned"))
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false),
+                                ov.and_then(|v| v.get("pinnedAt")).and_then(|v| v.as_i64()),
+                                ov.and_then(|v| v.get("deletedAt")).and_then(|v| v.as_i64()),
+                                false,
+                            ),
+                        };
                         sessions.push(json!({
-                            "id": composite_key(source, &uid, &ns, &ws, conv_id),
+                            "id": session_key,
                             "convId": conv_id,
                             "source": source,
                             "uid": uid,
@@ -523,12 +696,12 @@ fn list_ext_at(source: &str, root: &Path) -> Result<Value, String> {
                             "messageCount": msg_count,
                             "type": kind,
                             "model": model,
-                            "pinned": meta.map(|m| m.pinned).unwrap_or(false),
-                            "pinnedAt": meta.and_then(|m| m.pinned_at),
-                            "deletedAt": meta.and_then(|m| m.deleted_at),
-                            "archived": meta.map(|m| m.archived_at.is_some()).unwrap_or(false),
+                            "pinned": pinned,
+                            "pinnedAt": pinned_at,
+                            "deletedAt": deleted_at,
+                            "archived": archived,
                             "dbBacked": meta.is_some(),
-                            "canEdit": meta.is_some() || workspace.is_some(),
+                            "canEdit": true,
                         }));
                     }
                 }
@@ -558,6 +731,7 @@ fn list_ext_at(source: &str, root: &Path) -> Result<Value, String> {
 
 struct CliInfo {
     title: Option<String>,
+    custom_title: Option<String>,
     cwd: Option<String>,
     created_at: i64,
     last_ts: i64,
@@ -565,10 +739,11 @@ struct CliInfo {
     first_user_text: Option<String>,
 }
 
-/// 扫描单个 CLI 会话 jsonl：只解析 `session-meta` / `ai-title` / `message` 行。
+/// 扫描单个 CLI 会话 jsonl：只解析 `session-meta` / `ai-title` / `custom-title` / `message` 行。
 fn scan_cli_session(path: &Path) -> CliInfo {
     let mut info = CliInfo {
         title: None,
+        custom_title: None,
         cwd: None,
         created_at: 0,
         last_ts: 0,
@@ -590,46 +765,71 @@ fn scan_cli_session(path: &Path) -> CliInfo {
         if trimmed.is_empty() {
             continue;
         }
+        let maybe_custom = trimmed.contains("custom-title");
         let is_meta = trimmed.contains("\"type\":\"session-meta\"");
         let is_title = trimmed.contains("\"type\":\"ai-title\"");
         let is_msg = trimmed.contains("\"type\":\"message\"");
-        if !is_meta && !is_title && !is_msg {
+        if !is_meta && !is_title && !is_msg && !maybe_custom {
             continue;
         }
         let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        if is_meta {
-            if info.cwd.is_none() {
-                info.cwd = obj
-                    .get("cwd")
+        match obj.get("type").and_then(|v| v.as_str()) {
+            Some("session-meta") => {
+                if info.cwd.is_none() {
+                    info.cwd = obj
+                        .get("cwd")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+                continue;
+            }
+            Some("custom-title") => {
+                // 取最后一条非空的 custom-title（与扩展 / CLI 读取规则一致）
+                if let Some(t) = obj
+                    .get("customTitle")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string);
+                {
+                    info.custom_title = Some(t.to_string());
+                }
+                if info.cwd.is_none() {
+                    info.cwd = obj
+                        .get("cwd")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+                continue;
             }
-            continue;
-        }
-        if is_title {
-            if info.title.is_none() {
-                let title = obj
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| obj.get("aiTitle").and_then(|v| v.as_str()))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                info.title = title;
+            Some("ai-title") => {
+                if info.title.is_none() {
+                    let title = obj
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| obj.get("aiTitle").and_then(|v| v.as_str()))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    info.title = title;
+                }
+                if info.cwd.is_none() {
+                    info.cwd = obj
+                        .get("cwd")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+                continue;
             }
-            if info.cwd.is_none() {
-                info.cwd = obj
-                    .get("cwd")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-            }
-            continue;
+            Some("message") => {}
+            _ => continue,
         }
         // message 行
         let role = obj.get("role").and_then(|v| v.as_str()).unwrap_or("");
@@ -654,11 +854,27 @@ fn scan_cli_session(path: &Path) -> CliInfo {
     info
 }
 
-fn list_cli() -> Result<Value, String> {
-    let root = cli_projects_root();
+/// CLI 会话的自动标题：`ai-title` → 首条用户消息 → 未命名会话。
+fn cli_auto_title(info: &CliInfo) -> String {
+    info.title
+        .clone()
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            info.first_user_text
+                .as_deref()
+                .map(|t| truncate_chars(t.lines().next().unwrap_or(t), 60))
+                .filter(|t| !t.is_empty())
+        })
+        .unwrap_or_else(|| "未命名会话".to_string())
+}
+
+fn list_cli(env: &ToolEnv) -> Result<Value, String> {
+    let root = &env.cli_projects;
+    let state = load_local_state(&env.state_path);
+    let sessions_state = state.get("sessions").and_then(|v| v.as_object());
     let mut sessions: Vec<Value> = Vec::new();
     if root.is_dir() {
-        let mut proj_dirs: Vec<PathBuf> = std::fs::read_dir(&root)
+        let mut proj_dirs: Vec<PathBuf> = std::fs::read_dir(root)
             .into_iter()
             .flatten()
             .flatten()
@@ -699,21 +915,18 @@ fn list_cli() -> Result<Value, String> {
                     continue;
                 };
                 let info = scan_cli_session(&file);
-                if info.message_count == 0 && info.title.is_none() {
+                if info.message_count == 0
+                    && info.title.is_none()
+                    && info.custom_title.is_none()
+                {
                     continue;
                 }
                 let cwd_label = info.cwd.as_deref().map(last_segment);
-                let title = info
-                    .title
+                let auto_title = cli_auto_title(&info);
+                let custom_title = info.custom_title.clone().filter(|t| !t.is_empty());
+                let title = custom_title
                     .clone()
-                    .filter(|t| !t.is_empty())
-                    .or_else(|| {
-                        info.first_user_text
-                            .as_deref()
-                            .map(|t| truncate_chars(t.lines().next().unwrap_or(t), 60))
-                            .filter(|t| !t.is_empty())
-                    })
-                    .unwrap_or_else(|| "未命名会话".to_string());
+                    .unwrap_or_else(|| auto_title.clone());
                 let created_at = if info.created_at > 0 {
                     info.created_at
                 } else {
@@ -730,15 +943,22 @@ fn list_cli() -> Result<Value, String> {
                 } else {
                     mtime
                 };
+                let key = composite_key(SOURCE_CODEBUDDY_CLI, "", &proj, "", sid);
+                let ov = sessions_state.and_then(|m| m.get(&key));
+                let pinned = ov
+                    .and_then(|v| v.get("pinned"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let pinned_at = ov.and_then(|v| v.get("pinnedAt")).and_then(|v| v.as_i64());
                 sessions.push(json!({
-                    "id": composite_key(SOURCE_CODEBUDDY_CLI, "", &proj, "", sid),
+                    "id": key,
                     "convId": sid,
                     "source": SOURCE_CODEBUDDY_CLI,
                     "uid": "",
                     "accountLabel": "本机",
                     "title": title,
-                    "rawTitle": title,
-                    "customTitle": null,
+                    "rawTitle": auto_title,
+                    "customTitle": custom_title,
                     "workspace": info.cwd,
                     "cwdLabel": cwd_label,
                     "workspaceHash": proj,
@@ -747,20 +967,75 @@ fn list_cli() -> Result<Value, String> {
                     "messageCount": info.message_count,
                     "type": "craft",
                     "model": null,
-                    "pinned": false,
-                    "pinnedAt": null,
+                    "pinned": pinned,
+                    "pinnedAt": pinned_at,
                     "deletedAt": null,
                     "archived": false,
                     "dbBacked": false,
-                    "canEdit": false,
+                    "canEdit": true,
                 }));
             }
         }
     }
+    // 回收站里的 CLI 会话（文件已移入 Nexum 回收站目录，列表里用快照展示）
+    if let Some(trash) = state.get("cliTrash").and_then(|v| v.as_object()) {
+        for (key, t) in trash {
+            let Some(sid) = t.get("sid").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(proj) = t.get("proj").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let custom_title = t
+                .get("customTitle")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let raw_title = t
+                .get("rawTitle")
+                .and_then(|v| v.as_str())
+                .unwrap_or("未命名会话")
+                .to_string();
+            let title = custom_title.clone().unwrap_or_else(|| raw_title.clone());
+            let ov = sessions_state.and_then(|m| m.get(key));
+            let workspace = t.get("workspace").and_then(|v| v.as_str());
+            sessions.push(json!({
+                "id": key,
+                "convId": sid,
+                "source": SOURCE_CODEBUDDY_CLI,
+                "uid": "",
+                "accountLabel": "本机",
+                "title": title,
+                "rawTitle": raw_title,
+                "customTitle": custom_title,
+                "workspace": workspace,
+                "cwdLabel": workspace.map(last_segment),
+                "workspaceHash": proj,
+                "createdAt": t.get("createdAt").and_then(|v| v.as_i64()).unwrap_or(0),
+                "lastMessageAt": t.get("lastMessageAt").and_then(|v| v.as_i64()).unwrap_or(0),
+                "messageCount": t.get("messageCount").and_then(|v| v.as_u64()).unwrap_or(0),
+                "type": t.get("type").and_then(|v| v.as_str()).unwrap_or("craft"),
+                "model": null,
+                "pinned": ov.and_then(|v| v.get("pinned")).and_then(|v| v.as_bool()).unwrap_or(false),
+                "pinnedAt": ov.and_then(|v| v.get("pinnedAt")).and_then(|v| v.as_i64()),
+                "deletedAt": t.get("deletedAt").and_then(|v| v.as_i64()),
+                "archived": false,
+                "dbBacked": false,
+                "canEdit": true,
+            }));
+        }
+    }
     sessions.sort_by(|a, b| {
-        let ta = a["lastMessageAt"].as_i64().unwrap_or(0);
-        let tb = b["lastMessageAt"].as_i64().unwrap_or(0);
-        tb.cmp(&ta)
+        let pa = a["pinned"].as_bool().unwrap_or(false);
+        let pb = b["pinned"].as_bool().unwrap_or(false);
+        pb.cmp(&pa).then_with(|| {
+            let ta = a["lastMessageAt"].as_i64().unwrap_or(0);
+            let tb = b["lastMessageAt"].as_i64().unwrap_or(0);
+            tb.cmp(&ta)
+        })
     });
     Ok(json!({
         "source": SOURCE_CODEBUDDY_CLI,
@@ -772,38 +1047,77 @@ fn list_cli() -> Result<Value, String> {
     }))
 }
 
-/// 列出某个工具平台的本地会话（只读）。
+/// 列出某个工具平台的本地会话（按置顶优先、最近消息时间倒序）。
 pub fn list(source: &str) -> Result<Value, String> {
+    let env = ToolEnv::real();
     match source.trim() {
-        SOURCE_VSCODE_EXT | SOURCE_CODEBUDDY_IDE => list_ext(source.trim()),
-        SOURCE_CODEBUDDY_CLI => list_cli(),
+        SOURCE_VSCODE_EXT | SOURCE_CODEBUDDY_IDE => list_ext(source.trim(), &env),
+        SOURCE_CODEBUDDY_CLI => list_cli(&env),
         other => Err(format!("不支持的会话来源: {other}")),
     }
 }
 
-/// 解析扩展会话正文。
-fn transcript_ext(source: &str, uid: &str, ns: &str, ws: &str, conv_id: &str) -> Value {
-    let segment = ext_segment(source).unwrap_or("VSCode");
-    let conv_dir = ext_data_root().map(|root| {
-        root.join(uid)
-            .join(segment)
-            .join(ns)
-            .join("history")
-            .join(ws)
-            .join(conv_id)
-    });
-    let Some(conv_dir) = conv_dir.filter(|p| p.is_dir()) else {
-        return json!({
-            "source": source,
-            "sessionId": composite_key(source, uid, ns, ws, conv_id),
-            "found": false,
-            "messages": [],
-            "count": 0,
-            "totalMessages": 0,
-            "truncated": false,
-            "maxMessages": TRANSCRIPT_MAX_MESSAGES,
-        });
+fn tool_transcript_payload(
+    source: &str,
+    session_id: &str,
+    found: bool,
+    all: Vec<Value>,
+    before: Option<usize>,
+    limit: Option<usize>,
+) -> Value {
+    let (messages, total, has_more, next_cursor) = paginate_transcript(all, before, limit);
+    json!({
+        "source": source,
+        "sessionId": session_id,
+        "found": found,
+        "messages": messages,
+        "count": messages.len(),
+        "totalMessages": total,
+        "hasMore": has_more,
+        "nextCursor": next_cursor,
+    })
+}
+
+/// 解析扩展会话正文（全量有效消息，分页交给 [`tool_transcript_payload`]）。
+fn transcript_ext(
+    source: &str,
+    uid: &str,
+    ns: &str,
+    ws: &str,
+    conv_id: &str,
+    before: Option<usize>,
+    limit: Option<usize>,
+) -> Value {
+    let session_id = composite_key(source, uid, ns, ws, conv_id);
+    let Some(root) = ext_data_root() else {
+        return tool_transcript_payload(source, &session_id, false, Vec::new(), before, limit);
     };
+    transcript_ext_at(&root, source, uid, ns, ws, conv_id, before, limit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transcript_ext_at(
+    root: &Path,
+    source: &str,
+    uid: &str,
+    ns: &str,
+    ws: &str,
+    conv_id: &str,
+    before: Option<usize>,
+    limit: Option<usize>,
+) -> Value {
+    let session_id = composite_key(source, uid, ns, ws, conv_id);
+    let segment = ext_segment(source).unwrap_or("VSCode");
+    let conv_dir = root
+        .join(uid)
+        .join(segment)
+        .join(ns)
+        .join("history")
+        .join(ws)
+        .join(conv_id);
+    if !conv_dir.is_dir() {
+        return tool_transcript_payload(source, &session_id, false, Vec::new(), before, limit);
+    }
     let index = read_json(&conv_dir.join("index.json"));
     let entries = index
         .as_ref()
@@ -811,9 +1125,7 @@ fn transcript_ext(source: &str, uid: &str, ns: &str, ws: &str, conv_id: &str) ->
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let mut messages: Vec<Value> = Vec::new();
-    let mut total = 0usize;
-    let mut truncated = false;
+    let mut all: Vec<Value> = Vec::new();
     for entry in &entries {
         let role_hint = entry.get("role").and_then(|v| v.as_str()).unwrap_or("");
         if role_hint == "tool" {
@@ -832,7 +1144,7 @@ fn transcript_ext(source: &str, uid: &str, ns: &str, ws: &str, conv_id: &str) ->
         if msg.helper || (msg.role != "user" && msg.role != "assistant") {
             continue;
         }
-        let mut text = if msg.role == "user" {
+        let text = if msg.role == "user" {
             clean_ext_user_text(&msg.text)
         } else {
             msg.text.trim().to_string()
@@ -840,52 +1152,43 @@ fn transcript_ext(source: &str, uid: &str, ns: &str, ws: &str, conv_id: &str) ->
         if text.is_empty() {
             continue;
         }
-        total += 1;
-        if messages.len() >= TRANSCRIPT_MAX_MESSAGES {
-            truncated = true;
-            continue;
-        }
-        if text.chars().count() > TRANSCRIPT_MAX_CHARS {
-            text = text.chars().take(TRANSCRIPT_MAX_CHARS).collect::<String>();
-            text.push_str("\n…（内容过长，已截断）");
-            truncated = true;
-        }
         let ts = (msg.timestamp > 0).then_some(msg.timestamp);
-        messages.push(json!({ "role": msg.role, "text": text, "timestamp": ts }));
+        all.push(json!({ "role": msg.role, "text": text, "timestamp": ts }));
     }
-    json!({
-        "source": source,
-        "sessionId": composite_key(source, uid, ns, ws, conv_id),
-        "found": true,
-        "messages": messages,
-        "count": messages.len(),
-        "totalMessages": total,
-        "truncated": truncated,
-        "maxMessages": TRANSCRIPT_MAX_MESSAGES,
-    })
+    tool_transcript_payload(source, &session_id, true, all, before, limit)
 }
 
 /// 解析 CodeBuddy CLI 会话正文（jsonl，复用 WorkBuddy 的 transcript 解析器）。
-fn transcript_cli(proj: &str, sid: &str) -> Value {
-    let path = cli_projects_root().join(proj).join(format!("{sid}.jsonl"));
-    let (messages, truncated, total) = match std::fs::File::open(&path) {
+fn transcript_cli_at(
+    projects_root: &Path,
+    proj: &str,
+    sid: &str,
+    before: Option<usize>,
+    limit: Option<usize>,
+) -> Value {
+    let path = projects_root.join(proj).join(format!("{sid}.jsonl"));
+    let all = match std::fs::File::open(&path) {
         Ok(f) => parse_transcript(BufReader::with_capacity(256 * 1024, f)),
-        Err(_) => (Vec::new(), false, 0),
+        Err(_) => Vec::new(),
     };
-    json!({
-        "source": SOURCE_CODEBUDDY_CLI,
-        "sessionId": composite_key(SOURCE_CODEBUDDY_CLI, "", proj, "", sid),
-        "found": path.is_file(),
-        "messages": messages,
-        "count": messages.len(),
-        "totalMessages": total,
-        "truncated": truncated,
-        "maxMessages": TRANSCRIPT_MAX_MESSAGES,
-    })
+    tool_transcript_payload(
+        SOURCE_CODEBUDDY_CLI,
+        &composite_key(SOURCE_CODEBUDDY_CLI, "", proj, "", sid),
+        path.is_file(),
+        all,
+        before,
+        limit,
+    )
 }
 
-/// 只读查看某个工具平台会话的对话内容。找不到时返回 `found = false`，不报错。
-pub fn transcript(source: &str, session_key: &str) -> Result<Value, String> {
+/// 只读查看某个工具平台会话的对话内容：默认返回最新一页，`before` 游标向前翻页。
+/// 找不到时返回 `found = false`，不报错。
+pub fn transcript(
+    source: &str,
+    session_key: &str,
+    before: Option<usize>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
     let source = source.trim();
     let key = session_key.trim();
     if key.is_empty() {
@@ -904,46 +1207,52 @@ pub fn transcript(source: &str, session_key: &str) -> Result<Value, String> {
             if uid.is_empty() || ns.is_empty() || ws.is_empty() || conv_id.is_empty() {
                 return Err("会话 id 缺少定位信息".to_string());
             }
-            Ok(transcript_ext(source, uid, ns, ws, conv_id))
+            Ok(transcript_ext(source, uid, ns, ws, conv_id, before, limit))
         }
         SOURCE_CODEBUDDY_CLI => {
             if ns.is_empty() || conv_id.is_empty() {
                 return Err("会话 id 缺少定位信息".to_string());
             }
-            Ok(transcript_cli(ns, conv_id))
+            let env = ToolEnv::real();
+            Ok(transcript_cli_at(
+                &env.cli_projects,
+                ns,
+                conv_id,
+                before,
+                limit,
+            ))
         }
         other => Err(format!("不支持的会话来源: {other}")),
     }
 }
 
 // ---------------------------------------------------------------------------
-// 扩展会话写操作：重命名 / 置顶 / 移入回收站 / 恢复 / 彻底删除
+// 工具会话写操作：重命名 / 置顶 / 移入回收站 / 恢复 / 彻底删除
 //
-// 写入扩展自己的会话目录 `codebuddy.db`（与扩展 catalog 命令同一套语义）：
-//   - 每次写入先 `catalog_metadata.head_revision + 1`，把新 revision 写入 `conversations.revision`，
-//     `updated_by` 标记为 `nexum`；
-//   - 更新语句带旧 `revision` 条件，若扩展同时改了同一条会话会返回冲突而不是静默覆盖；
-//   - 只在旧版历史索引里出现的会话，首次写入时按扩展导入格式补一条目录记录（需要能确定工作区路径）。
+// 绝对控制：VS Code 扩展（含只在历史索引里的旧版会话）、CodeBuddy IDE 与 CodeBuddy CLI
+// 的会话都可以在 Nexum 中重命名、置顶、软删、恢复与彻底删除。
+//   - 扩展目录里有记录（或能确定工作区路径、可按扩展导入格式补建记录）时写入
+//     `codebuddy.db`，与扩展 catalog 命令同一套语义（递增 `head_revision`、按旧
+//     `revision` 条件更新、`updated_by = nexum`）；
+//   - 扩展旧版仅索引会话（没有目录记录、也无法确定工作区路径）直接改 `<ws>/index.json`
+//     （`name` / `nameSource: "user"`），自定义标题、置顶与回收站暂存记在
+//     `~/.nexum/tool-sessions-state.json`；
+//   - CLI 会话重命名向 `<sid>.jsonl` 追加 `custom-title` 记录（清空标题时先备份再移除旧记录），
+//     置顶写本地状态，软删把会话文件移入 `~/.nexum/trash/tool-sessions-cli/`，恢复时移回，
+//     彻底删除前备份到 `~/.nexum/backups/tool-sessions/`。
 // ---------------------------------------------------------------------------
 
 const EXT_UPDATED_BY: &str = "nexum";
 const EXT_IDE_MAIN_RUNTIME_PROVIDER: &str = "codebuddy-ide-4";
 const MAX_EXT_TITLE_CHARS: usize = 120;
+const MAX_CLI_TITLE_CHARS: usize = 200;
 
 fn db_err(e: rusqlite::Error) -> String {
     format!("扩展会话库操作失败：{e}")
 }
 
-fn is_ext_source(source: &str) -> bool {
-    matches!(source, SOURCE_VSCODE_EXT | SOURCE_CODEBUDDY_IDE)
-}
-
 fn unsupported_source_error(source: &str) -> String {
-    if source == SOURCE_CODEBUDDY_CLI {
-        "CodeBuddy CLI 的会话是本地 .jsonl 记录，暂不支持在 Nexum 中修改".to_string()
-    } else {
-        format!("不支持的会话来源: {source}")
-    }
+    format!("不支持的会话来源: {source}")
 }
 
 /// 校验路径片段（工作区哈希 / 会话 id），避免拼接路径越出扩展数据目录。
@@ -991,6 +1300,36 @@ fn parse_ext_key(source: &str, session_key: &str) -> Result<ExtKey, String> {
     })
 }
 
+struct CliKey {
+    proj: String,
+    sid: String,
+}
+
+fn parse_cli_key(session_key: &str) -> Result<CliKey, String> {
+    let key = session_key.trim();
+    if key.is_empty() {
+        return Err("缺少会话 id".to_string());
+    }
+    let parts: Vec<&str> = key.split('|').collect();
+    if parts.len() != 5 {
+        return Err("会话 id 格式无效".to_string());
+    }
+    if !parts[0].is_empty() && parts[0] != SOURCE_CODEBUDDY_CLI {
+        return Err("会话来源与 id 不匹配".to_string());
+    }
+    let (proj, sid) = (parts[2], parts[4]);
+    if proj.is_empty() || sid.is_empty() {
+        return Err("会话 id 缺少定位信息".to_string());
+    }
+    if !safe_segment(proj) || !safe_segment(sid) {
+        return Err("会话 id 中的路径片段无效".to_string());
+    }
+    Ok(CliKey {
+        proj: proj.to_string(),
+        sid: sid.to_string(),
+    })
+}
+
 /// 扩展数据库路径：`<root>/<uid>/<VSCode|CodeBuddyIDE>/codebuddy.db`。
 fn ext_db_path(root: &Path, source: &str, uid: &str) -> Result<PathBuf, String> {
     let segment = ext_segment(source).ok_or_else(|| unsupported_source_error(source))?;
@@ -1014,6 +1353,10 @@ fn ext_ws_dir(root: &Path, source: &str, key: &ExtKey) -> Result<PathBuf, String
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default())
+}
+
+fn ext_index_path(root: &Path, source: &str, key: &ExtKey) -> Result<PathBuf, String> {
+    Ok(ext_ws_dir(root, source, key)?.join("index.json"))
 }
 
 /// 历史索引与正文里能拿到的会话信息（用于列表兜底与补建目录记录）。
@@ -1305,10 +1648,10 @@ fn ensure_ext_row(
         .ok_or_else(|| "写入扩展会话目录后未能读回这条会话".to_string())
 }
 
-fn validate_ext_title(title: &str) -> Result<String, String> {
+fn validate_title(title: &str, max_chars: usize) -> Result<String, String> {
     let trimmed = title.trim();
-    if trimmed.chars().count() > MAX_EXT_TITLE_CHARS {
-        return Err(format!("标题不能超过 {MAX_EXT_TITLE_CHARS} 个字符"));
+    if trimmed.chars().count() > max_chars {
+        return Err(format!("标题不能超过 {max_chars} 个字符"));
     }
     if trimmed.chars().any(|c| c.is_control()) {
         return Err("标题不能包含换行或控制字符".to_string());
@@ -1316,118 +1659,307 @@ fn validate_ext_title(title: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn require_rw_db(path: &Path) -> Result<Connection, String> {
-    if !path.is_file() {
-        return Err(format!(
-            "未找到扩展会话数据库：{}（该账号还没有生成扩展会话目录记录）",
-            path.display()
-        ));
-    }
-    db::open_rw(path)
-}
-
-/// 修改扩展会话：`patch` 支持 `title`（留空恢复默认标题）与 `pin`（置顶 / 取消置顶）。
-pub fn update(source: &str, session_key: &str, patch: &Value) -> Result<Value, String> {
-    let source = source.trim();
-    if !is_ext_source(source) {
-        return Err(unsupported_source_error(source));
-    }
-    let root = ext_data_root().ok_or_else(|| "找不到本机数据目录".to_string())?;
-    update_at(&root, source, session_key, patch)
-}
-
-fn update_at(root: &Path, source: &str, session_key: &str, patch: &Value) -> Result<Value, String> {
-    let key = parse_ext_key(source, session_key)?;
-    let title_patch: Option<Option<String>> = match patch.get("title") {
-        None => None,
-        Some(Value::Null) => Some(None),
+fn parse_title_patch(patch: &Value, max_chars: usize) -> Result<Option<Option<String>>, String> {
+    match patch.get("title") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
         Some(Value::String(s)) => {
-            let clean = validate_ext_title(s)?;
-            Some((!clean.is_empty()).then_some(clean))
+            let clean = validate_title(s, max_chars)?;
+            Ok(Some((!clean.is_empty()).then_some(clean)))
         }
-        Some(_) => return Err("标题参数无效".to_string()),
+        Some(_) => Err("标题参数无效".to_string()),
+    }
+}
+
+fn parse_pin_patch(patch: &Value) -> Result<Option<bool>, String> {
+    match patch.get("pin") {
+        None => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err("置顶参数无效".to_string()),
+    }
+}
+
+/// 打开扩展目录并取得（必要时按导入格式补建）会话记录；无法使用扩展目录
+/// （数据库文件不存在或无法确定工作区路径）时返回 `None`，改走历史索引 + 本地状态。
+fn open_ext_write(
+    root: &Path,
+    source: &str,
+    key: &ExtKey,
+    ctx: &ExtConvCtx,
+) -> Result<Option<(Connection, ExtDbMeta)>, String> {
+    let dbp = ext_db_path(root, source, &key.uid)?;
+    if !dbp.is_file() {
+        return Ok(None);
+    }
+    let conn = db::open_rw(&dbp)?;
+    if let Some(row) = fetch_ext_row(&conn, &key.uid, &key.conv_id)? {
+        return Ok(Some((conn, row)));
+    }
+    let Some(workspace) = ctx
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
     };
-    let pin_patch: Option<bool> = match patch.get("pin") {
-        None => None,
-        Some(Value::Bool(b)) => Some(*b),
-        Some(_) => return Err("置顶参数无效".to_string()),
+    if workspace_identity(workspace).is_err() {
+        return Ok(None);
+    }
+    let row = db::in_transaction(&conn, || ensure_ext_row(&conn, key, ctx))?;
+    Ok(Some((conn, row)))
+}
+
+/// 修改 `<ws>/index.json` 中指定会话条目的字段；返回是否找到该条目。
+fn edit_index_entry(
+    root: &Path,
+    source: &str,
+    key: &ExtKey,
+    edit: impl FnOnce(&mut serde_json::Map<String, Value>),
+) -> Result<bool, String> {
+    let index_path = ext_index_path(root, source, key)?;
+    let Some(mut index) = read_json(&index_path) else {
+        return Ok(false);
     };
+    let Some(convs) = index.get_mut("conversations").and_then(|v| v.as_array_mut()) else {
+        return Ok(false);
+    };
+    let Some(entry) = convs
+        .iter_mut()
+        .find(|c| c.get("id").and_then(|v| v.as_str()) == Some(key.conv_id.as_str()))
+    else {
+        return Ok(false);
+    };
+    let Some(obj) = entry.as_object_mut() else {
+        return Ok(false);
+    };
+    edit(obj);
+    write_json_atomic(&index_path, &index)?;
+    Ok(true)
+}
+
+/// 旧版仅索引会话的重命名：改写历史索引（`name` / `nameSource: "user"`）并记录本地自定义标题。
+fn legacy_rename(
+    root: &Path,
+    source: &str,
+    key: &ExtKey,
+    ctx: &ExtConvCtx,
+    state: &mut Value,
+    title_patch: &Option<Option<String>>,
+) -> Result<(usize, Option<String>), String> {
+    let session_key = composite_key(source, &key.uid, &key.ns, &key.ws, &key.conv_id);
+    let current_custom = state_get(state, "sessions", &session_key)
+        .and_then(|v| v.get("customTitle"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let Some(next_title) = title_patch else {
+        return Ok((0, current_custom));
+    };
+    let fallback_base = (!ctx.name.trim().is_empty()).then(|| ctx.name.clone());
+    match next_title {
+        Some(title) => {
+            let base_name = state_get(state, "sessions", &session_key)
+                .and_then(|v| v.get("baseName"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or(fallback_base);
+            edit_index_entry(root, source, key, |obj| {
+                obj.insert("name".to_string(), Value::String(title.clone()));
+                obj.insert("nameSource".to_string(), Value::String("user".to_string()));
+            })?;
+            let entry = state_entry(state, "sessions", &session_key);
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("customTitle".to_string(), Value::String(title.clone()));
+                if let Some(base) = base_name {
+                    obj.entry("baseName".to_string())
+                        .or_insert(Value::String(base));
+                }
+            }
+            Ok((1, Some(title.clone())))
+        }
+        None => {
+            let base_name = state_get(state, "sessions", &session_key)
+                .and_then(|v| v.get("baseName"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or(fallback_base);
+            let restored = base_name.unwrap_or_default();
+            edit_index_entry(root, source, key, |obj| {
+                if restored.is_empty() {
+                    obj.remove("name");
+                } else {
+                    obj.insert("name".to_string(), Value::String(restored.clone()));
+                }
+                obj.remove("nameSource");
+            })?;
+            let entry = state_entry(state, "sessions", &session_key);
+            if let Some(obj) = entry.as_object_mut() {
+                obj.remove("customTitle");
+                obj.remove("baseName");
+            }
+            Ok((1, None))
+        }
+    }
+}
+
+fn set_state_pinned(state: &mut Value, session_key: &str, pinned: bool) {
+    let entry = state_entry(state, "sessions", session_key);
+    let Some(obj) = entry.as_object_mut() else {
+        return;
+    };
+    obj.insert("pinned".to_string(), Value::Bool(pinned));
+    if pinned {
+        if !obj.get("pinnedAt").map(Value::is_i64).unwrap_or(false) {
+            obj.insert("pinnedAt".to_string(), json!(db::now_ms()));
+        }
+    } else {
+        obj.remove("pinnedAt");
+    }
+}
+
+/// 修改会话：`patch` 支持 `title`（留空恢复默认标题）与 `pin`（置顶 / 取消置顶）。
+pub fn update(source: &str, session_key: &str, patch: &Value) -> Result<Value, String> {
+    let env = ToolEnv::real();
+    update_with_env(&env, source.trim(), session_key, patch)
+}
+
+fn update_with_env(
+    env: &ToolEnv,
+    source: &str,
+    session_key: &str,
+    patch: &Value,
+) -> Result<Value, String> {
+    match source {
+        SOURCE_VSCODE_EXT | SOURCE_CODEBUDDY_IDE => update_ext_at(env, source, session_key, patch),
+        SOURCE_CODEBUDDY_CLI => update_cli_at(env, session_key, patch),
+        other => Err(unsupported_source_error(other)),
+    }
+}
+
+fn update_ext_at(
+    env: &ToolEnv,
+    source: &str,
+    session_key: &str,
+    patch: &Value,
+) -> Result<Value, String> {
+    let key = parse_ext_key(source, session_key)?;
+    let title_patch = parse_title_patch(patch, MAX_EXT_TITLE_CHARS)?;
+    let pin_patch = parse_pin_patch(patch)?;
     if title_patch.is_none() && pin_patch.is_none() {
         return Err("没有可更新的字段".to_string());
     }
+    let root = env.ext_root()?;
+    let id = composite_key(source, &key.uid, &key.ns, &key.ws, &key.conv_id);
+    let mut state = load_local_state(&env.state_path);
+    let legacy_deleted = state_get(&state, "sessions", &id)
+        .and_then(|v| v.get("deletedAt"))
+        .and_then(|v| v.as_i64())
+        .is_some();
+    if legacy_deleted {
+        if title_patch.is_some() {
+            return Err("这条会话已在回收站中，请先恢复后再重命名".to_string());
+        }
+        if pin_patch.is_some() {
+            return Err("这条会话已在回收站中，请先恢复后再置顶".to_string());
+        }
+    }
     let ctx = inspect_ext_conv(root, source, &key)?;
-    let dbp = ext_db_path(root, source, &key.uid)?;
-    let conn = require_rw_db(&dbp)?;
-    let out = db::in_transaction(&conn, || {
-        let mut row = ensure_ext_row(&conn, &key, &ctx)?;
-        let mut updated = 0usize;
-        let mut custom_title = row.custom_title.clone();
-        if let Some(next_title) = &title_patch {
-            if row.deleted_at.is_some() {
-                return Err("这条会话已在回收站中，请先恢复后再重命名".to_string());
+    if let Some((conn, row)) = open_ext_write(root, source, &key, &ctx)? {
+        let out = db::in_transaction(&conn, || {
+            let mut row = row;
+            let mut updated = 0usize;
+            let mut custom_title = row.custom_title.clone();
+            if let Some(next_title) = &title_patch {
+                if row.deleted_at.is_some() {
+                    return Err("这条会话已在回收站中，请先恢复后再重命名".to_string());
+                }
+                let rev = next_revision(&conn)?;
+                let changes = conn
+                    .execute(
+                        "UPDATE conversations SET custom_title = ?1, discovery_empty = 0, \
+                         revision = ?2, updated_by = ?3 \
+                         WHERE id = ?4 AND user_id = ?5 AND deleted_at IS NULL AND revision = ?6",
+                        params![next_title, rev, EXT_UPDATED_BY, key.conv_id, key.uid, row.revision],
+                    )
+                    .map_err(db_err)?;
+                if changes != 1 {
+                    return Err("会话已被其它程序修改，请刷新后重试".to_string());
+                }
+                row.revision = rev;
+                row.custom_title = next_title.clone();
+                custom_title = next_title.clone();
+                updated += 1;
             }
-            let rev = next_revision(&conn)?;
-            let changes = conn
-                .execute(
-                    "UPDATE conversations SET custom_title = ?1, discovery_empty = 0, \
-                     revision = ?2, updated_by = ?3 \
-                     WHERE id = ?4 AND user_id = ?5 AND deleted_at IS NULL AND revision = ?6",
-                    params![next_title, rev, EXT_UPDATED_BY, key.conv_id, key.uid, row.revision],
-                )
-                .map_err(db_err)?;
-            if changes != 1 {
-                return Err("会话已被其它程序修改，请刷新后重试".to_string());
+            if let Some(pinned) = pin_patch {
+                if row.deleted_at.is_some() {
+                    return Err("这条会话已在回收站中，请先恢复后再置顶".to_string());
+                }
+                let now = db::now_ms();
+                let pinned_at = if pinned {
+                    Some(row.pinned_at.unwrap_or(now))
+                } else {
+                    None
+                };
+                let rev = next_revision(&conn)?;
+                let changes = conn
+                    .execute(
+                        "UPDATE conversations SET pinned = ?1, pinned_at = ?2, pinned_changed_at = ?3, \
+                         revision = ?4, updated_by = ?5 \
+                         WHERE id = ?6 AND user_id = ?7 AND deleted_at IS NULL AND revision = ?8",
+                        params![
+                            i64::from(pinned),
+                            pinned_at,
+                            now,
+                            rev,
+                            EXT_UPDATED_BY,
+                            key.conv_id,
+                            key.uid,
+                            row.revision
+                        ],
+                    )
+                    .map_err(db_err)?;
+                if changes != 1 {
+                    return Err("会话已被其它程序修改，请刷新后重试".to_string());
+                }
+                row.revision = rev;
+                row.pinned = pinned;
+                row.pinned_at = pinned_at;
+                updated += 1;
             }
-            row.revision = rev;
-            row.custom_title = next_title.clone();
-            custom_title = next_title.clone();
-            updated += 1;
-        }
-        if let Some(pinned) = pin_patch {
-            if row.deleted_at.is_some() {
-                return Err("这条会话已在回收站中，请先恢复后再置顶".to_string());
-            }
-            let now = db::now_ms();
-            let pinned_at = if pinned {
-                Some(row.pinned_at.unwrap_or(now))
-            } else {
-                None
-            };
-            let rev = next_revision(&conn)?;
-            let changes = conn
-                .execute(
-                    "UPDATE conversations SET pinned = ?1, pinned_at = ?2, pinned_changed_at = ?3, \
-                     revision = ?4, updated_by = ?5 \
-                     WHERE id = ?6 AND user_id = ?7 AND deleted_at IS NULL AND revision = ?8",
-                    params![
-                        i64::from(pinned),
-                        pinned_at,
-                        now,
-                        rev,
-                        EXT_UPDATED_BY,
-                        key.conv_id,
-                        key.uid,
-                        row.revision
-                    ],
-                )
-                .map_err(db_err)?;
-            if changes != 1 {
-                return Err("会话已被其它程序修改，请刷新后重试".to_string());
-            }
-            row.revision = rev;
-            row.pinned = pinned;
-            row.pinned_at = pinned_at;
-            updated += 1;
-        }
-        Ok((updated, custom_title, row.pinned, row.revision))
-    })?;
+            Ok((updated, custom_title, row.pinned, row.revision))
+        })?;
+        return Ok(json!({
+            "ok": true,
+            "id": id,
+            "updated": out.0,
+            "customTitle": out.1,
+            "pinned": out.2,
+            "revision": out.3,
+            "storage": "catalog",
+        }));
+    }
+
+    // 旧版仅索引会话：改写历史索引 + 本地状态
+    let mut updated = 0usize;
+    let (u, custom_title) = legacy_rename(root, source, &key, &ctx, &mut state, &title_patch)?;
+    updated += u;
+    if let Some(pinned) = pin_patch {
+        set_state_pinned(&mut state, &id, pinned);
+        updated += 1;
+    }
+    save_local_state(&env.state_path, &state)?;
+    let pinned = state_get(&state, "sessions", &id)
+        .and_then(|v| v.get("pinned"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     Ok(json!({
         "ok": true,
-        "id": composite_key(source, &key.uid, &key.ns, &key.ws, &key.conv_id),
-        "updated": out.0,
-        "customTitle": out.1,
-        "pinned": out.2,
-        "revision": out.3,
+        "id": id,
+        "updated": updated,
+        "customTitle": custom_title,
+        "pinned": pinned,
+        "revision": null,
+        "storage": "index",
     }))
 }
 
@@ -1435,70 +1967,118 @@ fn now_or_epoch() -> i64 {
     db::now_ms()
 }
 
-/// 删除扩展会话：`hard = false` 移入回收站（`deleted_at` 软删，可恢复），
-/// `hard = true` 先备份数据库，再删目录记录、关联表与本地历史会话目录。
+/// 删除会话：`hard = false` 移入回收站（可恢复），`hard = true` 先备份再彻底删除。
 pub fn delete(source: &str, session_keys: &[String], hard: bool) -> Result<Value, String> {
-    let source = source.trim();
-    if !is_ext_source(source) {
-        return Err(unsupported_source_error(source));
-    }
-    if session_keys.is_empty() {
-        return Err("没有选中会话".to_string());
-    }
-    let root = ext_data_root().ok_or_else(|| "找不到本机数据目录".to_string())?;
-    delete_at(&root, source, session_keys, hard)
+    let env = ToolEnv::real();
+    delete_with_env(&env, source.trim(), session_keys, hard)
 }
 
-fn delete_at(
-    root: &Path,
+fn delete_with_env(
+    env: &ToolEnv,
     source: &str,
     session_keys: &[String],
     hard: bool,
 ) -> Result<Value, String> {
-    let mut keys: Vec<ExtKey> = Vec::with_capacity(session_keys.len());
-    let mut seen: HashSet<String> = HashSet::new();
-    for raw in session_keys {
-        let key = parse_ext_key(source, raw)?;
-        if seen.insert(format!("{}|{}|{}|{}", key.uid, key.ns, key.ws, key.conv_id)) {
-            keys.push(key);
-        }
+    if session_keys.is_empty() {
+        return Err("没有选中会话".to_string());
     }
-    if hard {
-        let fallback = db::backup_dir("tool-sessions");
-        hard_delete_keys(root, source, &keys, &fallback)
-    } else {
-        soft_delete_keys(root, source, &keys)
+    match source {
+        SOURCE_VSCODE_EXT | SOURCE_CODEBUDDY_IDE => {
+            let mut keys: Vec<ExtKey> = Vec::with_capacity(session_keys.len());
+            let mut seen: HashSet<String> = HashSet::new();
+            for raw in session_keys {
+                let key = parse_ext_key(source, raw)?;
+                if seen.insert(format!("{}|{}|{}|{}", key.uid, key.ns, key.ws, key.conv_id)) {
+                    keys.push(key);
+                }
+            }
+            if hard {
+                let backup_dir = env.new_backup_dir("ext-delete");
+                hard_delete_ext(env, source, &keys, &backup_dir)
+            } else {
+                soft_delete_ext(env, source, &keys)
+            }
+        }
+        SOURCE_CODEBUDDY_CLI => {
+            let mut keys: Vec<CliKey> = Vec::with_capacity(session_keys.len());
+            let mut seen: HashSet<String> = HashSet::new();
+            for raw in session_keys {
+                let key = parse_cli_key(raw)?;
+                if seen.insert(format!("{}|{}", key.proj, key.sid)) {
+                    keys.push(key);
+                }
+            }
+            if hard {
+                let backup_dir = env.new_backup_dir("cli-delete");
+                hard_delete_cli(env, &keys, &backup_dir)
+            } else {
+                soft_delete_cli(env, &keys)
+            }
+        }
+        other => Err(unsupported_source_error(other)),
     }
 }
 
-fn soft_delete_keys(root: &Path, source: &str, keys: &[ExtKey]) -> Result<Value, String> {
+fn soft_delete_ext(env: &ToolEnv, source: &str, keys: &[ExtKey]) -> Result<Value, String> {
+    let root = env.ext_root()?;
+    let mut state = load_local_state(&env.state_path);
+    let mut state_dirty = false;
     let mut changed = 0usize;
     let now = now_or_epoch();
     for key in keys {
         let ctx = inspect_ext_conv(root, source, key)?;
-        let dbp = ext_db_path(root, source, &key.uid)?;
-        let conn = require_rw_db(&dbp)?;
-        let did = db::in_transaction(&conn, || {
-            let row = ensure_ext_row(&conn, key, &ctx)?;
+        if let Some((conn, row)) = open_ext_write(root, source, key, &ctx)? {
             if row.deleted_at.is_some() {
-                return Ok(false);
+                continue;
             }
-            let rev = next_revision(&conn)?;
-            let changes = conn
-                .execute(
-                    "UPDATE conversations SET deleted_at = ?1, revision = ?2, updated_by = ?3 \
-                     WHERE id = ?4 AND user_id = ?5 AND deleted_at IS NULL AND revision = ?6",
-                    params![now, rev, EXT_UPDATED_BY, key.conv_id, key.uid, row.revision],
-                )
-                .map_err(db_err)?;
-            if changes != 1 {
-                return Err("会话已被其它程序修改，请刷新后重试".to_string());
+            let did = db::in_transaction(&conn, || {
+                let rev = next_revision(&conn)?;
+                let changes = conn
+                    .execute(
+                        "UPDATE conversations SET deleted_at = ?1, revision = ?2, updated_by = ?3 \
+                         WHERE id = ?4 AND user_id = ?5 AND deleted_at IS NULL AND revision = ?6",
+                        params![now, rev, EXT_UPDATED_BY, key.conv_id, key.uid, row.revision],
+                    )
+                    .map_err(db_err)?;
+                if changes != 1 {
+                    return Err("会话已被其他程序修改，请刷新后重试".to_string());
+                }
+                Ok(true)
+            })?;
+            if did {
+                changed += 1;
             }
-            Ok(true)
-        })?;
-        if did {
-            changed += 1;
+            continue;
         }
+        // 旧版仅索引会话：从历史索引摘除，原始条目暂存到本地状态
+        let session_key = composite_key(source, &key.uid, &key.ns, &key.ws, &key.conv_id);
+        let already_deleted = state_get(&state, "sessions", &session_key)
+            .and_then(|v| v.get("deletedAt"))
+            .and_then(|v| v.as_i64())
+            .is_some();
+        if already_deleted {
+            continue;
+        }
+        let stash = remove_conv_entry_from_index(root, source, key)?;
+        let stash = stash.unwrap_or_else(|| {
+            json!({
+                "id": key.conv_id,
+                "name": ctx.name,
+                "createdAt": ctx.created_at,
+                "lastMessageAt": ctx.last_message_at,
+                "type": ctx.kind,
+            })
+        });
+        let entry = state_entry(&mut state, "sessions", &session_key);
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("stash".to_string(), stash);
+            obj.insert("deletedAt".to_string(), json!(now));
+        }
+        state_dirty = true;
+        changed += 1;
+    }
+    if state_dirty {
+        save_local_state(&env.state_path, &state)?;
     }
     Ok(json!({ "ok": true, "changed": changed }))
 }
@@ -1507,6 +2087,13 @@ fn backup_ext_db(root: &Path, source: &str, uid: &str, backup_dir: &Path) -> Res
     let dbp = ext_db_path(root, source, uid)?;
     let name = format!("codebuddy-{uid}.db");
     db::backup_sqlite(&dbp, backup_dir, &name)
+}
+
+fn backup_file(src: &Path, backup_dir: &Path, name: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(backup_dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
+    let dest = backup_dir.join(name);
+    std::fs::copy(src, &dest).map_err(|e| format!("备份文件失败：{e}"))?;
+    Ok(dest)
 }
 
 /// 删除某条会话在各关联表里的记录（`conversation_runtime_sources` /
@@ -1557,12 +2144,15 @@ fn purge_ext_references(conn: &Connection, uid: &str, conv_id: &str) -> Result<(
     Ok(())
 }
 
-fn hard_delete_keys(
-    root: &Path,
+fn hard_delete_ext(
+    env: &ToolEnv,
     source: &str,
     keys: &[ExtKey],
     backup_dir: &Path,
 ) -> Result<Value, String> {
+    let root = env.ext_root()?;
+    let mut state = load_local_state(&env.state_path);
+    let mut state_dirty = false;
     let mut backed_up: HashSet<String> = HashSet::new();
     let mut backup_path: Option<String> = None;
     let mut changed = 0usize;
@@ -1570,30 +2160,69 @@ fn hard_delete_keys(
     let mut warnings: Vec<String> = Vec::new();
 
     for key in keys {
-        let ctx = inspect_ext_conv(root, source, key)?;
+        let ctx = inspect_ext_conv(root, source, key);
         let dbp = ext_db_path(root, source, &key.uid)?;
-        if backed_up.insert(key.uid.clone()) {
-            let path = backup_ext_db(root, source, &key.uid, backup_dir)?;
-            backup_path = Some(path.to_string_lossy().to_string());
-        }
-        let conn = require_rw_db(&dbp)?;
-        let removed = db::in_transaction(&conn, || {
-            let existed = fetch_ext_row(&conn, &key.uid, &key.conv_id)?.is_some();
-            if existed {
-                purge_ext_references(&conn, &key.uid, &key.conv_id)?;
-            }
-            Ok(existed)
-        })?;
-        if removed {
-            changed += 1;
-        }
-        // 删除本地历史会话目录与索引条目
         let conv_dir = ext_conv_dir(root, source, key)?;
-        if ctx.conv_dir_exists {
+        let session_key = composite_key(source, &key.uid, &key.ns, &key.ws, &key.conv_id);
+        let state_entry_exists = state_get(&state, "sessions", &session_key)
+            .map(|v| v.as_object().map(|o| !o.is_empty()).unwrap_or(false))
+            .unwrap_or(false);
+        if ctx.is_err()
+            && !dbp.is_file()
+            && !conv_dir.is_dir()
+            && !state_entry_exists
+        {
+            return Err("会话不存在：扩展历史目录中没有找到这条会话".to_string());
+        }
+        let mut existed = false;
+        if dbp.is_file() {
+            let conn = db::open_rw(&dbp)?;
+            if fetch_ext_row(&conn, &key.uid, &key.conv_id)?.is_some() {
+                if backed_up.insert(key.uid.clone()) {
+                    let path = backup_ext_db(root, source, &key.uid, backup_dir)?;
+                    backup_path = Some(path.to_string_lossy().to_string());
+                }
+                db::in_transaction(&conn, || {
+                    purge_ext_references(&conn, &key.uid, &key.conv_id)
+                })?;
+                existed = true;
+            }
+        }
+        // 备份并清理历史索引条目
+        let index_path = ext_index_path(root, source, key)?;
+        if index_path.is_file() {
+            let name = format!("index-{}-{}.json", key.ws, key.conv_id);
+            match backup_file(&index_path, backup_dir, &name) {
+                Ok(path) => {
+                    if backup_path.is_none() {
+                        backup_path = Some(path.to_string_lossy().to_string());
+                    }
+                }
+                Err(e) => warnings.push(format!("会话 {} 的历史索引备份失败：{e}", key.conv_id)),
+            }
+        }
+        match remove_conv_from_index(root, source, key) {
+            Ok(true) => existed = true,
+            Ok(false) => {}
+            Err(e) => warnings.push(format!("会话 {} 的索引清理失败：{e}", key.conv_id)),
+        }
+        // 清理本地状态（自定义标题 / 置顶 / 回收站暂存）
+        if state_remove(&mut state, "sessions", &session_key) {
+            state_dirty = true;
+            if state_entry_exists {
+                existed = true;
+            }
+        }
+        // 删除本地历史会话目录
+        let dir_exists = ctx.as_ref().map(|c| c.conv_dir_exists).unwrap_or(false) || conv_dir.is_dir();
+        if dir_exists {
             match std::fs::symlink_metadata(&conv_dir) {
                 Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {
                     match std::fs::remove_dir_all(&conv_dir) {
-                        Ok(()) => files_removed += 1,
+                        Ok(()) => {
+                            files_removed += 1;
+                            existed = true;
+                        }
                         Err(e) => warnings.push(format!(
                             "会话 {} 的本地历史目录删除失败：{e}",
                             key.conv_id
@@ -1604,11 +2233,12 @@ fn hard_delete_keys(
                 Err(_) => {}
             }
         }
-        match remove_conv_from_index(root, source, key) {
-            Ok(true) => {}
-            Ok(false) => {}
-            Err(e) => warnings.push(format!("会话 {} 的索引清理失败：{e}", key.conv_id)),
+        if existed {
+            changed += 1;
         }
+    }
+    if state_dirty {
+        save_local_state(&env.state_path, &state)?;
     }
     Ok(json!({
         "ok": true,
@@ -1619,34 +2249,44 @@ fn hard_delete_keys(
     }))
 }
 
-/// 从 `<ws>/index.json` 的 `conversations` 里移除指定会话；`current` 指向它时顺延到剩余第一条。
-fn remove_conv_from_index(root: &Path, source: &str, key: &ExtKey) -> Result<bool, String> {
-    let ws_dir = ext_ws_dir(root, source, key)?;
-    let index_path = ws_dir.join("index.json");
+/// 从 `<ws>/index.json` 摘除指定会话条目并返回原条目；`current` 指向它时顺延到剩余第一条。
+fn remove_conv_entry_from_index(
+    root: &Path,
+    source: &str,
+    key: &ExtKey,
+) -> Result<Option<Value>, String> {
+    let index_path = ext_index_path(root, source, key)?;
     let Some(mut index) = read_json(&index_path) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(convs) = index.get_mut("conversations").and_then(|v| v.as_array_mut()) else {
-        return Ok(false);
+        return Ok(None);
     };
-    let before = convs.len();
-    convs.retain(|c| c.get("id").and_then(|v| v.as_str()) != Some(key.conv_id.as_str()));
-    if convs.len() == before {
-        return Ok(false);
-    }
+    let Some(pos) = convs
+        .iter()
+        .position(|c| c.get("id").and_then(|v| v.as_str()) == Some(key.conv_id.as_str()))
+    else {
+        return Ok(None);
+    };
+    let removed = convs.remove(pos);
     let next_current = convs
         .first()
         .and_then(|c| c.get("id"))
         .and_then(|v| v.as_str())
         .map(str::to_string);
     if index.get("current").and_then(|v| v.as_str()) == Some(key.conv_id.as_str()) {
-        let replacement = next_current.clone().unwrap_or_default();
+        let replacement = next_current.unwrap_or_default();
         if let Some(obj) = index.as_object_mut() {
             obj.insert("current".to_string(), Value::String(replacement));
         }
     }
     write_json_atomic(&index_path, &index)?;
-    Ok(true)
+    Ok(Some(removed))
+}
+
+/// 从 `<ws>/index.json` 的 `conversations` 里移除指定会话；`current` 指向它时顺延到剩余第一条。
+fn remove_conv_from_index(root: &Path, source: &str, key: &ExtKey) -> Result<bool, String> {
+    Ok(remove_conv_entry_from_index(root, source, key)?.is_some())
 }
 
 fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
@@ -1659,20 +2299,31 @@ fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
     })
 }
 
-/// 从回收站恢复扩展会话。
+/// 从回收站恢复会话。
 pub fn restore(source: &str, session_keys: &[String]) -> Result<Value, String> {
-    let source = source.trim();
-    if !is_ext_source(source) {
-        return Err(unsupported_source_error(source));
-    }
+    let env = ToolEnv::real();
+    restore_with_env(&env, source.trim(), session_keys)
+}
+
+fn restore_with_env(
+    env: &ToolEnv,
+    source: &str,
+    session_keys: &[String],
+) -> Result<Value, String> {
     if session_keys.is_empty() {
         return Err("没有选中会话".to_string());
     }
-    let root = ext_data_root().ok_or_else(|| "找不到本机数据目录".to_string())?;
-    restore_at(&root, source, session_keys)
+    match source {
+        SOURCE_VSCODE_EXT | SOURCE_CODEBUDDY_IDE => restore_ext(env, source, session_keys),
+        SOURCE_CODEBUDDY_CLI => restore_cli(env, session_keys),
+        other => Err(unsupported_source_error(other)),
+    }
 }
 
-fn restore_at(root: &Path, source: &str, session_keys: &[String]) -> Result<Value, String> {
+fn restore_ext(env: &ToolEnv, source: &str, session_keys: &[String]) -> Result<Value, String> {
+    let root = env.ext_root()?;
+    let mut state = load_local_state(&env.state_path);
+    let mut state_dirty = false;
     let mut changed = 0usize;
     let mut seen: HashSet<String> = HashSet::new();
     for raw in session_keys {
@@ -1681,33 +2332,553 @@ fn restore_at(root: &Path, source: &str, session_keys: &[String]) -> Result<Valu
             continue;
         }
         let dbp = ext_db_path(root, source, &key.uid)?;
-        let conn = require_rw_db(&dbp)?;
-        let did = db::in_transaction(&conn, || {
-            let Some(row) = fetch_ext_row(&conn, &key.uid, &key.conv_id)? else {
-                return Err("扩展会话目录里没有这条会话，无法恢复".to_string());
-            };
-            if row.deleted_at.is_none() {
-                return Ok(false);
+        if dbp.is_file() {
+            let conn = db::open_rw(&dbp)?;
+            if let Some(row) = fetch_ext_row(&conn, &key.uid, &key.conv_id)? {
+                if row.deleted_at.is_none() {
+                    continue;
+                }
+                let did = db::in_transaction(&conn, || {
+                    let rev = next_revision(&conn)?;
+                    let changes = conn
+                        .execute(
+                            "UPDATE conversations SET deleted_at = NULL, archived_at = NULL, \
+                             revision = ?1, updated_by = ?2 \
+                             WHERE id = ?3 AND user_id = ?4 AND deleted_at IS NOT NULL \
+                             AND revision = ?5",
+                            params![rev, EXT_UPDATED_BY, key.conv_id, key.uid, row.revision],
+                        )
+                        .map_err(db_err)?;
+                    if changes != 1 {
+                        return Err("会话已被其它程序修改，请刷新后重试".to_string());
+                    }
+                    Ok(true)
+                })?;
+                if did {
+                    changed += 1;
+                }
+                continue;
             }
-            let rev = next_revision(&conn)?;
-            let changes = conn
-                .execute(
-                    "UPDATE conversations SET deleted_at = NULL, archived_at = NULL, revision = ?1, \
-                     updated_by = ?2 WHERE id = ?3 AND user_id = ?4 AND deleted_at IS NOT NULL \
-                     AND revision = ?5",
-                    params![rev, EXT_UPDATED_BY, key.conv_id, key.uid, row.revision],
-                )
-                .map_err(db_err)?;
-            if changes != 1 {
-                return Err("会话已被其它程序修改，请刷新后重试".to_string());
-            }
-            Ok(true)
-        })?;
-        if did {
-            changed += 1;
         }
+        // 旧版仅索引会话：从本地状态取回暂存条目写回历史索引
+        let session_key = composite_key(source, &key.uid, &key.ns, &key.ws, &key.conv_id);
+        let deleted = state_get(&state, "sessions", &session_key)
+            .and_then(|v| v.get("deletedAt"))
+            .and_then(|v| v.as_i64());
+        if deleted.is_none() {
+            continue;
+        }
+        let stash = state_get(&state, "sessions", &session_key)
+            .and_then(|v| v.get("stash"))
+            .cloned();
+        if let Some(stash) = stash {
+            let index_path = ext_index_path(root, source, &key)?;
+            let Some(mut index) = read_json(&index_path) else {
+                return Err("找不到扩展历史索引文件，无法恢复会话".to_string());
+            };
+            let Some(convs) = index.get_mut("conversations").and_then(|v| v.as_array_mut()) else {
+                return Err("扩展历史索引格式无效，无法恢复会话".to_string());
+            };
+            if !convs
+                .iter()
+                .any(|c| c.get("id").and_then(|v| v.as_str()) == Some(key.conv_id.as_str()))
+            {
+                convs.push(stash);
+            }
+            let current_empty = index
+                .get("current")
+                .and_then(|v| v.as_str())
+                .map(|s| s.is_empty())
+                .unwrap_or(true);
+            if current_empty {
+                if let Some(obj) = index.as_object_mut() {
+                    obj.insert("current".to_string(), Value::String(key.conv_id.clone()));
+                }
+            }
+            write_json_atomic(&index_path, &index)?;
+        }
+        let entry = state_entry(&mut state, "sessions", &session_key);
+        if let Some(obj) = entry.as_object_mut() {
+            obj.remove("deletedAt");
+            obj.remove("stash");
+        }
+        state_dirty = true;
+        changed += 1;
+    }
+    if state_dirty {
+        save_local_state(&env.state_path, &state)?;
     }
     Ok(json!({ "ok": true, "changed": changed }))
+}
+
+// ---- CodeBuddy CLI 会话写操作 ----
+
+fn cli_session_path(env: &ToolEnv, key: &CliKey) -> PathBuf {
+    env.cli_projects
+        .join(&key.proj)
+        .join(format!("{}.jsonl", key.sid))
+}
+
+fn cli_rollback_path(env: &ToolEnv, key: &CliKey) -> PathBuf {
+    env.cli_projects
+        .join(&key.proj)
+        .join(format!("{}.file-rollback.ndjson", key.sid))
+}
+
+fn cli_side_dir(env: &ToolEnv, key: &CliKey) -> PathBuf {
+    env.cli_projects.join(&key.proj).join(&key.sid)
+}
+
+fn cli_file_history_dir(env: &ToolEnv, sid: &str) -> Option<PathBuf> {
+    env.cli_projects
+        .parent()
+        .map(|p| p.join("file-history").join(sid))
+}
+
+/// 删除文件或目录（不跟随符号链接）。
+fn remove_path(path: &Path) -> Result<(), String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("读取路径失败：{e}")),
+    };
+    if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+        std::fs::remove_dir_all(path).map_err(|e| format!("删除目录失败：{e}"))
+    } else {
+        std::fs::remove_file(path).map_err(|e| format!("删除文件失败：{e}"))
+    }
+}
+
+/// 复制文件或目录用于备份（跳过符号链接，避免越界或循环）。
+fn copy_path(src: &Path, dst: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(src).map_err(|e| format!("读取备份源失败：{e}"))?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.file_type().is_dir() {
+        std::fs::create_dir_all(dst).map_err(|e| format!("创建备份目录失败：{e}"))?;
+        for entry in std::fs::read_dir(src).map_err(|e| format!("读取备份源目录失败：{e}"))? {
+            let entry = entry.map_err(|e| format!("读取备份源目录失败：{e}"))?;
+            copy_path(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建备份目录失败：{e}"))?;
+        }
+        std::fs::copy(src, dst).map_err(|e| format!("备份文件失败：{e}"))?;
+        Ok(())
+    }
+}
+
+/// 移动文件或目录；跨卷失败时退回复制后删除。
+fn move_path(src: &Path, dst: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(src).is_err() {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
+    }
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            copy_path(src, dst)?;
+            remove_path(src)
+        }
+    }
+}
+
+/// 向 CLI 会话 jsonl 追加一条 `custom-title` 记录（与扩展 / CLI 自身格式一致）。
+fn append_cli_custom_title(
+    file: &Path,
+    sid: &str,
+    title: &str,
+    cwd: Option<&str>,
+) -> Result<(), String> {
+    let needs_newline = match std::fs::metadata(file) {
+        Ok(m) if m.len() > 0 => {
+            let mut f = File::open(file).map_err(|e| format!("读取会话文件失败：{e}"))?;
+            f.seek(SeekFrom::End(-1))
+                .map_err(|e| format!("读取会话文件失败：{e}"))?;
+            let mut b = [0u8; 1];
+            f.read_exact(&mut b)
+                .map_err(|e| format!("读取会话文件失败：{e}"))?;
+            b[0] != b'\n'
+        }
+        _ => false,
+    };
+    let mut rec = json!({
+        "type": "custom-title",
+        "id": uuid::Uuid::new_v4().to_string(),
+        "timestamp": db::now_ms(),
+        "customTitle": title,
+        "sessionId": sid,
+    });
+    if let Some(cwd) = cwd.filter(|s| !s.trim().is_empty()) {
+        rec["cwd"] = Value::String(cwd.to_string());
+    }
+    let mut line = serde_json::to_string(&rec).map_err(|e| format!("序列化标题记录失败：{e}"))?;
+    line.push('\n');
+    let mut f = OpenOptions::new()
+        .append(true)
+        .open(file)
+        .map_err(|e| format!("写入会话文件失败：{e}"))?;
+    if needs_newline {
+        f.write_all(b"\n")
+            .map_err(|e| format!("写入会话文件失败：{e}"))?;
+    }
+    f.write_all(line.as_bytes())
+        .map_err(|e| format!("写入会话文件失败：{e}"))?;
+    f.sync_all().map_err(|e| format!("保存会话文件失败：{e}"))?;
+    Ok(())
+}
+
+/// 移除 jsonl 里所有 `custom-title` 记录（清空自定义标题），其它行原样保留。
+fn strip_cli_custom_title(file: &Path) -> Result<(), String> {
+    let input = File::open(file).map_err(|e| format!("读取会话文件失败：{e}"))?;
+    let mut reader = BufReader::with_capacity(256 * 1024, input);
+    let tmp = file.with_extension("jsonl.nexum-tmp");
+    let out = File::create(&tmp).map_err(|e| format!("创建临时文件失败：{e}"))?;
+    let mut writer = BufWriter::new(out);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("读取会话文件失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.contains("custom-title") {
+            if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
+                if obj.get("type").and_then(|v| v.as_str()) == Some("custom-title") {
+                    continue;
+                }
+            }
+        }
+        writer
+            .write_all(line.as_bytes())
+            .map_err(|e| format!("写入临时文件失败：{e}"))?;
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("写入临时文件失败：{e}"))?;
+    drop(writer);
+    std::fs::rename(&tmp, file).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("替换会话文件失败：{e}")
+    })
+}
+
+fn update_cli_at(env: &ToolEnv, session_key: &str, patch: &Value) -> Result<Value, String> {
+    let key = parse_cli_key(session_key)?;
+    let title_patch = parse_title_patch(patch, MAX_CLI_TITLE_CHARS)?;
+    let pin_patch = parse_pin_patch(patch)?;
+    if title_patch.is_none() && pin_patch.is_none() {
+        return Err("没有可更新的字段".to_string());
+    }
+    let id = composite_key(SOURCE_CODEBUDDY_CLI, "", &key.proj, "", &key.sid);
+    let mut state = load_local_state(&env.state_path);
+    if state.get("cliTrash").and_then(|m| m.get(&id)).is_some() {
+        return Err("这条会话已在回收站中，请先恢复后再修改".to_string());
+    }
+    let file = cli_session_path(env, &key);
+    if !file.is_file() {
+        return Err("会话不存在：CLI 会话记录文件不存在".to_string());
+    }
+    let info = scan_cli_session(&file);
+    let mut updated = 0usize;
+    if let Some(next_title) = &title_patch {
+        // 修改前先备份原始 jsonl
+        let backup_dir = env.new_backup_dir("cli-rename");
+        backup_file(&file, &backup_dir, &format!("{}.jsonl", key.sid))?;
+        match next_title {
+            Some(title) => {
+                append_cli_custom_title(&file, &key.sid, title, info.cwd.as_deref())?
+            }
+            None => strip_cli_custom_title(&file)?,
+        }
+        updated += 1;
+    }
+    if let Some(pinned) = pin_patch {
+        set_state_pinned(&mut state, &id, pinned);
+        updated += 1;
+    }
+    if pin_patch.is_some() {
+        save_local_state(&env.state_path, &state)?;
+    }
+    let info = scan_cli_session(&file);
+    let custom_title = info.custom_title.clone().filter(|t| !t.is_empty());
+    let pinned = state_get(&state, "sessions", &id)
+        .and_then(|v| v.get("pinned"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Ok(json!({
+        "ok": true,
+        "id": id,
+        "updated": updated,
+        "customTitle": custom_title,
+        "pinned": pinned,
+        "revision": null,
+        "storage": "jsonl",
+    }))
+}
+
+fn cli_trash_snapshot(key: &CliKey, info: &CliInfo, file: &Path, now: i64) -> Value {
+    let auto_title = cli_auto_title(info);
+    let custom_title = info.custom_title.clone().filter(|t| !t.is_empty());
+    let created_at = if info.created_at > 0 {
+        info.created_at
+    } else {
+        info.last_ts
+    };
+    let mtime = std::fs::metadata(file)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let last_message_at = if info.last_ts > 0 {
+        info.last_ts
+    } else {
+        mtime
+    };
+    json!({
+        "sid": key.sid,
+        "proj": key.proj,
+        "customTitle": custom_title,
+        "rawTitle": auto_title,
+        "workspace": info.cwd,
+        "createdAt": created_at,
+        "lastMessageAt": last_message_at,
+        "messageCount": info.message_count,
+        "type": "craft",
+        "deletedAt": now,
+    })
+}
+
+fn soft_delete_cli(env: &ToolEnv, keys: &[CliKey]) -> Result<Value, String> {
+    let mut state = load_local_state(&env.state_path);
+    let mut state_dirty = false;
+    let mut changed = 0usize;
+    let now = now_or_epoch();
+    for key in keys {
+        let id = composite_key(SOURCE_CODEBUDDY_CLI, "", &key.proj, "", &key.sid);
+        if state.get("cliTrash").and_then(|m| m.get(&id)).is_some() {
+            continue;
+        }
+        let file = cli_session_path(env, key);
+        if !file.is_file() {
+            return Err("会话不存在：CLI 会话记录文件不存在".to_string());
+        }
+        let info = scan_cli_session(&file);
+        let mut snapshot = cli_trash_snapshot(key, &info, &file, now);
+        let dir_name = format!("{}--{}--{}", key.proj, key.sid, now);
+        let trash_dir = env.cli_trash_root.join(&dir_name);
+        let mut moves: Vec<(PathBuf, PathBuf)> = vec![(file.clone(), trash_dir.join("session.jsonl"))];
+        let rollback = cli_rollback_path(env, key);
+        if rollback.is_file() {
+            moves.push((rollback, trash_dir.join("session.file-rollback.ndjson")));
+        }
+        let side = cli_side_dir(env, key);
+        if std::fs::symlink_metadata(&side).is_ok() {
+            moves.push((side, trash_dir.join("side")));
+        }
+        if let Some(fh) = cli_file_history_dir(env, &key.sid) {
+            if std::fs::symlink_metadata(&fh).is_ok() {
+                moves.push((fh, trash_dir.join("file-history")));
+            }
+        }
+        let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut failed: Option<String> = None;
+        for (src, dst) in &moves {
+            match move_path(src, dst) {
+                Ok(()) => done.push((src.clone(), dst.clone())),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = failed {
+            for (src, dst) in done.into_iter().rev() {
+                let _ = move_path(&dst, &src);
+            }
+            let _ = remove_path(&trash_dir);
+            return Err(format!("移入回收站失败：{e}"));
+        }
+        snapshot["dir"] = Value::String(dir_name);
+        *state_entry(&mut state, "cliTrash", &id) = snapshot;
+        state_dirty = true;
+        changed += 1;
+    }
+    if state_dirty {
+        save_local_state(&env.state_path, &state)?;
+    }
+    Ok(json!({ "ok": true, "changed": changed }))
+}
+
+fn restore_cli(env: &ToolEnv, session_keys: &[String]) -> Result<Value, String> {
+    let mut state = load_local_state(&env.state_path);
+    let mut state_dirty = false;
+    let mut changed = 0usize;
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in session_keys {
+        let key = parse_cli_key(raw)?;
+        let id = composite_key(SOURCE_CODEBUDDY_CLI, "", &key.proj, "", &key.sid);
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Some(entry) = state
+            .get("cliTrash")
+            .and_then(|m| m.get(&id))
+            .cloned()
+        else {
+            return Err("回收站里没有这条 CLI 会话，无法恢复".to_string());
+        };
+        let dir_name = entry.get("dir").and_then(|v| v.as_str()).unwrap_or("");
+        if dir_name.is_empty() || !safe_segment(dir_name) {
+            return Err("回收站记录损坏，无法恢复".to_string());
+        }
+        let trash_dir = env.cli_trash_root.join(dir_name);
+        let target_file = cli_session_path(env, &key);
+        if target_file.exists() {
+            return Err(format!(
+                "无法恢复：原位置已存在同名会话文件（{}）",
+                target_file.display()
+            ));
+        }
+        let mut moves: Vec<(PathBuf, PathBuf)> = vec![
+            (trash_dir.join("session.jsonl"), target_file),
+            (
+                trash_dir.join("session.file-rollback.ndjson"),
+                cli_rollback_path(env, &key),
+            ),
+            (trash_dir.join("side"), cli_side_dir(env, &key)),
+        ];
+        if let Some(fh) = cli_file_history_dir(env, &key.sid) {
+            moves.push((trash_dir.join("file-history"), fh));
+        }
+        let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut failed: Option<String> = None;
+        for (src, dst) in &moves {
+            if std::fs::symlink_metadata(src).is_err() {
+                continue;
+            }
+            match move_path(src, dst) {
+                Ok(()) => done.push((src.clone(), dst.clone())),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = failed {
+            for (src, dst) in done.into_iter().rev() {
+                let _ = move_path(&dst, &src);
+            }
+            return Err(format!("恢复会话文件失败：{e}"));
+        }
+        let _ = remove_path(&trash_dir);
+        state_remove(&mut state, "cliTrash", &id);
+        state_dirty = true;
+        changed += 1;
+    }
+    if state_dirty {
+        save_local_state(&env.state_path, &state)?;
+    }
+    Ok(json!({ "ok": true, "changed": changed }))
+}
+
+fn hard_delete_cli(env: &ToolEnv, keys: &[CliKey], backup_dir: &Path) -> Result<Value, String> {
+    let mut state = load_local_state(&env.state_path);
+    let mut state_dirty = false;
+    let mut changed = 0usize;
+    let mut files_removed = 0usize;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut backup_path: Option<String> = None;
+    for key in keys {
+        let id = composite_key(SOURCE_CODEBUDDY_CLI, "", &key.proj, "", &key.sid);
+        let trashed = state.get("cliTrash").and_then(|m| m.get(&id)).cloned();
+        let file = cli_session_path(env, key);
+        if trashed.is_none() && !file.is_file() {
+            if state_get(&state, "sessions", &id).is_some() {
+                state_remove(&mut state, "sessions", &id);
+                state_dirty = true;
+                changed += 1;
+                continue;
+            }
+            return Err("会话不存在：CLI 会话记录文件不存在".to_string());
+        }
+        std::fs::create_dir_all(backup_dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
+        let dest = backup_dir.join(format!("{}--{}", key.proj, key.sid));
+        if backup_path.is_none() {
+            backup_path = Some(dest.to_string_lossy().to_string());
+        }
+        if let Some(t) = &trashed {
+            let dir_name = t.get("dir").and_then(|v| v.as_str()).unwrap_or("");
+            if !dir_name.is_empty() && safe_segment(dir_name) {
+                let trash_dir = env.cli_trash_root.join(dir_name);
+                if trash_dir.exists() {
+                    if let Err(e) = copy_path(&trash_dir, &dest) {
+                        warnings.push(format!("会话 {} 备份失败：{e}", key.sid));
+                    }
+                    match remove_path(&trash_dir) {
+                        Ok(()) => files_removed += 1,
+                        Err(e) => warnings.push(format!(
+                            "会话 {} 的回收站文件删除失败：{e}",
+                            key.sid
+                        )),
+                    }
+                }
+            }
+            state_remove(&mut state, "cliTrash", &id);
+            state_dirty = true;
+        } else {
+            let rollback = cli_rollback_path(env, key);
+            let side = cli_side_dir(env, key);
+            let mut items: Vec<(PathBuf, &str)> = vec![
+                (file.clone(), "session.jsonl"),
+                (rollback, "session.file-rollback.ndjson"),
+                (side, "side"),
+            ];
+            let fh = cli_file_history_dir(env, &key.sid);
+            if let Some(fh) = &fh {
+                items.push((fh.clone(), "file-history"));
+            }
+            for (src, name) in items {
+                if std::fs::symlink_metadata(&src).is_err() {
+                    continue;
+                }
+                let dst = dest.join(name);
+                if let Err(e) = copy_path(&src, &dst) {
+                    warnings.push(format!("会话 {} 的 {} 备份失败：{e}", key.sid, name));
+                }
+                match remove_path(&src) {
+                    Ok(()) => files_removed += 1,
+                    Err(e) => warnings.push(format!(
+                        "会话 {} 的 {} 删除失败：{e}",
+                        key.sid, name
+                    )),
+                }
+            }
+        }
+        if state_remove(&mut state, "sessions", &id) {
+            state_dirty = true;
+        }
+        changed += 1;
+    }
+    if state_dirty {
+        save_local_state(&env.state_path, &state)?;
+    }
+    Ok(json!({
+        "ok": true,
+        "changed": changed,
+        "filesRemoved": files_removed,
+        "backup": backup_path,
+        "warnings": warnings,
+    }))
 }
 
 #[cfg(test)]
@@ -1771,10 +2942,21 @@ mod tests {
         }
     }
 
+    fn test_env(base: &Path, ext_root: PathBuf) -> ToolEnv {
+        ToolEnv {
+            ext_root: Some(ext_root),
+            cli_projects: base.join("cli-projects"),
+            state_path: base.join("state.json"),
+            cli_trash_root: base.join("cli-trash"),
+            backup_root: base.join("backups"),
+        }
+    }
+
     struct ExtFixture {
         _tmp: Arc<TempRoot>,
         root: PathBuf,
         backup: PathBuf,
+        env: ToolEnv,
         uid: &'static str,
         ns: &'static str,
         ws: &'static str,
@@ -1794,10 +2976,12 @@ mod tests {
             let _ = std::fs::remove_dir_all(&base);
             let root = base.join("data");
             let backup = base.join("backups");
+            let env = test_env(&base, root.clone());
             let fx = Self {
                 _tmp: Arc::new(TempRoot(base)),
                 root,
                 backup,
+                env,
                 uid: "uid-test",
                 ns: "ns-test",
                 ws: "wshash",
@@ -1968,7 +3152,7 @@ mod tests {
         }
 
         fn list(&self) -> Value {
-            list_ext_at("vscode-ext", &self.root).unwrap()
+            list_ext_at("vscode-ext", &self.root, &self.env.state_path).unwrap()
         }
 
         fn session(&self, conv: &str) -> Value {
@@ -2008,7 +3192,7 @@ mod tests {
         let key = fx.key(fx.conv_a);
 
         // 重命名
-        let r = update_at(&fx.root, "vscode-ext", &key, &json!({ "title": "  新标题  " })).unwrap();
+        let r = update_ext_at(&fx.env, "vscode-ext", &key, &json!({ "title": "  新标题  " })).unwrap();
         assert_eq!(r["updated"], 1);
         assert_eq!(r["customTitle"], "新标题");
         let row = fx.row(fx.conv_a).unwrap();
@@ -2024,7 +3208,7 @@ mod tests {
         assert_eq!(s["dbBacked"], true);
 
         // 置顶
-        update_at(&fx.root, "vscode-ext", &key, &json!({ "pin": true })).unwrap();
+        update_ext_at(&fx.env, "vscode-ext", &key, &json!({ "pin": true })).unwrap();
         let row = fx.row(fx.conv_a).unwrap();
         assert!(row.pinned);
         assert!(row.pinned_at.is_some());
@@ -2036,13 +3220,13 @@ mod tests {
         assert_eq!(fx.list()["sessions"][0]["convId"], fx.conv_a);
 
         // 清空自定义标题 → 恢复默认标题
-        update_at(&fx.root, "vscode-ext", &key, &json!({ "title": "   " })).unwrap();
+        update_ext_at(&fx.env, "vscode-ext", &key, &json!({ "title": "   " })).unwrap();
         let row = fx.row(fx.conv_a).unwrap();
         assert!(row.custom_title.is_none());
         assert_eq!(fx.session(fx.conv_a)["title"], "原始标题");
 
         // 取消置顶
-        update_at(&fx.root, "vscode-ext", &key, &json!({ "pin": false })).unwrap();
+        update_ext_at(&fx.env, "vscode-ext", &key, &json!({ "pin": false })).unwrap();
         let row = fx.row(fx.conv_a).unwrap();
         assert!(!row.pinned);
         assert!(row.pinned_at.is_none());
@@ -2053,18 +3237,18 @@ mod tests {
     fn ext_update_rejects_bad_input() {
         let fx = ExtFixture::new("bad");
         let key = fx.key(fx.conv_a);
-        assert!(update_at(&fx.root, "vscode-ext", &key, &json!({})).is_err());
-        assert!(update_at(&fx.root, "vscode-ext", &key, &json!({ "title": "x".repeat(121) })).is_err());
-        assert!(update_at(&fx.root, "vscode-ext", &key, &json!({ "title": "a\nb" })).is_err());
-        assert!(update_at(&fx.root, "codebuddy-cli", &fx.key(fx.conv_a), &json!({ "pin": true })).is_err());
-        assert!(update_at(&fx.root, "vscode-ext", "bad-key", &json!({ "pin": true })).is_err());
+        assert!(update_ext_at(&fx.env, "vscode-ext", &key, &json!({})).is_err());
+        assert!(update_ext_at(&fx.env, "vscode-ext", &key, &json!({ "title": "x".repeat(121) })).is_err());
+        assert!(update_ext_at(&fx.env, "vscode-ext", &key, &json!({ "title": "a\nb" })).is_err());
+        assert!(parse_cli_key(&fx.key(fx.conv_a)).is_err());
+        assert!(update_ext_at(&fx.env, "vscode-ext", "bad-key", &json!({ "pin": true })).is_err());
     }
 
     #[test]
     fn ext_soft_delete_and_restore() {
         let fx = ExtFixture::new("soft");
         let key = fx.key(fx.conv_a);
-        let r = delete_at(&fx.root, "vscode-ext", std::slice::from_ref(&key), false).unwrap();
+        let r = delete_with_env(&fx.env, "vscode-ext", std::slice::from_ref(&key), false).unwrap();
         assert_eq!(r["changed"], 1);
         let row = fx.row(fx.conv_a).unwrap();
         assert!(row.deleted_at.is_some());
@@ -2073,17 +3257,17 @@ mod tests {
         assert!(s["deletedAt"].is_i64());
 
         // 重复软删不报错也不重复改版本
-        let r = delete_at(&fx.root, "vscode-ext", std::slice::from_ref(&key), false).unwrap();
+        let r = delete_with_env(&fx.env, "vscode-ext", std::slice::from_ref(&key), false).unwrap();
         assert_eq!(r["changed"], 0);
         assert_eq!(fx.meta().0, 11);
 
         // 回收站中的会话不能重命名
-        assert!(update_at(&fx.root, "vscode-ext", &key, &json!({ "title": "x" })).is_err());
+        assert!(update_ext_at(&fx.env, "vscode-ext", &key, &json!({ "title": "x" })).is_err());
 
-        let r = restore_at(&fx.root, "vscode-ext", std::slice::from_ref(&key)).unwrap();
+        let r = restore_with_env(&fx.env, "vscode-ext", std::slice::from_ref(&key)).unwrap();
         assert_eq!(r["changed"], 1);
         assert!(fx.row(fx.conv_a).unwrap().deleted_at.is_none());
-        let r = restore_at(&fx.root, "vscode-ext", &[key]).unwrap();
+        let r = restore_with_env(&fx.env, "vscode-ext", &[key]).unwrap();
         assert_eq!(r["changed"], 0);
         assert!(fx.session(fx.conv_a)["deletedAt"].is_null());
     }
@@ -2092,7 +3276,7 @@ mod tests {
     fn ext_hard_delete_purges_rows_files_and_index_with_backup() {
         let fx = ExtFixture::new("hard");
         let key = fx.key(fx.conv_a);
-        let r = hard_delete_keys(&fx.root, "vscode-ext", &[parse_ext_key("vscode-ext", &key).unwrap()], &fx.backup).unwrap();
+        let r = hard_delete_ext(&fx.env, "vscode-ext", &[parse_ext_key("vscode-ext", &key).unwrap()], &fx.backup).unwrap();
         assert_eq!(r["changed"], 1);
         assert_eq!(r["filesRemoved"], 1);
         let backup = r["backup"].as_str().unwrap().to_string();
@@ -2131,7 +3315,7 @@ mod tests {
         assert_eq!(s["workspace"], "e:/project/demo");
 
         let key = fx.key(fx.conv_legacy);
-        update_at(&fx.root, "vscode-ext", &key, &json!({ "title": "改名了", "pin": true })).unwrap();
+        update_ext_at(&fx.env, "vscode-ext", &key, &json!({ "title": "改名了", "pin": true })).unwrap();
         let row = fx.row(fx.conv_legacy).unwrap();
         assert_eq!(row.custom_title.as_deref(), Some("改名了"));
         assert!(row.pinned);
@@ -2163,4 +3347,260 @@ mod tests {
         assert_eq!(s["dbBacked"], true);
     }
 
+
+
+    #[test]
+    fn transcript_ext_at_paginates_latest_first_without_truncation() {
+        let fx = ExtFixture::new("transcript-page");
+        let ws_dir = fx.ws_dir();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        // 构造 130 条消息，最后一条超长
+        let mut entries = Vec::new();
+        for i in 0..130 {
+            let text = if i == 129 {
+                "长".repeat(35_000)
+            } else {
+                format!("第 {i} 条消息")
+            };
+            let inner = json!({ "role": "assistant", "content": [{ "type": "text", "text": text }] });
+            let outer = json!({
+                "createdAt": "2026-12-01T14:26:31.069Z",
+                "extra": "{\"isHelperMessage\":false}",
+                "id": format!("m{i}"),
+                "message": serde_json::to_string(&inner).unwrap(),
+                "role": "assistant",
+            });
+            let conv = "paginated01";
+            let conv_dir = ws_dir.join(conv);
+            std::fs::create_dir_all(conv_dir.join("messages")).unwrap();
+            std::fs::write(
+                conv_dir.join("messages").join(format!("m{i}.json")),
+                serde_json::to_string(&outer).unwrap(),
+            )
+            .unwrap();
+            entries.push(json!({ "id": format!("m{i}"), "role": "assistant", "isComplete": true, "type": "text" }));
+        }
+        let mut ws_index = json!({
+            "conversations": [{
+                "createdAt": "2026-12-01T14:26:00.155Z",
+                "id": "paginated01",
+                "lastMessageAt": "2026-12-01T15:06:44.428Z",
+                "name": "分页会话",
+                "type": "craft",
+            }],
+            "current": "paginated01",
+        });
+        ws_index["conversations"][0]["messageCount"] = json!(entries.len());
+        std::fs::write(
+            ws_dir.join("paginated01").join("index.json"),
+            serde_json::to_string(&json!({ "messages": entries, "requests": [] })).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            ws_dir.join("index.json"),
+            serde_json::to_string(&ws_index).unwrap(),
+        )
+        .unwrap();
+
+        // 首屏：默认只取最新一页，不含超长截断
+        let page = transcript_ext_at(&fx.root, "vscode-ext", fx.uid, fx.ns, fx.ws, "paginated01", None, Some(5));
+        assert_eq!(page["totalMessages"], 130);
+        assert_eq!(page["hasMore"], true);
+        assert_eq!(page["nextCursor"], 125);
+        let msgs = page["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 5);
+        assert_eq!(msgs[0]["seq"], 125);
+        assert_eq!(msgs[4]["seq"], 129);
+        assert_eq!(msgs[4]["text"].as_str().unwrap().chars().count(), 35_000);
+
+        // 往前翻页
+        let older = transcript_ext_at(&fx.root, "vscode-ext", fx.uid, fx.ns, fx.ws, "paginated01", Some(125), Some(5));
+        assert_eq!(older["hasMore"], true);
+        assert_eq!(older["nextCursor"], 120);
+        assert_eq!(older["messages"][0]["seq"], 120);
+    }
+
+    #[test]
+    fn ext_legacy_session_without_workspace_uses_index_and_state() {
+        let fx = ExtFixture::new("legacy-nodb");
+        // 造一条既没有目录记录、也解析不出工作区路径的旧版仅索引会话
+        let conv = "convnowork01";
+        let conv_dir = fx.ws_dir().join(conv);
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        let idx_path = fx.ws_dir().join("index.json");
+        let mut idx = read_json(&idx_path).unwrap();
+        idx["conversations"].as_array_mut().unwrap().push(json!({
+            "id": conv,
+            "name": "无工作区会话",
+            "createdAt": "2026-12-03T10:00:00.000Z",
+            "lastMessageAt": "2026-12-03T11:00:00.000Z",
+            "type": "craft",
+        }));
+        std::fs::write(&idx_path, serde_json::to_string(&idx).unwrap()).unwrap();
+
+        let s = fx.session(conv);
+        assert_eq!(s["dbBacked"], false);
+        assert_eq!(s["canEdit"], true);
+        assert!(s["workspace"].is_null());
+
+        let key = fx.key(conv);
+        // 重命名 → 写入历史索引
+        update_ext_at(&fx.env, "vscode-ext", &key, &json!({ "title": "本地改名" })).unwrap();
+        let idx = read_json(&idx_path).unwrap();
+        let entry = idx["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == conv)
+            .cloned()
+            .unwrap();
+        assert_eq!(entry["name"], "本地改名");
+        assert_eq!(entry["nameSource"], "user");
+        let s = fx.session(conv);
+        assert_eq!(s["title"], "本地改名");
+        assert_eq!(s["rawTitle"], "无工作区会话");
+        assert_eq!(s["dbBacked"], false);
+
+        // 置顶 → 写本地状态
+        update_ext_at(&fx.env, "vscode-ext", &key, &json!({ "pin": true })).unwrap();
+        assert_eq!(fx.session(conv)["pinned"], true);
+
+        // 软删 → 从索引摘除并进入回收站
+        let r = delete_with_env(&fx.env, "vscode-ext", std::slice::from_ref(&key), false).unwrap();
+        assert_eq!(r["changed"], 1);
+        assert!(fx.session(conv)["deletedAt"].is_i64());
+        let idx = read_json(&idx_path).unwrap();
+        assert!(!idx["conversations"].as_array().unwrap().iter().any(|c| c["id"] == conv));
+        // 回收站中的会话不能重命名
+        assert!(update_ext_at(&fx.env, "vscode-ext", &key, &json!({ "title": "x" })).is_err());
+
+        // 恢复 → 写回索引，自定义标题保持
+        let r = restore_with_env(&fx.env, "vscode-ext", std::slice::from_ref(&key)).unwrap();
+        assert_eq!(r["changed"], 1);
+        let idx = read_json(&idx_path).unwrap();
+        assert!(idx["conversations"].as_array().unwrap().iter().any(|c| c["id"] == conv));
+        let s = fx.session(conv);
+        assert!(s["deletedAt"].is_null());
+        assert_eq!(s["title"], "本地改名");
+
+        // 彻底删除 → 索引条目与本地状态一起清理
+        let backup_dir = fx.env.new_backup_dir("ext-delete");
+        let r = hard_delete_ext(&fx.env, "vscode-ext", &[parse_ext_key("vscode-ext", &key).unwrap()], &backup_dir).unwrap();
+        assert_eq!(r["changed"], 1);
+        let idx = read_json(&idx_path).unwrap();
+        assert!(!idx["conversations"].as_array().unwrap().iter().any(|c| c["id"] == conv));
+        assert!(!fx.ws_dir().join(conv).exists());
+        assert!(fx.list()["sessions"].as_array().unwrap().iter().all(|s| s["convId"] != conv));
+    }
+
+    fn write_cli_session(proj_dir: &Path, sid: &str, messages: &[(&str, &str)]) -> PathBuf {
+        std::fs::create_dir_all(proj_dir).unwrap();
+        let path = proj_dir.join(format!("{sid}.jsonl"));
+        let mut lines = vec![serde_json::to_string(&json!({
+            "type": "session-meta",
+            "cwd": "e:/project/demo",
+        })).unwrap()];
+        lines.push(serde_json::to_string(&json!({
+            "type": "ai-title",
+            "title": "自动标题",
+        })).unwrap());
+        for (i, (role, text)) in messages.iter().enumerate() {
+            lines.push(serde_json::to_string(&json!({
+                "type": "message",
+                "role": role,
+                "content": text,
+                "timestamp": 1796000000000i64 + i as i64,
+            })).unwrap());
+        }
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        path
+    }
+
+    #[test]
+    fn cli_rename_pin_soft_delete_restore_and_hard_delete() {
+        let base = std::env::temp_dir().join(format!(
+            "nexum-tool-cli-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let env = test_env(&base, base.join("data"));
+        let proj = "e-project-demo";
+        let sid = "sess0001";
+        let proj_dir = env.cli_projects.join(proj);
+        let file = write_cli_session(
+            &proj_dir,
+            sid,
+            &[("user", "帮我看看这个项目"), ("assistant", "好的")],
+        );
+        // 侧目录与 file-history
+        std::fs::create_dir_all(proj_dir.join(sid).join("tool-results")).unwrap();
+        std::fs::write(proj_dir.join(format!("{sid}.file-rollback.ndjson")), "{}\n").unwrap();
+        let fh = base.join("file-history").join(sid);
+        std::fs::create_dir_all(&fh).unwrap();
+        std::fs::write(fh.join("v1"), "snapshot").unwrap();
+
+        let list = list_cli(&env).unwrap();
+        let s = list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["convId"] == sid)
+            .cloned()
+            .unwrap();
+        assert_eq!(s["title"], "自动标题");
+        assert_eq!(s["canEdit"], true);
+
+        let key = composite_key(SOURCE_CODEBUDDY_CLI, "", proj, "", sid);
+        // 重命名 → 追加 custom-title
+        let r = update_cli_at(&env, &key, &json!({ "title": "手动标题" })).unwrap();
+        assert_eq!(r["customTitle"], "手动标题");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"custom-title\""));
+        assert_eq!(scan_cli_session(&file).custom_title.as_deref(), Some("手动标题"));
+
+        // 置顶 → 本地状态
+        update_cli_at(&env, &key, &json!({ "pin": true })).unwrap();
+        let list = list_cli(&env).unwrap();
+        assert_eq!(list["sessions"][0]["convId"], sid);
+        assert_eq!(list["sessions"][0]["pinned"], true);
+
+        // 软删 → 会话文件移入 Nexum 回收站
+        let r = delete_with_env(&env, SOURCE_CODEBUDDY_CLI, std::slice::from_ref(&key), false).unwrap();
+        assert_eq!(r["changed"], 1);
+        assert!(!file.exists());
+        assert!(!proj_dir.join(sid).exists());
+        assert!(!proj_dir.join(format!("{sid}.file-rollback.ndjson")).exists());
+        assert!(!fh.exists());
+        let list = list_cli(&env).unwrap();
+        let trashed = list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["convId"] == sid)
+            .cloned()
+            .unwrap();
+        assert!(trashed["deletedAt"].is_i64());
+
+        // 恢复 → 文件移回
+        let r = restore_with_env(&env, SOURCE_CODEBUDDY_CLI, std::slice::from_ref(&key)).unwrap();
+        assert_eq!(r["changed"], 1);
+        assert!(file.is_file());
+        assert!(proj_dir.join(sid).is_dir());
+        assert!(fh.is_dir());
+
+        // 彻底删除 → 备份后删除
+        let backup_dir = env.new_backup_dir("cli-delete");
+        let r = hard_delete_cli(&env, &[parse_cli_key(&key).unwrap()], &backup_dir).unwrap();
+        assert_eq!(r["changed"], 1);
+        assert!(!r["backup"].as_str().unwrap().is_empty());
+        assert!(!file.exists());
+        assert!(list_cli(&env).unwrap()["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["convId"] != sid));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

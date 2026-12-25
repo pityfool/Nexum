@@ -6,16 +6,23 @@
 
 ### 新增
 
-- **VS Code 扩展 / CodeBuddy IDE 会话管理支持完整 CRUD**：工具平台「会话管理」页（VS Code 内 CodeBuddy 扩展、
-  CodeBuddy IDE）从只读浏览升级为可管理：支持重命名（写入扩展 `custom_title`，留空恢复自动标题）、置顶 / 取消置顶、
-  移入回收站（`deleted_at` 软删，可恢复）、彻底删除（先自动备份扩展会话数据库，再清理目录记录、关联表、
-  本地历史会话目录与历史索引条目）以及按账号筛选、正常 / 回收站切换与批量操作。
-  写入与扩展自身的会话目录命令保持同一套语义：先递增 `catalog_metadata.head_revision` 并把新版本号写入
-  `conversations.revision`，更新语句带旧 `revision` 条件做乐观锁，`updated_by` 标记为 `nexum`；
-  旧版只在历史索引里出现的会话在首次写入时按扩展导入格式自动补建目录记录（工作区路径取自历史消息里的
-  `Workspace Folder` 提示，`workspace_key` / `workspace_uri` 与扩展一致）。重命名、置顶与删除只调整会话目录，
-  不改动消息正文；如 VS Code / CodeBuddy IDE 正打开对应工作区，重新加载窗口后生效。
-  CodeBuddy CLI 的会话（本地 `.jsonl` 文件）仍保持只读浏览。
+- **会话正文改为滚动懒加载**：会话详情不再一次性载入并提示「仅显示前 400 条消息、超长单条已截断」。现在默认只加载最新一页
+  （每页 60 条），优先显示最新消息并滚动到底部，向上滚动时按需加载更早的历史（游标翻页、滚动位置自动锚定不跳动），
+  取消条数与单条长度上限，超长单条消息完整显示。WorkBuddy 会话、VS Code 扩展 / CodeBuddy IDE 会话与 CodeBuddy CLI 会话统一生效。
+- **工具会话「绝对控制」：所有会话都可重命名 / 置顶 / 删除 / 恢复 / 彻底删除**：不再有「只读」限制。
+  - VS Code 扩展 / CodeBuddy IDE：有 `codebuddy.db` 目录记录的会话沿用扩展版本号与写入方标记写入数据库；只在旧版历史索引里的会话
+    （甚至无法解析出工作区路径的空会话）直接改写 `<ws>/index.json`（`name` / `nameSource: "user"`），自定义标题、置顶与回收站暂存
+    记在 `~/.nexum/tool-sessions-state.json`；软删从索引摘除并可恢复，彻底删除会先备份索引与数据库。
+  - CodeBuddy CLI：重命名向会话 `.jsonl` 追加 `custom-title` 记录（清空标题时先备份再移除旧记录），置顶记在本地状态；
+    软删把 `<sid>.jsonl`、`.file-rollback.ndjson`、侧目录与 `file-history` 移入 `~/.nexum/trash/tool-sessions-cli/`，
+    恢复时移回，彻底删除前先备份到 `~/.nexum/backups/tool-sessions/`。
+- **VS Code 扩展 / CodeBuddy IDE 会话管理支持完整 CRUD**：工具平台「会话管理」页从只读浏览升级为可管理：支持重命名（写入扩展
+  `custom_title`，留空恢复自动标题）、置顶 / 取消置顶、移入回收站（`deleted_at` 软删，可恢复）、彻底删除（先自动备份扩展会话数据库，
+  再清理目录记录、关联表、本地历史会话目录与历史索引条目）以及按账号筛选、正常 / 回收站切换与批量操作。
+  写入与扩展自身的会话目录命令保持同一套语义：先递增 `catalog_metadata.head_revision` 并把新版本号写入 `conversations.revision`，
+  更新语句带旧 `revision` 条件做乐观锁，`updated_by` 标记为 `nexum`；旧版只在历史索引里出现的会话在首次写入时按扩展导入格式
+  自动补建目录记录（工作区路径取自历史消息里的 `Workspace Folder` 提示，`workspace_key` / `workspace_uri` 与扩展一致）。
+  重命名、置顶与删除只调整会话目录，不改动消息正文；如 VS Code / CodeBuddy IDE 正打开对应工作区，重新加载窗口后生效。
 
 ## [0.4.0] — 会话 / 空间 / 任务管理 · 重复空间合并
 

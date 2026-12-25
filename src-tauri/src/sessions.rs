@@ -759,10 +759,41 @@ pub fn dedup_run(variant: &str, uid: &str) -> Result<Value, String> {
 // 会话正文查看（只读解析 projects/*/<sessionId>.jsonl）
 // ---------------------------------------------------------------------------
 
-/// 最多返回的消息条数（超出时截断并标记 `truncated`）。
-pub(crate) const TRANSCRIPT_MAX_MESSAGES: usize = 400;
-/// 单条消息最多保留的字符数。
-pub(crate) const TRANSCRIPT_MAX_CHARS: usize = 20_000;
+/// 正文分页默认每页条数（首屏取最新一页）。
+pub(crate) const TRANSCRIPT_PAGE_SIZE: usize = 60;
+/// 单页最多返回条数（防止一次请求过大）。
+pub(crate) const TRANSCRIPT_MAX_PAGE_SIZE: usize = 200;
+
+/// 按「最新优先分页」切分正文：`before` 为截止位置（不含，缺省为末尾），
+/// 返回 `(本页消息（时间正序、带 seq）, 消息总数, 是否还有更早消息, 下一页游标)`。
+/// 游标就是本页第一条消息的 `seq`，传给下一次的 `before` 即可继续向前取一页。
+pub(crate) fn paginate_transcript(
+    all: Vec<Value>,
+    before: Option<usize>,
+    limit: Option<usize>,
+) -> (Vec<Value>, usize, bool, Option<usize>) {
+    let total = all.len();
+    let limit = limit
+        .unwrap_or(TRANSCRIPT_PAGE_SIZE)
+        .clamp(1, TRANSCRIPT_MAX_PAGE_SIZE);
+    let end = before.map(|b| b.min(total)).unwrap_or(total);
+    let start = end.saturating_sub(limit);
+    let page: Vec<Value> = all
+        .into_iter()
+        .enumerate()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .map(|(i, mut msg)| {
+            if let Some(obj) = msg.as_object_mut() {
+                obj.insert("seq".to_string(), json!(i));
+            }
+            msg
+        })
+        .collect();
+    let has_more = start > 0;
+    let next_cursor = has_more.then_some(start);
+    (page, total, has_more, next_cursor)
+}
 
 /// 去掉成对标签块（如 `<system-reminder ...>...</system-reminder>`）及其中的内容。
 pub(crate) fn strip_blocks(text: &str, open: &str, close: &str) -> String {
@@ -832,11 +863,9 @@ pub(crate) fn content_text(content: &Value) -> String {
     }
 }
 
-/// 解析 jsonl 正文，返回 `(消息列表, 是否截断, 有效消息总数)`。
-pub(crate) fn parse_transcript<R: BufRead>(mut reader: R) -> (Vec<Value>, bool, usize) {
+/// 解析 jsonl 正文，返回按时间顺序排列的全部有效消息（不截断条数，也不截断单条内容）。
+pub(crate) fn parse_transcript<R: BufRead>(mut reader: R) -> Vec<Value> {
     let mut messages: Vec<Value> = Vec::new();
-    let mut truncated = false;
-    let mut total = 0usize;
     let mut line = String::new();
     loop {
         line.clear();
@@ -858,7 +887,7 @@ pub(crate) fn parse_transcript<R: BufRead>(mut reader: R) -> (Vec<Value>, bool, 
             continue;
         };
         let raw = obj.get("content").map(content_text).unwrap_or_default();
-        let mut text = if role == "user" {
+        let text = if role == "user" {
             clean_user_text(&raw)
         } else {
             raw.trim().to_string()
@@ -866,28 +895,44 @@ pub(crate) fn parse_transcript<R: BufRead>(mut reader: R) -> (Vec<Value>, bool, 
         if text.is_empty() {
             continue;
         }
-        total += 1;
-        if messages.len() >= TRANSCRIPT_MAX_MESSAGES {
-            truncated = true;
-            continue;
-        }
-        if text.chars().count() > TRANSCRIPT_MAX_CHARS {
-            text = text.chars().take(TRANSCRIPT_MAX_CHARS).collect::<String>();
-            text.push_str("\n…（内容过长，已截断）");
-            truncated = true;
-        }
         let ts = obj
             .get("timestamp")
             .and_then(|v| v.as_i64())
             .filter(|t| *t > 0);
         messages.push(json!({ "role": role, "text": text, "timestamp": ts }));
     }
-    (messages, truncated, total)
+    messages
 }
 
-/// 只读查看某个会话的对话内容（本地正文 jsonl）。
+fn transcript_payload(
+    variant: Variant,
+    session_id: &str,
+    found: bool,
+    all: Vec<Value>,
+    before: Option<usize>,
+    limit: Option<usize>,
+) -> Value {
+    let (messages, total, has_more, next_cursor) = paginate_transcript(all, before, limit);
+    json!({
+        "variant": variant.as_str(),
+        "sessionId": session_id,
+        "found": found,
+        "messages": messages,
+        "count": messages.len(),
+        "totalMessages": total,
+        "hasMore": has_more,
+        "nextCursor": next_cursor,
+    })
+}
+
+/// 只读查看某个会话的对话内容（本地正文 jsonl），首屏返回最新一页，通过 `before` 向前翻页。
 /// 找不到正文文件时返回 `found = false`，不报错（云端会话 / 已被清理的会话没有本地正文）。
-pub fn transcript(variant: &str, session_id: &str) -> Result<Value, String> {
+pub fn transcript(
+    variant: &str,
+    session_id: &str,
+    before: Option<usize>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
     let v = Variant::from_str(variant);
     let sid = session_id.trim();
     if sid.is_empty() {
@@ -896,23 +941,14 @@ pub fn transcript(variant: &str, session_id: &str) -> Result<Value, String> {
     let projects = v.data_root().join("projects");
     let index = dedup::jsonl_index(&projects);
     let path = index.get(sid);
-    let (messages, truncated, total) = match path {
+    let all = match path {
         Some(p) => match std::fs::File::open(p) {
             Ok(f) => parse_transcript(std::io::BufReader::with_capacity(256 * 1024, f)),
-            Err(_) => (Vec::new(), false, 0),
+            Err(_) => Vec::new(),
         },
-        None => (Vec::new(), false, 0),
+        None => Vec::new(),
     };
-    Ok(json!({
-        "variant": v.as_str(),
-        "sessionId": sid,
-        "found": path.is_some(),
-        "messages": messages,
-        "count": messages.len(),
-        "totalMessages": total,
-        "truncated": truncated,
-        "maxMessages": TRANSCRIPT_MAX_MESSAGES,
-    }))
+    Ok(transcript_payload(v, sid, path.is_some(), all, before, limit))
 }
 
 // ---------------------------------------------------------------------------
@@ -1194,9 +1230,7 @@ mod tests {
             r#"{"type":"message","role":"user","timestamp":3000,"content":[{"type":"input_text","text":"之前的工作区"},{"type":"image_blob_ref","mimeType":"image/png"}]}"#, "\n",
             r#"{"type":"message","role":"assistant","timestamp":4000,"content":"纯文本回复"}"#, "\n"
         );
-        let (msgs, truncated, total) = parse_transcript(std::io::Cursor::new(jsonl));
-        assert_eq!(total, 4);
-        assert!(!truncated);
+        let msgs = parse_transcript(std::io::Cursor::new(jsonl));
         assert_eq!(msgs.len(), 4);
         // 用户消息：去掉系统注入上下文，只保留 <user_query> 里的内容
         assert_eq!(msgs[0]["role"], "user");
@@ -1211,6 +1245,59 @@ mod tests {
         assert_eq!(msgs[3]["text"], "纯文本回复");
         // 空白消息与非 message 行被忽略
         assert!(msgs.iter().all(|m| !m["text"].as_str().unwrap_or("").trim().is_empty()));
+    }
+
+    #[test]
+    fn transcript_pagination_prefers_latest_and_keeps_long_messages() {
+        let long = "长".repeat(35_000);
+        let jsonl = format!(
+            concat!(
+                r#"{{"type":"session-meta","id":"s"}}"#, "\n",
+                r#"{{"type":"message","role":"user","timestamp":1,"content":"{}"}}"#, "\n",
+                r#"{{"type":"message","role":"assistant","timestamp":2,"content":"a"}}"#, "\n",
+                r#"{{"type":"message","role":"user","timestamp":3,"content":"b"}}"#, "\n",
+                r#"{{"type":"message","role":"assistant","timestamp":4,"content":"c"}}"#, "\n",
+            ),
+            long
+        );
+        let all = parse_transcript(std::io::Cursor::new(jsonl));
+        assert_eq!(all.len(), 4);
+        // 超长单条消息不再被截断
+        assert_eq!(all[0]["text"].as_str().unwrap().chars().count(), 35_000);
+
+        // 首屏：不传 before 取最后 2 条（最新），按时间正序返回并带 seq
+        let (page, total, has_more, cursor) = paginate_transcript(all.clone(), None, Some(2));
+        assert_eq!(total, 4);
+        assert!(has_more);
+        assert_eq!(cursor, Some(2));
+        let seqs: Vec<u64> = page.iter().map(|m| m["seq"].as_u64().unwrap()).collect();
+        assert_eq!(seqs, vec![2, 3]);
+        assert_eq!(page[0]["text"], "b");
+        assert_eq!(page[1]["text"], "c");
+
+        // 再往前翻一页：拿到 seq 0..2，没有更早消息了
+        let (page, total, has_more, cursor) = paginate_transcript(all.clone(), cursor, Some(2));
+        assert_eq!(total, 4);
+        assert!(!has_more);
+        assert_eq!(cursor, None);
+        let seqs: Vec<u64> = page.iter().map(|m| m["seq"].as_u64().unwrap()).collect();
+        assert_eq!(seqs, vec![0, 1]);
+        assert_eq!(page[0]["text"].as_str().unwrap().chars().count(), 35_000);
+
+        // 默认页大小：取最新 60 条
+        let many: Vec<Value> = (0..250)
+            .map(|i| json!({ "role": "user", "text": format!("m{i}"), "timestamp": i }))
+            .collect();
+        let (page, total, has_more, cursor) = paginate_transcript(many.clone(), None, None);
+        assert_eq!(total, 250);
+        assert_eq!(page.len(), TRANSCRIPT_PAGE_SIZE);
+        assert!(has_more);
+        assert_eq!(cursor, Some(190));
+        assert_eq!(page[0]["seq"], 190);
+        assert_eq!(page.last().unwrap()["seq"], 249);
+        // limit 超上限时收敛到最大页大小
+        let (page, _, _, _) = paginate_transcript(many, None, Some(9999));
+        assert_eq!(page.len(), TRANSCRIPT_MAX_PAGE_SIZE);
     }
 
     #[test]
