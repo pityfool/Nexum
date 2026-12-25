@@ -105,6 +105,9 @@ pub fn run() {
             // 工具平台会话（只读）
             commands::tool_sessions_list,
             commands::tool_session_transcript,
+            commands::tool_session_update,
+            commands::tool_sessions_delete,
+            commands::tool_sessions_restore,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nexum");

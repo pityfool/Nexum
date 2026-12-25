@@ -472,6 +472,29 @@ pub async fn tool_session_transcript(source: String, id: String) -> Result<Value
     run_blocking(move || crate::tool_sessions::transcript(&source, &id)).await
 }
 
+/// 修改扩展会话（重命名 / 置顶）。
+#[tauri::command]
+pub async fn tool_session_update(source: String, id: String, patch: Value) -> Result<Value, String> {
+    run_blocking(move || crate::tool_sessions::update(&source, &id, &patch)).await
+}
+
+/// 删除扩展会话：软删进入回收站，或彻底删除（先备份数据库）。
+#[tauri::command]
+pub async fn tool_sessions_delete(
+    source: String,
+    ids: Vec<String>,
+    hard: Option<bool>,
+) -> Result<Value, String> {
+    let hard = hard.unwrap_or(false);
+    run_blocking(move || crate::tool_sessions::delete(&source, &ids, hard)).await
+}
+
+/// 从回收站恢复扩展会话。
+#[tauri::command]
+pub async fn tool_sessions_restore(source: String, ids: Vec<String>) -> Result<Value, String> {
+    run_blocking(move || crate::tool_sessions::restore(&source, &ids)).await
+}
+
 #[allow(dead_code)]
 #[derive(Deserialize)]
 pub struct _Unused;

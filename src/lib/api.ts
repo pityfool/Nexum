@@ -478,15 +478,20 @@ export interface ToolSwitchResult {
   settingsPath?: string;
 }
 
-/** 其它工具平台（VS Code 插件 / CodeBuddy IDE / CodeBuddy CLI）的本地会话条目（只读）。 */
+/** 其它工具平台（VS Code 插件 / CodeBuddy IDE / CodeBuddy CLI）的本地会话条目。 */
 export interface ToolSessionItem {
-  /** 复合定位键：`source|uid|ns|ws|convId`，用于读取正文。 */
+  /** 复合定位键：`source|uid|ns|ws|convId`，用于读取正文与写入。 */
   id: string;
   convId: string;
   source: string;
   uid: string;
   accountLabel: string;
+  /** 展示标题：自定义标题优先，否则为自动标题。 */
   title: string;
+  /** 扩展自动生成的默认标题（编辑框留空时回退到这里）。 */
+  rawTitle: string;
+  /** 自定义标题（重命名后写入扩展会话目录的 `custom_title`）。 */
+  customTitle: string | null;
   workspace: string | null;
   cwdLabel: string | null;
   workspaceHash: string;
@@ -495,6 +500,34 @@ export interface ToolSessionItem {
   messageCount: number;
   type: string;
   model: string | null;
+  pinned: boolean;
+  pinnedAt: number | null;
+  /** 软删除时间（非空表示在回收站）。 */
+  deletedAt: number | null;
+  archived: boolean;
+  /** 是否已有扩展会话目录（`codebuddy.db`）记录；旧版历史索引里的会话为 false。 */
+  dbBacked: boolean;
+  /** 是否支持在 Nexum 中修改（扩展类来源可改，CLI 只读）。 */
+  canEdit: boolean;
+}
+
+/** 扩展会话更新（重命名 / 置顶）返回。 */
+export interface ToolSessionUpdateResult {
+  ok: boolean;
+  id: string;
+  updated: number;
+  customTitle: string | null;
+  pinned: boolean;
+  revision: number;
+}
+
+/** 扩展会话删除返回：`backup` 为彻底删除前的数据库备份路径。 */
+export interface ToolSessionsDeleteResult {
+  ok: boolean;
+  changed: number;
+  backup?: string | null;
+  filesRemoved?: number;
+  warnings?: string[];
 }
 
 export interface ToolSessionsPayload {
@@ -663,9 +696,18 @@ export const api = {
   vscodeExtSwitch: (uid: string, restart = false) =>
     invoke<ToolSwitchResult>("vscode_ext_switch", { uid, restart }),
 
-  // 其它工具平台会话（只读浏览本机会话记录）
+  // 其它工具平台会话
   toolSessionsList: (source: string) =>
     invoke<ToolSessionsPayload>("tool_sessions_list", { source }),
   toolSessionTranscript: (source: string, id: string) =>
     invoke<ToolSessionTranscript>("tool_session_transcript", { source, id }),
+  /** 修改扩展会话：重命名（title 留空恢复默认标题）与置顶（pin）。 */
+  toolSessionUpdate: (source: string, id: string, patch: { title?: string; pin?: boolean }) =>
+    invoke<ToolSessionUpdateResult>("tool_session_update", { source, id, patch }),
+  /** 删除扩展会话：默认移入回收站（软删），`hard` 为彻底删除（先备份再清理目录记录、正文与索引）。 */
+  toolSessionsDelete: (source: string, ids: string[], hard = false) =>
+    invoke<ToolSessionsDeleteResult>("tool_sessions_delete", { source, ids, hard }),
+  /** 从回收站恢复扩展会话。 */
+  toolSessionsRestore: (source: string, ids: string[]) =>
+    invoke<{ ok: boolean; changed: number }>("tool_sessions_restore", { source, ids }),
 };
