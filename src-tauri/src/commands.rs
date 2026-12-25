@@ -225,6 +225,7 @@ pub fn sessions_list(
     query: Option<String>,
     space: Option<String>,
     group: Option<String>,
+    source: Option<String>,
     include_deleted: Option<bool>,
     limit: Option<usize>,
 ) -> Result<Value, String> {
@@ -234,9 +235,16 @@ pub fn sessions_list(
         query,
         space,
         group,
+        source,
         include_deleted.unwrap_or(false),
         limit,
     )
+}
+
+/// 只读查看某个会话的对话内容（解析本地正文 jsonl）。
+#[tauri::command]
+pub fn session_transcript(variant: String, id: String) -> Result<Value, String> {
+    sessions::transcript(&variant, &id)
 }
 
 /// 更新单条会话：标题（自定义）/ 置顶 / 归属空间 / 任务分组。
@@ -374,6 +382,94 @@ pub fn task_group_update(
 #[tauri::command]
 pub fn task_group_delete(variant: String, group_id: String) -> Result<Value, String> {
     spaces::task_group_delete(&variant, &group_id)
+}
+
+// ---------------------------------------------------------------------------
+// 其它工具平台：CodeBuddy IDE / CodeBuddy CLI / VS Code CodeBuddy 插件
+// ---------------------------------------------------------------------------
+
+/// 把可能阻塞的工作（进程枚举 / 注册表扫描 / 等待客户端退出）放到阻塞线程池执行，
+/// 不占用 Tauri 主线程与异步运行时线程，界面在读取状态、切换账号时保持流畅。
+async fn run_blocking<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("后台任务执行失败: {e}"))?
+}
+
+/// CodeBuddy IDE（国内版 / 国际版）安装、运行、登录状态。
+#[tauri::command]
+pub async fn codebuddy_ide_status() -> Result<Value, String> {
+    run_blocking(|| Ok(crate::codebuddy_ide::status())).await
+}
+
+/// 读取本机 CodeBuddy IDE 当前登录并匹配账号库。
+#[tauri::command]
+pub async fn codebuddy_ide_detect() -> Result<Value, String> {
+    run_blocking(|| Ok(crate::codebuddy_ide::detect_current_accounts())).await
+}
+
+/// 切换 CodeBuddy IDE 账号（按账号档位选择国内版 / 国际版客户端）。
+#[tauri::command]
+pub async fn codebuddy_ide_switch(uid: String, restart: Option<bool>) -> Result<Value, String> {
+    let restart = restart.unwrap_or(false);
+    run_blocking(move || crate::codebuddy_ide::switch_account(&uid, restart)).await
+}
+
+/// CodeBuddy CLI 配置与当前账号状态（脱敏，不返回 token）。
+#[tauri::command]
+pub async fn codebuddy_cli_status() -> Result<Value, String> {
+    run_blocking(|| Ok(crate::codebuddy_cli::status())).await
+}
+
+/// 读取本机 CodeBuddy CLI 当前认证并匹配账号库。
+#[tauri::command]
+pub async fn codebuddy_cli_detect() -> Result<Value, String> {
+    run_blocking(|| Ok(crate::codebuddy_cli::detect_current_account())).await
+}
+
+/// 切换 CodeBuddy CLI 默认账号（写 ~/.codebuddy/settings.json 与档位缓存）。
+#[tauri::command]
+pub async fn codebuddy_cli_switch(uid: String) -> Result<Value, String> {
+    run_blocking(move || crate::codebuddy_cli::switch_account(&uid)).await
+}
+
+/// VS Code CodeBuddy 插件安装、运行、登录状态。
+#[tauri::command]
+pub async fn vscode_ext_status() -> Result<Value, String> {
+    run_blocking(|| Ok(crate::vscode_ext::status())).await
+}
+
+/// 读取本机 VS Code CodeBuddy 插件当前登录并匹配账号库。
+#[tauri::command]
+pub async fn vscode_ext_detect() -> Result<Value, String> {
+    run_blocking(crate::vscode_ext::detect_current_account).await
+}
+
+/// 切换 VS Code CodeBuddy 插件账号（运行中需勾选关闭并重启）。
+#[tauri::command]
+pub async fn vscode_ext_switch(uid: String, restart: Option<bool>) -> Result<Value, String> {
+    let restart = restart.unwrap_or(false);
+    run_blocking(move || crate::vscode_ext::switch_account(&uid, restart)).await
+}
+
+// ---------------------------------------------------------------------------
+// 其它工具平台会话（只读）：VS Code 插件 / CodeBuddy IDE / CodeBuddy CLI
+// ---------------------------------------------------------------------------
+
+/// 列出某个工具平台的本地会话（只读，按最近消息时间倒序）。
+#[tauri::command]
+pub async fn tool_sessions_list(source: String) -> Result<Value, String> {
+    run_blocking(move || crate::tool_sessions::list(&source)).await
+}
+
+/// 只读查看某个工具平台会话的对话内容。
+#[tauri::command]
+pub async fn tool_session_transcript(source: String, id: String) -> Result<Value, String> {
+    run_blocking(move || crate::tool_sessions::transcript(&source, &id)).await
 }
 
 #[allow(dead_code)]

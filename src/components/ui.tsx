@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useState } from "react";
 import { cn } from "@/lib/utils";
 import { CloseIcon, SpinnerIcon } from "./icons";
 
@@ -396,19 +396,57 @@ export function StatTile({
   );
 }
 
-/** 账号首字母头像。 */
-export function Avatar({ label, size = 34, active = false }: { label: string; size?: number; active?: boolean }) {
+/**
+ * 账号头像：优先显示官方头像（`src`），无地址或加载失败（签名过期 / 离线）时
+ * 回退为首字母色块，保持原有视觉与布局尺寸不变。
+ */
+export function Avatar({
+  label,
+  src,
+  size = 34,
+  active = false,
+}: {
+  label: string;
+  src?: string | null;
+  size?: number;
+  active?: boolean;
+}) {
+  const url = (src ?? "").trim();
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [url]);
+
   const ch = (label || "?").trim().charAt(0).toUpperCase();
+  const box: React.CSSProperties = {
+    width: size,
+    height: size,
+    border: active ? "1px solid transparent" : "1px solid var(--border)",
+    boxShadow: active ? "0 0 0 2px var(--brand-soft)" : undefined,
+  };
+
+  if (url && !failed) {
+    return (
+      <img
+        src={url}
+        alt=""
+        draggable={false}
+        referrerPolicy="no-referrer"
+        onError={() => setFailed(true)}
+        className="shrink-0 rounded-full object-cover"
+        style={{ ...box, background: "var(--panel-2)" }}
+      />
+    );
+  }
+
   return (
     <div
       className="flex shrink-0 items-center justify-center rounded-full font-semibold"
       style={{
-        width: size,
-        height: size,
+        ...box,
         fontSize: size * 0.42,
         background: active ? "var(--brand-grad)" : "var(--panel)",
         color: active ? "#fff" : "var(--muted)",
-        border: active ? "1px solid transparent" : "1px solid var(--border)",
       }}
       aria-hidden="true"
     >

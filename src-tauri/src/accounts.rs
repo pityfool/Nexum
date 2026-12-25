@@ -104,6 +104,27 @@ fn display_name(acc: &Value) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// 官方头像地址：优先 `profile_raw.avatarUrl`，其次登录快照 `workbuddy_auth.account.avatarUrl`。
+///
+/// 只接受 http/https 地址（异常形态一律忽略，前端回退首字母头像）。
+/// 头像链接是带签名的临时地址，过期后前端加载失败同样回退首字母头像；
+/// 重新捕获当前登录态会写入新签名地址。
+fn avatar_url(acc: &Value) -> Option<String> {
+    fn pick(v: &Value) -> Option<String> {
+        let s = v.get("avatarUrl")?.as_str()?.trim();
+        if s.starts_with("http://") || s.starts_with("https://") {
+            Some(s.to_string())
+        } else {
+            None
+        }
+    }
+    acc.get("profile_raw").and_then(pick).or_else(|| {
+        acc.get("workbuddy_auth")
+            .and_then(|w| w.get("account"))
+            .and_then(pick)
+    })
+}
+
 /// 空值判定：null 或去空白后为空字符串。
 fn is_empty_val(v: &Value) -> bool {
     v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())
@@ -233,6 +254,34 @@ pub fn find_by_uid(uid: &str) -> Option<Value> {
         .find(|a| uid_of(a).as_deref() == Some(uid.trim()))
 }
 
+/// 全部账号记录（含凭据，供工具切换 / 登录检测匹配使用；只在本机内存处理）。
+pub(crate) fn all() -> Vec<Value> {
+    load_vec_with_names()
+}
+
+/// 账号展示名（供工具切换回执使用）。
+pub(crate) fn display_name_of(acc: &Value) -> String {
+    display_name(acc)
+}
+
+/// 账号档位（供工具按 CN / 国际版选择目标客户端）。
+pub(crate) fn variant_of_account(acc: &Value) -> Variant {
+    variant_of(acc)
+}
+
+/// 取非空字符串字段（`$wbEncrypted` 加密信封对象返回 `None`）。
+pub(crate) fn str_field_of(acc: &Value, key: &str) -> Option<String> {
+    str_field(acc, key)
+}
+
+/// 是否保存了**明文** access_token（可注入 CodeBuddy IDE / CLI / VS Code 插件）。
+///
+/// WorkBuddy 5.6+ 会把登录态写成 `$wbEncrypted` 加密信封（JSON 对象），本工具无法解密，
+/// 这类账号只能用于 WorkBuddy 桌面端切换，不能用于其它工具。
+pub(crate) fn plain_access_token(acc: &Value) -> Option<String> {
+    str_field(acc, "access_token")
+}
+
 /// 前端展示结构（含当前登录标记、是否含凭据可切换）。
 pub fn list_payload() -> Value {
     let current_cn = crate::auth::current_uid(Variant::Cn);
@@ -251,6 +300,7 @@ pub fn list_payload() -> Value {
             Some(json!({
                 "uid": uid,
                 "name": display_name(acc),
+                "avatarUrl": avatar_url(acc),
                 "variant": v.as_str(),
                 "note": str_field(acc, "note").unwrap_or_default(),
                 "email": str_field(acc, "email").unwrap_or_default(),
@@ -261,6 +311,7 @@ pub fn list_payload() -> Value {
                 "isCurrent": is_current,
                 "shortUid": short(&uid),
                 "hasToken": has_token(acc),
+                "plainToken": plain_access_token(acc).is_some(),
                 "createdAt": acc.get("createdAt").and_then(Value::as_i64),
             }))
         })
@@ -304,6 +355,19 @@ pub fn capture_current(variant: &str) -> Result<Value, String> {
                 }
             }
         }
+        // 新登录态没带头像（如手机号登录）时保留账号库里的旧头像地址，避免头像变回首字母。
+        if avatar_url(&merged).is_none() {
+            if let Some(prev_avatar) = avatar_url(&list[idx]) {
+                match merged.get_mut("profile_raw").and_then(Value::as_object_mut) {
+                    Some(obj) => {
+                        obj.insert("avatarUrl".to_string(), Value::String(prev_avatar));
+                    }
+                    None => {
+                        merged["profile_raw"] = json!({ "avatarUrl": prev_avatar });
+                    }
+                }
+            }
+        }
         list[idx] = merged;
     } else {
         list.push(captured);
@@ -332,6 +396,19 @@ pub fn save_collected(collected: Value) -> Result<Value, String> {
             if fresh_missing {
                 if let Some(prev) = list[idx].get(key).filter(|v| !is_empty_val(v)) {
                     merged[key] = prev.clone();
+                }
+            }
+        }
+        // 同理：新采集资料没带头像地址时保留旧头像。
+        if avatar_url(&merged).is_none() {
+            if let Some(prev_avatar) = avatar_url(&list[idx]) {
+                match merged.get_mut("profile_raw").and_then(Value::as_object_mut) {
+                    Some(obj) => {
+                        obj.insert("avatarUrl".to_string(), Value::String(prev_avatar));
+                    }
+                    None => {
+                        merged["profile_raw"] = json!({ "avatarUrl": prev_avatar });
+                    }
                 }
             }
         }
@@ -524,5 +601,36 @@ mod tests {
         let mut other = HashSet::new();
         other.insert("someone-else".to_string());
         assert!(nickname_from_log_line(&line, &other).is_none());
+    }
+
+    #[test]
+    fn avatar_url_prefers_profile_then_snapshot() {
+        // profile_raw 优先
+        let acc = json!({
+            "profile_raw": {"avatarUrl": "https://cdn.example.com/a.jpg?sign=1"},
+            "workbuddy_auth": {"account": {"avatarUrl": "https://cdn.example.com/old.jpg"}}
+        });
+        assert_eq!(
+            avatar_url(&acc).as_deref(),
+            Some("https://cdn.example.com/a.jpg?sign=1")
+        );
+
+        // profile_raw 缺失时回退到登录快照
+        let snap_only = json!({
+            "profile_raw": {"uid": "u"},
+            "workbuddy_auth": {"account": {"avatarUrl": "https://cdn.example.com/snap.jpg"}}
+        });
+        assert_eq!(
+            avatar_url(&snap_only).as_deref(),
+            Some("https://cdn.example.com/snap.jpg")
+        );
+
+        // 非 http(s) 地址或空值一律忽略
+        let bad = json!({"profile_raw": {"avatarUrl": "javascript:alert(1)"}});
+        assert!(avatar_url(&bad).is_none());
+        let blank = json!({"profile_raw": {"avatarUrl": "  "}});
+        assert!(avatar_url(&blank).is_none());
+        let bare = json!({"uid": "u"});
+        assert!(avatar_url(&bare).is_none());
     }
 }

@@ -336,6 +336,7 @@ fn merge_tx(
     target_uid: &str,
     hide_ids: &[String],
     now_ts: i64,
+    exclude: &HashSet<String>,
 ) -> Result<MergeOutcome, String> {
     let owners = merge_owners(conn, target_uid);
     let has_transport = column_exists(conn, "sessions", "transport");
@@ -408,7 +409,7 @@ fn merge_tx(
 
     // 5) 合并重复空间：多个账号的同名（且同目录 / 一方没填目录）空间并排出现时
     //    收敛到规范空间，空壳软删除，避免侧栏出现「同名重复的空分组」。
-    let consolidate = crate::spaces::consolidate_conn(conn, target_uid, now_ts)?;
+    let consolidate = crate::spaces::consolidate_conn(conn, target_uid, now_ts, exclude)?;
 
     Ok(MergeOutcome {
         accounts_merged: owners.len(),
@@ -460,7 +461,10 @@ pub(crate) fn execute(
     hide_ids.sort();
     let now_ts = chrono::Utc::now().timestamp_millis();
 
-    let outcome = db::in_transaction(&conn, || merge_tx(&conn, target_uid, &hide_ids, now_ts))?;
+    let exclude = crate::sessions::placeholder_ids(&conn, v);
+    let outcome = db::in_transaction(&conn, || {
+        merge_tx(&conn, target_uid, &hide_ids, now_ts, &exclude)
+    })?;
     drop(conn);
 
     // 映射库：msg_channel 记录会话归属（convmsg:<uid>），改为目标 uid。
@@ -722,7 +726,7 @@ mod tests {
         )
         .unwrap();
 
-        let outcome = merge_tx(&conn, "target", &[], 999).unwrap();
+        let outcome = merge_tx(&conn, "target", &[], 999, &HashSet::new()).unwrap();
         assert_eq!(outcome.accounts_merged, 2);
         assert_eq!(outcome.sessions_moved, 4); // s1 s2 s3 s5（s4 云端不动、s6 已在目标）
         assert_eq!(outcome.cloud_skipped, 1);
@@ -758,7 +762,7 @@ mod tests {
         assert_eq!(ev, 2);
 
         // 幂等：再跑一次没有东西可搬
-        let again = merge_tx(&conn, "target", &[], 1000).unwrap();
+        let again = merge_tx(&conn, "target", &[], 1000, &HashSet::new()).unwrap();
         assert_eq!(again.accounts_merged, 0);
         assert_eq!(again.sessions_moved, 0);
         assert_eq!(again.spaces_moved, 0);
@@ -770,7 +774,7 @@ mod tests {
         let conn = mem();
         add_session(&conn, "s1", "u1", None, "local", None);
         add_session(&conn, "s2", "u2", None, "local", None);
-        let outcome = merge_tx(&conn, "target", &["s2".to_string()], 123456).unwrap();
+        let outcome = merge_tx(&conn, "target", &["s2".to_string()], 123456, &HashSet::new()).unwrap();
         assert_eq!(outcome.hidden, 1);
         let deleted: Option<i64> = conn
             .query_row("SELECT deleted_at FROM sessions WHERE id = 's2'", [], |r| r.get(0))

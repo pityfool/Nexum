@@ -85,7 +85,7 @@ pub fn backup_auth_file(variant: Variant, backup_dir: &Path) -> Option<PathBuf> 
 }
 
 /// 从账号库记录构造官方 `account` 字段（优先用 profile_raw，补齐必要默认值）。
-fn build_account_obj(acc: &Value) -> Value {
+pub(crate) fn build_account_obj(acc: &Value) -> Value {
     let mut obj: Map<String, Value> = match acc.get("profile_raw") {
         Some(Value::Object(m)) => m.clone(),
         _ => Map::new(),

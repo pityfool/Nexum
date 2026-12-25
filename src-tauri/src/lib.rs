@@ -1,6 +1,8 @@
 mod accounts;
 mod auth;
 mod auth_file;
+mod codebuddy_cli;
+mod codebuddy_ide;
 mod commands;
 mod db;
 mod dedup;
@@ -13,15 +15,32 @@ mod opener;
 mod paths;
 mod process;
 mod providers;
+mod safe_storage;
 mod sessions;
 mod settings;
 mod spaces;
 mod switch;
+mod tool_process;
+mod tool_sessions;
 mod updates;
+mod vscode_ext;
 
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            // 窗口由 Tauri 按 tauri.conf.json 在 setup 钩子之前创建完毕；
+            // 这里补设 Windows 大图标与窗口类图标，修复任务栏显示默认系统图标的问题。
+            #[cfg(windows)]
+            {
+                use tauri::Manager;
+                if let Some(window) = app.get_webview_window("main") {
+                    apply_windows_icon(&window);
+                }
+            }
+            let _ = app;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::platforms_list,
             commands::list_accounts,
@@ -49,6 +68,7 @@ pub fn run() {
             commands::open_backup_path,
             // 会话管理
             commands::sessions_list,
+            commands::session_transcript,
             commands::session_update,
             commands::sessions_delete,
             commands::sessions_restore,
@@ -72,7 +92,67 @@ pub fn run() {
             commands::task_group_create,
             commands::task_group_update,
             commands::task_group_delete,
+            // 其它工具平台（CodeBuddy IDE / CodeBuddy CLI / VS Code CodeBuddy 插件）
+            commands::codebuddy_ide_status,
+            commands::codebuddy_ide_detect,
+            commands::codebuddy_ide_switch,
+            commands::codebuddy_cli_status,
+            commands::codebuddy_cli_detect,
+            commands::codebuddy_cli_switch,
+            commands::vscode_ext_status,
+            commands::vscode_ext_detect,
+            commands::vscode_ext_switch,
+            // 工具平台会话（只读）
+            commands::tool_sessions_list,
+            commands::tool_session_transcript,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nexum");
+}
+
+/// 用 exe 内嵌的应用图标资源（RT_GROUP_ICON 32512）设置窗口大 / 小图标与窗口类图标。
+#[cfg(windows)]
+fn apply_windows_icon(window: &tauri::WebviewWindow) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, LoadImageW, SendMessageW, SetClassLongPtrW, GCLP_HICON, GCLP_HICONSM,
+        GET_CLASS_LONG_INDEX, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON,
+        SM_CXSMICON, WM_SETICON,
+    };
+
+    /// Tauri 打包时写入 exe 的首个图标组资源 ID（与系统默认应用图标 ID 相同）。
+    const APP_ICON_RESOURCE_ID: usize = 32512;
+
+    let Ok(raw_hwnd) = window.hwnd() else {
+        return;
+    };
+    // tauri 依赖的 windows 版本与本 crate 不同，这里只取裸句柄指针再构造本 crate 的 HWND。
+    let hwnd = windows::Win32::Foundation::HWND(raw_hwnd.0);
+    let hinst = unsafe { GetModuleHandleW(None) }
+        .ok()
+        .map(|m| HINSTANCE(m.0))
+        .unwrap_or(HINSTANCE(std::ptr::null_mut()));
+    let resource = PCWSTR(APP_ICON_RESOURCE_ID as *const u16);
+
+    let apply = |size: i32, icon_type: u32, class_index: GET_CLASS_LONG_INDEX| {
+        // SAFETY: hinst / resource 指向当前进程模块与合法资源 ID，hwnd 为当前窗口句柄。
+        let Ok(handle) = (unsafe {
+            LoadImageW(hinst, resource, IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
+        }) else {
+            return;
+        };
+        let raw = handle.0 as isize;
+        unsafe {
+            SendMessageW(hwnd, WM_SETICON, WPARAM(icon_type as usize), LPARAM(raw));
+            SetClassLongPtrW(hwnd, class_index, raw);
+        }
+    };
+
+    // 任务栏 / Alt+Tab 使用大图标，标题栏与窗口菜单使用小图标；尺寸取系统当前指标以适配 DPI。
+    let big = unsafe { GetSystemMetrics(SM_CXICON) }.max(32);
+    let small = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    apply(big, ICON_BIG, GCLP_HICON);
+    apply(small, ICON_SMALL, GCLP_HICONSM);
 }

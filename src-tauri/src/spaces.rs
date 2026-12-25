@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 
 use crate::db::{self, col_or_null, column_exists, table_exists};
 use crate::paths::{self, Variant};
+use crate::sessions;
 
 // ---------------------------------------------------------------------------
 // 数据结构
@@ -231,8 +232,8 @@ fn fetch_spaces(conn: &Connection, uid: &str) -> Result<Vec<SpaceInfo>, String> 
     Ok(rows)
 }
 
-/// 每个空间当前的活跃会话数（未软删除的会话）。
-fn active_session_counts(conn: &Connection) -> HashMap<String, usize> {
+/// 每个空间当前的活跃会话数（未软删除，且排除没有内容 / 标题的空占位会话）。
+fn active_session_counts(conn: &Connection, exclude: &HashSet<String>) -> HashMap<String, usize> {
     let mut map = HashMap::new();
     if !table_exists(conn, "sessions") || !column_exists(conn, "sessions", "space_id") {
         return map;
@@ -243,16 +244,19 @@ fn active_session_counts(conn: &Connection) -> HashMap<String, usize> {
         "1=1"
     };
     let sql = format!(
-        "SELECT space_id, COUNT(*) FROM sessions WHERE space_id IS NOT NULL AND space_id <> '' AND {active_expr} GROUP BY space_id"
+        "SELECT space_id, id FROM sessions WHERE space_id IS NOT NULL AND space_id <> '' AND {active_expr}"
     );
     let Ok(mut stmt) = conn.prepare(&sql) else {
         return map;
     };
-    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) else {
+    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) else {
         return map;
     };
-    for (sid, n) in rows.flatten() {
-        map.insert(sid, n.max(0) as usize);
+    for (sid, id) in rows.flatten() {
+        if exclude.contains(&id) {
+            continue;
+        }
+        *map.entry(sid).or_insert(0usize) += 1;
     }
     map
 }
@@ -355,10 +359,11 @@ pub(crate) fn consolidate_conn(
     conn: &Connection,
     uid: &str,
     now: i64,
+    exclude: &HashSet<String>,
 ) -> Result<ConsolidateReport, String> {
     let mut report = ConsolidateReport::default();
     let spaces = fetch_spaces(conn, uid)?;
-    let counts = active_session_counts(conn);
+    let counts = active_session_counts(conn, exclude);
     let active: Vec<&SpaceInfo> = spaces.iter().filter(|s| s.active()).collect();
     let lites: Vec<SpaceLite> = active
         .iter()
@@ -469,7 +474,8 @@ pub(crate) fn preview_merge(v: Variant, owner_uids: &[String], target_uid: &str)
     let Ok(conn) = db::open_ro(&db) else {
         return empty;
     };
-    let counts = active_session_counts(&conn);
+    let exclude = sessions::placeholder_ids(&conn, v);
+    let counts = active_session_counts(&conn, &exclude);
     let mut lites: Vec<SpaceLite> = Vec::new();
     let uids = owner_uids
         .iter()
@@ -766,7 +772,8 @@ fn list_payload(conn: &Connection, v: Variant, uid: &str) -> Result<Value, Strin
         return Err("请先选择账号".to_string());
     }
     let spaces = fetch_spaces(conn, uid)?;
-    let counts = active_session_counts(conn);
+    let exclude = sessions::placeholder_ids(conn, v);
+    let counts = active_session_counts(conn, &exclude);
     let active_lites: Vec<SpaceLite> = spaces
         .iter()
         .filter(|s| s.active())
@@ -1153,10 +1160,11 @@ pub fn merge_duplicates(variant: &str, uid: &str) -> Result<Value, String> {
     let db = db::workbuddy_db(v)?;
     let conn = db::open_rw(&db)?;
     let now = db::now_ms();
+    let exclude = sessions::placeholder_ids(&conn, v);
     // 先只读探测是否存在可合并项，没有就不必备份
     let has_dup = {
         let spaces = fetch_spaces(&conn, uid)?;
-        let counts = active_session_counts(&conn);
+        let counts = active_session_counts(&conn, &exclude);
         let lites: Vec<SpaceLite> = spaces
             .iter()
             .filter(|s| s.active())
@@ -1171,7 +1179,7 @@ pub fn merge_duplicates(variant: &str, uid: &str) -> Result<Value, String> {
     }
     let backup_root = db::backup_dir("spaces");
     let backup = db::backup_sqlite(&db, &backup_root, "workbuddy.db")?;
-    let report = db::in_transaction(&conn, || consolidate_conn(&conn, uid, now))?;
+    let report = db::in_transaction(&conn, || consolidate_conn(&conn, uid, now, &exclude))?;
     Ok(json!({
         "ok": true,
         "mergedGroups": report.merged_groups,
@@ -1600,7 +1608,7 @@ mod tests {
         )
         .unwrap();
 
-        let report = consolidate_conn(&conn, uid, 5000).unwrap();
+        let report = consolidate_conn(&conn, uid, 5000, &HashSet::new()).unwrap();
         assert_eq!(report.merged_groups, 2);
         assert_eq!(report.merged_spaces, 2);
         // a1 有 1 条会话、a2 空壳 → a1 为规范项：a2 的会话（无）迁入，a2 软删
@@ -1632,7 +1640,7 @@ mod tests {
         assert_eq!(c2_deleted, -1);
 
         // 再跑一次应当无事可做（幂等）
-        let again = consolidate_conn(&conn, uid, 6000).unwrap();
+        let again = consolidate_conn(&conn, uid, 6000, &HashSet::new()).unwrap();
         assert_eq!(again.merged_spaces, 0);
     }
 
@@ -1645,7 +1653,7 @@ mod tests {
         // 人为让旧空间的 sort_order 更靠前，确认排序不决定规范项
         conn.execute("UPDATE spaces SET sort_order = 0 WHERE id='x1'", []).unwrap();
         conn.execute("UPDATE spaces SET sort_order = 5 WHERE id='x2'", []).unwrap();
-        let report = consolidate_conn(&conn, uid, 100).unwrap();
+        let report = consolidate_conn(&conn, uid, 100, &HashSet::new()).unwrap();
         assert_eq!(report.merged_spaces, 1);
         assert_eq!(report.moved_sessions, 0);
         let kept: i64 = conn
@@ -1660,7 +1668,7 @@ mod tests {
         // 若重复空间里也带会话，引用应改到规范项（y1 有 2 条、y2 有 1 条 → y1 为规范项）
         add_space(&conn, "y1", uid, "other", Some("E:\\o"), 2);
         add_space(&conn, "y2", uid, "other", Some("E:\\o"), 1);
-        let r2 = consolidate_conn(&conn, uid, 200).unwrap();
+        let r2 = consolidate_conn(&conn, uid, 200, &HashSet::new()).unwrap();
         assert_eq!(r2.merged_spaces, 1);
         assert_eq!(r2.moved_sessions, 1);
         let moved_to: String = conn

@@ -6,6 +6,8 @@ export type Theme = "system" | "light" | "dark";
 export interface AccountItem {
   uid: string;
   name: string;
+  /** 官方头像地址（可能为空或签名过期；为空/加载失败时前端回退首字母头像）。 */
+  avatarUrl?: string | null;
   variant: Variant;
   note: string;
   email: string;
@@ -14,6 +16,8 @@ export interface AccountItem {
   isCurrent: boolean;
   shortUid: string;
   hasToken: boolean;
+  /** 是否保存了明文 token（可注入 CodeBuddy IDE / CLI / VS Code 插件）；加密信封账号为 false。 */
+  plainToken?: boolean;
   createdAt?: number | null;
 }
 
@@ -35,42 +39,6 @@ export interface OAuthPoll {
   result?: { uid: string; name: string; variant: Variant };
   error?: string;
   payload?: AccountsPayload;
-}
-
-export interface MigrationPreview {
-  sourceUid: string;
-  sourceName: string;
-  sourceShort: string;
-  targetUid: string;
-  targetName: string;
-  targetShort: string;
-  variant: Variant;
-  sameAccount: boolean;
-  sessions: {
-    total: number;
-    active: number;
-    localActive: number;
-    cloud: number;
-    targetLocalActive: number;
-  };
-  spaces: number;
-  spaceMerge?: { mergedSpaces: number; mergedGroups: number };
-  modelSwitchEvents: number;
-  linkMembers: number;
-  edgeMappingRows: number;
-  dedup: {
-    groups: number;
-    hideCount: number;
-    keepCount: number;
-    unionActive: number;
-    estimatedVisible: number;
-    /** 其中按正文指纹识别出的重复数与缺失正文的会话数。 */
-    contentGroups?: number;
-    contentHideCount?: number;
-    missingContent?: number;
-  };
-  /** 合并范围：目标账号 + 本机所有其它账号（都将被并入目标）。 */
-  scope?: MergeScope;
 }
 
 export interface MigrationReport {
@@ -241,15 +209,24 @@ export interface SessionItem {
   pinned: boolean;
   cloud: boolean;
   isPlayground: boolean;
+  /** 本机是否存在非空正文文件（云端会话恒为 false）。 */
+  hasBody: boolean;
 }
+
+/** 会话数据源：全部 / 本地 / 云端。 */
+export type SessionSource = "all" | "local" | "cloud";
 
 export interface SessionListPayload {
   variant: Variant;
   uid: string;
+  /** 本次生效的数据源（未知值按 all 处理）。 */
+  source: SessionSource;
   sessions: SessionItem[];
   total: number;
   truncated: boolean;
   counts: { all: number; active: number; deleted: number };
+  /** 当前搜索 / 空间 / 任务 / 回收站条件下，本地与云端各自的会话数（不含空占位会话）。 */
+  sourceCounts: { local: number; cloud: number; all: number };
   spaces: { id: string; name: string }[];
   taskGroups: { groupId: string; title: string | null; count: number }[];
 }
@@ -258,6 +235,7 @@ export interface SessionListOptions {
   query?: string;
   space?: string;
   group?: string;
+  source?: SessionSource;
   includeDeleted?: boolean;
   limit?: number;
 }
@@ -267,6 +245,25 @@ export interface SessionPatch {
   pin?: boolean;
   spaceId?: string | null;
   groupId?: string | null;
+}
+
+/** 会话正文中的一条消息（只读查看用）。 */
+export interface TranscriptMessage {
+  role: string;
+  text: string;
+  timestamp: number | null;
+}
+
+export interface SessionTranscript {
+  variant: Variant;
+  sessionId: string;
+  /** 本机是否找到该会话的正文文件（云端 / 已清理的会话可能没有）。 */
+  found: boolean;
+  messages: TranscriptMessage[];
+  count: number;
+  totalMessages: number;
+  truncated: boolean;
+  maxMessages: number;
 }
 
 /** 去重组的单个会话成员。 */
@@ -394,6 +391,132 @@ export interface TaskGroupListPayload {
   totals: { groups: number; sessions: number };
 }
 
+/* ============ 其它工具平台：CodeBuddy IDE / CodeBuddy CLI / VS Code CodeBuddy 插件 ============ */
+
+export interface IdeFlavorStatus {
+  variant: "cn" | "ai";
+  label: string;
+  product: string;
+  installed: boolean;
+  running: boolean;
+  loggedIn: boolean;
+  dataDir: string | null;
+  dbPath: string | null;
+  dbExists: boolean;
+  appPath: string | null;
+  activeAccountId: string | null;
+  activeAccountName: string | null;
+}
+
+export interface CodebuddyIdeStatus {
+  cn: IdeFlavorStatus;
+  ai: IdeFlavorStatus;
+}
+
+export interface ToolDetectResult {
+  found: boolean;
+  matched: boolean;
+  accountId?: string | null;
+  accountName?: string | null;
+  uid?: string | null;
+  message?: string;
+}
+
+export interface CodebuddyIdeDetect {
+  ok: boolean;
+  cn: ToolDetectResult;
+  ai: ToolDetectResult;
+}
+
+export interface CodebuddyCliStatus {
+  configured: boolean;
+  authMode: string;
+  environmentOverride: boolean;
+  settingsPresent: boolean;
+  settingsPath: string;
+  statePath: string;
+  region: string | null;
+  activeIndex: number | null;
+  activeAccountId: string | null;
+  activeAccountName: string | null;
+  activeAccountVariant: string | null;
+  expectedAccountId: string | null;
+  syncPending: boolean;
+  accountCount: number;
+  running: boolean;
+  runningCount: number;
+}
+
+export interface VscodeExtStatus {
+  installed: boolean;
+  extensionInstalled: boolean;
+  running: boolean;
+  loggedIn: boolean;
+  dataDir: string | null;
+  dbPath: string | null;
+  dbExists: boolean;
+  activeAccountId: string | null;
+  activeAccountName: string | null;
+  detectedFrom: string;
+  statePath: string;
+}
+
+export interface ToolSwitchResult {
+  ok: boolean;
+  account: string;
+  accountId: string;
+  message: string;
+  variant?: string;
+  product?: string;
+  dbPath?: string;
+  restarted?: boolean;
+  closedByUs?: boolean;
+  existingSession?: boolean;
+  regionChanged?: boolean;
+  cliClosed?: boolean;
+  closedProcessCount?: number;
+  settingsPath?: string;
+}
+
+/** 其它工具平台（VS Code 插件 / CodeBuddy IDE / CodeBuddy CLI）的本地会话条目（只读）。 */
+export interface ToolSessionItem {
+  /** 复合定位键：`source|uid|ns|ws|convId`，用于读取正文。 */
+  id: string;
+  convId: string;
+  source: string;
+  uid: string;
+  accountLabel: string;
+  title: string;
+  workspace: string | null;
+  cwdLabel: string | null;
+  workspaceHash: string;
+  createdAt: number;
+  lastMessageAt: number;
+  messageCount: number;
+  type: string;
+  model: string | null;
+}
+
+export interface ToolSessionsPayload {
+  source: string;
+  sourceLabel: string;
+  found: boolean;
+  root: string | null;
+  total: number;
+  sessions: ToolSessionItem[];
+}
+
+export interface ToolSessionTranscript {
+  source: string;
+  sessionId: string;
+  found: boolean;
+  messages: TranscriptMessage[];
+  count: number;
+  totalMessages: number;
+  truncated: boolean;
+  maxMessages: number;
+}
+
 export const api = {
   platformsList: () => invoke<PlatformsPayload>("platforms_list"),
   listAccounts: () => invoke<AccountsPayload>("list_accounts"),
@@ -420,17 +543,11 @@ export const api = {
   exportAccounts: (path: string) => invoke<number>("export_accounts", { path }),
   detectCurrent: () => invoke<{ cn: string | null; ai: string | null }>("detect_current"),
   systemStatus: () => invoke<SystemStatus>("system_status"),
-  previewMigration: (targetUid: string, variant: Variant) =>
-    invoke<MigrationPreview>("preview_migration", { targetUid, variant }),
-  runMigration: (targetUid: string, variant: Variant, confirmUid: string) =>
-    invoke<MigrationReport>("run_migration", { targetUid, variant, confirmUid }),
   switchAccount: (targetUid: string, variant: Variant, merge = true) =>
     invoke<SwitchReport>("switch_account", { targetUid, variant, merge }),
   /** 切换 / 迁移前预览合并范围：目标 + 本机所有其它账号。 */
   mergePreview: (variant: Variant, targetUid: string) =>
     invoke<MergeScope>("merge_preview", { variant, targetUid }),
-  migrateAndSwitch: (targetUid: string, variant: Variant, confirmUid: string) =>
-    invoke<SwitchReport>("migrate_and_switch", { targetUid, variant, confirmUid }),
 
   // OAuth 扫码添加
   oauthStart: (variant: Variant) => invoke<OAuthStart>("oauth_start", { variant }),
@@ -464,9 +581,13 @@ export const api = {
       query: opts.query ?? null,
       space: opts.space ?? null,
       group: opts.group ?? null,
+      source: opts.source ?? null,
       includeDeleted: opts.includeDeleted ?? false,
       limit: opts.limit ?? null,
     }),
+  /** 只读查看会话正文（解析本地 projects/*.jsonl，不改任何内容）。 */
+  sessionTranscript: (variant: Variant, sessionId: string) =>
+    invoke<SessionTranscript>("session_transcript", { variant, id: sessionId }),
   sessionUpdate: (variant: Variant, sessionId: string, patch: SessionPatch) =>
     invoke<{ ok: boolean; id: string }>("session_update", { variant, sessionId, patch }),
   sessionsDelete: (variant: Variant, ids: string[], hard = false) =>
@@ -528,4 +649,23 @@ export const api = {
     ),
   taskGroupDelete: (variant: Variant, groupId: string) =>
     invoke<{ ok: boolean; updated: number }>("task_group_delete", { variant, groupId }),
+
+  // 其它工具平台
+  codebuddyIdeStatus: () => invoke<CodebuddyIdeStatus>("codebuddy_ide_status"),
+  codebuddyIdeDetect: () => invoke<CodebuddyIdeDetect>("codebuddy_ide_detect"),
+  codebuddyIdeSwitch: (uid: string, restart = false) =>
+    invoke<ToolSwitchResult>("codebuddy_ide_switch", { uid, restart }),
+  codebuddyCliStatus: () => invoke<CodebuddyCliStatus>("codebuddy_cli_status"),
+  codebuddyCliDetect: () => invoke<ToolDetectResult>("codebuddy_cli_detect"),
+  codebuddyCliSwitch: (uid: string) => invoke<ToolSwitchResult>("codebuddy_cli_switch", { uid }),
+  vscodeExtStatus: () => invoke<VscodeExtStatus>("vscode_ext_status"),
+  vscodeExtDetect: () => invoke<ToolDetectResult>("vscode_ext_detect"),
+  vscodeExtSwitch: (uid: string, restart = false) =>
+    invoke<ToolSwitchResult>("vscode_ext_switch", { uid, restart }),
+
+  // 其它工具平台会话（只读浏览本机会话记录）
+  toolSessionsList: (source: string) =>
+    invoke<ToolSessionsPayload>("tool_sessions_list", { source }),
+  toolSessionTranscript: (source: string, id: string) =>
+    invoke<ToolSessionTranscript>("tool_session_transcript", { source, id }),
 };

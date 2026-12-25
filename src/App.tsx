@@ -8,13 +8,16 @@ import {
   type UpdateInfo,
 } from "@/lib/api";
 import { AccountsPanel } from "@/components/AccountsPanel";
-import { MigratePanel } from "@/components/MigratePanel";
+import { CrossMigratePanel } from "@/components/CrossMigratePanel";
 import { PlatformSoon } from "@/components/PlatformSoon";
 import { SessionsPage } from "@/components/SessionsPage";
 import { SettingsPage } from "@/components/SettingsPage";
 import { SpacesPage } from "@/components/SpacesPage";
 import { TasksPage } from "@/components/TasksPage";
+import { ToolPlatformPanel } from "@/components/ToolPlatformPanel";
+import { ToolSessionsPage } from "@/components/ToolSessionsPage";
 import { UpdatesPage } from "@/components/UpdatesPage";
+import { prefetchToolStatuses } from "@/lib/toolStatus";
 import { Badge, Notice } from "@/components/ui";
 import { LogoMark, PlatformGlyph } from "@/components/brand";
 import {
@@ -28,12 +31,25 @@ import {
   UsersIcon,
 } from "@/components/icons";
 
-type Page = "accounts" | "migrate" | "sessions" | "spaces" | "tasks" | "overview" | "settings" | "updates";
+type Page =
+  | "accounts"
+  | "cross"
+  | "sessions"
+  | "tool-sessions"
+  | "spaces"
+  | "tasks"
+  | "overview"
+  | "settings"
+  | "updates";
+
+/** 仅做「账号切换」的工具平台（不提供 WorkBuddy 的会话 / 空间 / 任务管理）。 */
+const TOOL_PLATFORM_IDS = ["codebuddy-ide", "codebuddy-cli", "vscode-codebuddy"];
 
 const PAGE_META: Record<Page, { title: string; desc: string }> = {
   accounts: { title: "账号管理", desc: "管理你的账号：OAuth 扫码添加、导入导出，或一键切换登录" },
-  migrate: { title: "切换与迁移", desc: "把本机所有账号的会话数据合并到目标账号，并直接切换登录" },
+  cross: { title: "跨平台迁移", desc: "把会话记录与项目分组在不同 AI 智能体平台之间迁移（例如 WorkBuddy ↔ Codex），规划中" },
   sessions: { title: "会话管理", desc: "查看、搜索、改标题、置顶、换空间 / 任务分组，软删可恢复" },
+  "tool-sessions": { title: "会话管理", desc: "只读浏览该工具保存在本机的会话记录" },
   spaces: { title: "空间管理", desc: "管理空间分组与目录，合并同名重复空间，删除进入回收站" },
   tasks: { title: "任务管理", desc: "用任务分组把一组会话归到一起，随时增删成员" },
   overview: { title: "平台介绍", desc: "该平台的能力规划与接入进度" },
@@ -97,6 +113,9 @@ export default function App() {
         if (s.checkUpdatesOnStart) void runCheckUpdate(true);
       })
       .catch((e) => setError(typeof e === "string" ? e : String(e)));
+    // 启动后在后台预取工具平台状态：首次切到 CodeBuddy IDE / CLI / VS Code 插件时无需等待。
+    const prefetchTimer = window.setTimeout(() => prefetchToolStatuses(), 400);
+    return () => window.clearTimeout(prefetchTimer);
   }, []);
 
   async function changeSettings(
@@ -115,6 +134,7 @@ export default function App() {
   }
 
   const active = useMemo(() => platforms.find((p) => p.id === activeId) || null, [platforms, activeId]);
+  const isToolPlatform = !!active && TOOL_PLATFORM_IDS.includes(active.id);
 
   function selectPlatform(p: PlatformInfo) {
     setActiveId(p.id);
@@ -122,8 +142,11 @@ export default function App() {
   }
 
   const updateReady = !!(update?.ok && update.hasUpdate);
-  const meta = PAGE_META[page];
-  const showStatus = page === "accounts" || page === "migrate";
+  const meta =
+    isToolPlatform && page === "accounts" && active
+      ? { title: "账号切换", desc: active.tagline }
+      : PAGE_META[page];
+  const showStatus = page === "accounts" && activeId === "workbuddy";
 
   return (
     <div className="flex h-full w-full">
@@ -206,18 +229,28 @@ export default function App() {
               {active ? active.name : "平台"}
             </div>
             {active?.supported ? (
+              isToolPlatform ? (
+                <>
+                  <NavItem
+                    icon={<SwapIcon size={17} />}
+                    label="账号切换"
+                    active={page === "accounts"}
+                    onClick={() => setPage("accounts")}
+                  />
+                  <NavItem
+                    icon={<ChatIcon size={17} />}
+                    label="会话管理"
+                    active={page === "tool-sessions"}
+                    onClick={() => setPage("tool-sessions")}
+                  />
+                </>
+              ) : (
               <>
                 <NavItem
                   icon={<UsersIcon size={17} />}
                   label="账号管理"
                   active={page === "accounts"}
                   onClick={() => setPage("accounts")}
-                />
-                <NavItem
-                  icon={<SwapIcon size={17} />}
-                  label="切换与迁移"
-                  active={page === "migrate"}
-                  onClick={() => setPage("migrate")}
                 />
                 <NavItem
                   icon={<ChatIcon size={17} />}
@@ -238,6 +271,7 @@ export default function App() {
                   onClick={() => setPage("tasks")}
                 />
               </>
+              )
             ) : (
               <NavItem
                 icon={<SparklesIcon size={17} />}
@@ -256,6 +290,12 @@ export default function App() {
             >
               应用
             </div>
+            <NavItem
+              icon={<SwapIcon size={17} />}
+              label="跨平台迁移"
+              active={page === "cross"}
+              onClick={() => setPage("cross")}
+            />
             <NavItem
               icon={<SettingsIcon size={17} />}
               label="设置"
@@ -331,16 +371,22 @@ export default function App() {
           <div className="mx-auto flex w-full max-w-[860px] flex-col gap-4">
             {error ? <Notice tone="danger">{error}</Notice> : null}
 
-            {page === "accounts" && active?.supported && payload ? (
+            {page === "accounts" && active?.supported && isToolPlatform ? (
+              <ToolPlatformPanel platformId={active.id} payload={payload} onRefreshed={refresh} />
+            ) : null}
+
+            {page === "accounts" && activeId === "workbuddy" && active?.supported && payload ? (
               <AccountsPanel payload={payload} onChanged={setPayload} onRefreshed={refresh} />
             ) : null}
 
-            {page === "migrate" && active?.supported && payload ? (
-              <MigratePanel payload={payload} onMigrated={refresh} />
-            ) : null}
+            {page === "cross" ? <CrossMigratePanel platforms={platforms} /> : null}
 
             {page === "sessions" && active?.supported && payload ? (
               <SessionsPage payload={payload} />
+            ) : null}
+
+            {page === "tool-sessions" && isToolPlatform ? (
+              <ToolSessionsPage platformId={active.id} />
             ) : null}
 
             {page === "spaces" && active?.supported && payload ? (
@@ -373,9 +419,14 @@ export default function App() {
               />
             ) : null}
 
-            {page !== "overview" && active?.supported ? (
+            {page === "accounts" && active?.supported && !isToolPlatform ? (
               <p className="px-1 pb-1 text-[11px] leading-relaxed" style={{ color: "var(--muted)" }}>
-                切换与迁移会改写本机登录态与数据库，执行前会自动备份；建议在 WorkBuddy 未保存内容时操作。
+                切换与合并会改写本机登录态与数据库，执行前会自动备份；建议在 WorkBuddy 未保存内容时操作。
+              </p>
+            ) : null}
+            {page === "accounts" && isToolPlatform ? (
+              <p className="px-1 pb-1 text-[11px] leading-relaxed" style={{ color: "var(--muted)" }}>
+                切换只会改写对应工具的登录态，不会改动 WorkBuddy 的数据；勾选「关闭并重启」时请先保存客户端里未保存的内容。
               </p>
             ) : null}
           </div>

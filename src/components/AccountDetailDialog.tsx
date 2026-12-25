@@ -119,7 +119,7 @@ export function AccountDetailDialog({
             background: account.isCurrent ? "var(--brand-soft)" : "var(--panel-2)",
           }}
         >
-          <Avatar label={account.name} size={46} active={account.isCurrent} />
+          <Avatar label={account.name} src={account.avatarUrl} size={46} active={account.isCurrent} />
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="truncate text-[14px] font-semibold">{account.name}</span>

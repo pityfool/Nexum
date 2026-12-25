@@ -53,6 +53,60 @@ fn all_platforms() -> Vec<PlatformDef> {
             ],
         },
         PlatformDef {
+            id: "codebuddy-ide",
+            name: "CodeBuddy IDE",
+            tagline: "CodeBuddy 桌面 IDE · 一键切换登录",
+            status: SUPPORTED,
+            variants: vec![("cn", "国内版"), ("ai", "国际版")],
+            capabilities: vec![
+                ("检测安装与运行状态", true),
+                ("读取当前登录账号", true),
+                ("一键切换账号", true),
+                ("关闭并重启客户端", true),
+            ],
+            locations: vec![
+                ("国内版数据目录", "%APPDATA%\\CodeBuddy CN"),
+                ("国际版数据目录", "%APPDATA%\\CodeBuddy"),
+                ("状态数据库", "User\\globalStorage\\state.vscdb"),
+            ],
+        },
+        PlatformDef {
+            id: "codebuddy-cli",
+            name: "CodeBuddy CLI",
+            tagline: "CodeBuddy 命令行智能体 · 一键切换默认账号",
+            status: SUPPORTED,
+            variants: vec![("default", "默认")],
+            capabilities: vec![
+                ("检测配置与运行状态", true),
+                ("读取当前登录账号", true),
+                ("一键切换默认账号", true),
+                ("自动同步档位缓存", true),
+            ],
+            locations: vec![
+                ("配置文件", "~/.codebuddy/settings.json"),
+                ("状态记录", "~/.codebuddy-rotate/state.json"),
+                ("运行时缓存", "~/.codebuddy/local_storage"),
+            ],
+        },
+        PlatformDef {
+            id: "vscode-codebuddy",
+            name: "VS Code CodeBuddy 插件",
+            tagline: "VS Code 内的 CodeBuddy 扩展 · 一键切换登录",
+            status: SUPPORTED,
+            variants: vec![("default", "默认")],
+            capabilities: vec![
+                ("检测插件与运行状态", true),
+                ("读取当前登录账号", true),
+                ("一键切换账号", true),
+                ("关闭并重启 VS Code", true),
+            ],
+            locations: vec![
+                ("数据目录", "%APPDATA%\\Code"),
+                ("状态数据库", "User\\globalStorage\\state.vscdb"),
+                ("扩展目录", "User\\globalStorage\\tencent-cloud.coding-copilot"),
+            ],
+        },
+        PlatformDef {
             id: "claude-code",
             name: "Claude Code",
             tagline: "Anthropic 官方 CLI 智能体",
@@ -138,14 +192,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workbuddy_is_supported_others_planned() {
+    fn workbuddy_and_tool_platforms_supported_others_planned() {
         let payload = platforms_payload();
         let list = payload["platforms"].as_array().unwrap();
-        let wb = list.iter().find(|p| p["id"] == "workbuddy").unwrap();
-        assert_eq!(wb["supported"], true);
+        let supported = ["workbuddy", "codebuddy-ide", "codebuddy-cli", "vscode-codebuddy"];
+        for id in supported {
+            let p = list.iter().find(|p| p["id"] == id).unwrap();
+            assert_eq!(p["supported"], true, "{id} 应为 supported");
+        }
         for p in list {
-            if p["id"] != "workbuddy" {
-                assert_eq!(p["supported"], false, "其余平台应为 planned");
+            let id = p["id"].as_str().unwrap_or("");
+            if !supported.contains(&id) {
+                assert_eq!(p["supported"], false, "{id} 应为 planned");
             }
         }
     }

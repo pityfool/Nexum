@@ -320,6 +320,18 @@ pub fn jsonl_index(projects_dir: &Path) -> HashMap<String, PathBuf> {
     map
 }
 
+/// 有非空正文文件的会话 id 集合（`projects/*/<sid>.jsonl` 且文件大小 > 0）。
+/// 用于区分「真正有对话内容的会话」与空占位（预热的 0 字节文件 / 无正文文件）。
+pub fn nonempty_body_ids(projects_dir: &Path) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for (sid, p) in jsonl_index(projects_dir) {
+        if std::fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false) {
+            set.insert(sid);
+        }
+    }
+    set
+}
+
 fn fnv_update(h1: &mut u64, h2: &mut u64, bytes: &[u8]) {
     for &b in bytes {
         *h1 ^= b as u64;
@@ -470,7 +482,30 @@ pub fn content_plan_with(
     projects_dir: &Path,
     uid: Option<&str>,
 ) -> ContentDupPlan {
-    let mut sessions = load_active_local_sessions(conn, uid);
+    let sessions = load_active_local_sessions(conn, uid);
+    if sessions.len() < 2 {
+        return ContentDupPlan {
+            scanned: sessions.len(),
+            ..Default::default()
+        };
+    }
+
+    let index = jsonl_index(projects_dir);
+    let mut kept: Vec<ContentMember> = Vec::with_capacity(sessions.len());
+    let mut sigs: Vec<Option<String>> = Vec::with_capacity(sessions.len());
+    for mut m in sessions {
+        let sig = index
+            .get(&m.id)
+            .and_then(|p| content_signature(p, &m.id));
+        m.has_content = sig.is_some();
+        // 无标题且没有正文的会话是空占位（项目预热 / 从未发消息），与列表口径一致：不参与去重
+        if sig.is_none() && m.title.trim().is_empty() {
+            continue;
+        }
+        kept.push(m);
+        sigs.push(sig);
+    }
+    let sessions = kept;
     let scanned = sessions.len();
     let mut plan = ContentDupPlan {
         scanned,
@@ -478,16 +513,6 @@ pub fn content_plan_with(
     };
     if scanned < 2 {
         return plan;
-    }
-
-    let index = jsonl_index(projects_dir);
-    let mut sigs: Vec<Option<String>> = Vec::with_capacity(scanned);
-    for m in sessions.iter_mut() {
-        let sig = index
-            .get(&m.id)
-            .and_then(|p| content_signature(p, &m.id));
-        m.has_content = sig.is_some();
-        sigs.push(sig);
     }
     plan.with_content = sessions.iter().filter(|m| m.has_content).count();
     plan.missing_content = scanned - plan.with_content;

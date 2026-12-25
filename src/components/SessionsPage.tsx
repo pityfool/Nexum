@@ -1,15 +1,17 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   type AccountsPayload,
   type DedupPreview,
   type SessionItem,
   type SessionListPayload,
+  type SessionSource,
   type Variant,
 } from "@/lib/api";
 import { formatTime } from "@/lib/format";
 import { Badge, Button, Card, Field, Modal, Notice, Spinner, Switch, TextButton, inputStyle } from "./ui";
 import { ScopeBar, useAccountScope } from "./AccountScope";
+import { SessionViewer } from "./SessionViewer";
 import { MergeIcon } from "./icons";
 
 type Tab = "active" | "trash";
@@ -24,6 +26,10 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [spaceFilter, setSpaceFilter] = useState("all");
   const [groupFilter, setGroupFilter] = useState("all");
+  /** 数据源筛选：默认只看本地；本地 0 条且云端有数据时自动切到「全部」。 */
+  const [source, setSource] = useState<SessionSource>("local");
+  /** 已经为当前账号自动回退过一次（手动选择数据源后不再自动切换）。 */
+  const autoFellBack = useRef(false);
   const [data, setData] = useState<SessionListPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -32,11 +38,13 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [editing, setEditing] = useState<SessionItem | null>(null);
   const [confirm, setConfirm] = useState<{ kind: ConfirmKind; ids: string[] } | null>(null);
-  // 去重弹窗：打开时先扫描（只读），确认后再隐藏副本
+  // 去重弹窗：打开时先扫描（只读），确认后把多余副本移入回收站
   const [dedupOpen, setDedupOpen] = useState(false);
   const [dedupLoading, setDedupLoading] = useState(false);
   const [dedupData, setDedupData] = useState<DedupPreview | null>(null);
   const [dedupRunning, setDedupRunning] = useState(false);
+  /** 正在查看正文的会话（点击会话行打开只读弹窗）。 */
+  const [viewing, setViewing] = useState<SessionItem | null>(null);
 
   // 搜索防抖
   useEffect(() => {
@@ -47,11 +55,14 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
   // 切换账号 / 筛选变化时重置选择与筛选
   useEffect(() => {
     setSelected(new Set());
+    setViewing(null);
   }, [scope.variant, scope.uid, tab]);
 
   useEffect(() => {
     setSpaceFilter("all");
     setGroupFilter("all");
+    setSource("local");
+    autoFellBack.current = false;
   }, [scope.variant, scope.uid]);
 
   const reload = useCallback(async () => {
@@ -65,9 +76,25 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
         query: debouncedQuery || undefined,
         space: spaceFilter === "all" ? undefined : spaceFilter,
         group: groupFilter === "all" ? undefined : groupFilter,
+        source,
         includeDeleted: tab === "trash",
         limit: 500,
       });
+      // 默认「本地」；如果本地一条会话都没有、云端有数据，则自动显示「全部（本地 + 云端）」
+      if (
+        source === "local" &&
+        !autoFellBack.current &&
+        tab === "active" &&
+        !debouncedQuery &&
+        spaceFilter === "all" &&
+        groupFilter === "all" &&
+        r.sourceCounts.local === 0 &&
+        r.sourceCounts.cloud > 0
+      ) {
+        autoFellBack.current = true;
+        setSource("all");
+        setHint(`这个账号没有本地会话，已自动显示全部（含云端 ${r.sourceCounts.cloud} 条）`);
+      }
       setData(r);
       setError(null);
     } catch (e) {
@@ -76,7 +103,7 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
     } finally {
       setLoading(false);
     }
-  }, [scope.variant, scope.uid, debouncedQuery, spaceFilter, groupFilter, tab]);
+  }, [scope.variant, scope.uid, debouncedQuery, spaceFilter, groupFilter, source, tab]);
 
   useEffect(() => {
     void reload();
@@ -93,6 +120,13 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
   function ok(text: string) {
     setHint(text);
     setError(null);
+  }
+  /** 手动切换数据源：之后即使「本地」为空也不再自动回退到「全部」。 */
+  function pickSource(next: SessionSource) {
+    if (next === source) return;
+    autoFellBack.current = true;
+    setSource(next);
+    setSelected(new Set());
   }
   function fail(e: unknown) {
     setError(typeof e === "string" ? e : String(e));
@@ -229,8 +263,8 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
       setTab("active");
       ok(
         r.hidden > 0
-          ? `已隐藏 ${r.hidden} 条重复会话（${r.groups} 组），均移入回收站可随时恢复；操作前已自动备份数据库`
-          : "没有需要隐藏的重复会话"
+          ? `已将 ${r.hidden} 条重复会话（${r.groups} 组）移入回收站，可在「回收站」中恢复或彻底删除；操作前已自动备份数据库`
+          : "没有需要移入回收站的重复会话"
       );
       await reload();
     } catch (e) {
@@ -272,7 +306,7 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
           right={
             <Button
               variant="soft"
-              title="扫描重复会话（同一段对话的多份副本）并隐藏多余副本"
+              title="扫描重复会话（同一段对话的多份副本），把多余副本移入回收站"
               onClick={() => void openDedup()}
               disabled={!scope.uid || busy || dedupLoading}
             >
@@ -319,6 +353,43 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
               </option>
             ))}
           </select>
+          <div
+            className="inline-flex items-center gap-0.5 rounded-xl p-0.5"
+            style={{ background: "var(--panel-2)", border: "1px solid var(--border)" }}
+            role="group"
+            aria-label="按数据源筛选"
+          >
+            {(
+              [
+                { key: "all", label: "全部", count: data?.sourceCounts.all },
+                { key: "local", label: "本地", count: data?.sourceCounts.local },
+                { key: "cloud", label: "云端", count: data?.sourceCounts.cloud },
+              ] as { key: SessionSource; label: string; count?: number }[]
+            ).map((opt) => {
+              const on = source === opt.key;
+              return (
+                <button
+                  key={opt.key}
+                  type="button"
+                  aria-pressed={on}
+                  onClick={() => pickSource(opt.key)}
+                  className="rounded-lg px-2.5 py-1 text-[12px] font-medium transition-all"
+                  style={
+                    on
+                      ? { background: "var(--panel)", color: "var(--text)", boxShadow: "var(--shadow-sm)" }
+                      : { color: "var(--muted)" }
+                  }
+                >
+                  {opt.label}
+                  {typeof opt.count === "number" ? (
+                    <span className="ml-1 text-[11px] font-normal" style={{ opacity: 0.7 }}>
+                      {opt.count}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
           <div
             className="inline-flex items-center gap-0.5 rounded-xl p-0.5"
             style={{ background: "var(--panel-2)", border: "1px solid var(--border)" }}
@@ -431,13 +502,27 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
             style={{ borderColor: "var(--border)" }}
           >
             <p className="text-[13px] font-medium">
-              {tab === "trash" ? "回收站是空的" : debouncedQuery || spaceFilter !== "all" || groupFilter !== "all" ? "没有符合条件的会话" : "这个账号还没有会话"}
+              {tab === "trash"
+                ? "回收站是空的"
+                : debouncedQuery || spaceFilter !== "all" || groupFilter !== "all"
+                ? "没有符合条件的会话"
+                : source === "local"
+                ? "这个账号没有本地会话"
+                : source === "cloud"
+                ? "这个账号没有云端会话"
+                : "这个账号还没有会话"}
             </p>
             <p className="text-[12px]" style={{ color: "var(--muted)" }}>
               {tab === "trash"
                 ? "删除的会话会先进入回收站，可在这里恢复或彻底删除"
                 : debouncedQuery || spaceFilter !== "all" || groupFilter !== "all"
                 ? "试试清空搜索词或切换筛选条件"
+                : source === "local"
+                ? (data?.sourceCounts.cloud ?? 0) > 0
+                  ? `云端还有 ${data?.sourceCounts.cloud} 条会话，可切换到「云端」或「全部」查看`
+                  : "在 WorkBuddy 里开始一次对话后，会话会出现在这里"
+                : source === "cloud"
+                ? "云端会话来自 WorkBuddy 云端模式；也可以切换到「本地」或「全部」查看本机会话"
                 : "在 WorkBuddy 里开始一次对话后，会话会出现在这里"}
             </p>
           </div>
@@ -470,16 +555,23 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
                   onChange={() => toggleOne(s.id)}
                   aria-label={`选择会话 ${s.title}`}
                 />
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="truncate text-[13.5px] font-medium">{s.title}</span>
+                <button
+                  type="button"
+                  className="min-w-0 flex-1 cursor-pointer text-left"
+                  title="点击查看会话内容"
+                  aria-label={`查看会话内容 ${s.title}`}
+                  onClick={() => setViewing(s)}
+                >
+                  <span className="flex flex-wrap items-center gap-1.5">
+                    <span className="truncate text-[13.5px] font-medium hover:underline">{s.title}</span>
                     {s.pinned ? <Badge tone="accent">置顶</Badge> : null}
                     {s.cloud ? <Badge tone="neutral">云端</Badge> : null}
+                    {!s.cloud && !s.hasBody ? <Badge tone="neutral">无正文</Badge> : null}
                     {s.isPlayground ? <Badge tone="neutral">操练场</Badge> : null}
                     {s.deleted ? <Badge tone="danger">回收站</Badge> : null}
                     {s.spaceMissing ? <Badge tone="warn">空间已删除</Badge> : null}
-                  </div>
-                  <div
+                  </span>
+                  <span
                     className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px]"
                     style={{ color: "var(--muted)" }}
                   >
@@ -487,8 +579,8 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
                     {s.groupTitle ? <span>任务 · {s.groupTitle}</span> : null}
                     {s.cwdLabel ? <span>目录 · {s.cwdLabel}</span> : null}
                     <span>{formatTime(s.lastActivityAt ?? s.updatedAt)}</span>
-                  </div>
-                </div>
+                  </span>
+                </button>
                 <div className="flex shrink-0 flex-wrap items-center justify-end gap-0.5">
                   {!s.deleted ? (
                     <>
@@ -527,7 +619,7 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
         )}
 
         <p className="text-[11px] leading-relaxed" style={{ color: "var(--muted)" }}>
-          修改会直接写入本机数据库；如果 WorkBuddy 正在运行，切换到对应账号或重启后即可看到效果。会话正文内容不会被修改。
+          点击会话标题或内容区可查看对话记录（只读）。修改会直接写入本机数据库；如果 WorkBuddy 正在运行，切换到对应账号或重启后即可看到效果。会话正文内容不会被修改。
         </p>
       </Card>
 
@@ -538,7 +630,7 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
           if (!dedupRunning) setDedupOpen(false);
         }}
         title="会话去重"
-        subtitle="按会话正文内容识别「同一段对话的多份副本」，每组只保留最新活跃的一份"
+        subtitle="按会话正文内容识别「同一段对话的多份副本」，每组只保留最新活跃的一份，其余移入回收站"
         width={580}
         dismissible={!dedupRunning}
         footer={
@@ -552,9 +644,9 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
             >
               {dedupRunning ? <Spinner size={14} /> : <MergeIcon size={14} />}
               {dedupRunning
-                ? "正在隐藏重复会话…"
+                ? "正在移入回收站…"
                 : dedupData && dedupData.duplicates > 0
-                ? `隐藏 ${dedupData.duplicates} 条重复会话`
+                ? `移入回收站 ${dedupData.duplicates} 条重复会话`
                 : "无需去重"}
             </Button>
           </>
@@ -571,7 +663,7 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
               <Badge tone="neutral">扫描 {dedupData.scanned} 条本地会话</Badge>
               <Badge tone={dedupData.groups > 0 ? "warn" : "neutral"}>{dedupData.groups} 组重复</Badge>
               <Badge tone={dedupData.duplicates > 0 ? "warn" : "neutral"}>
-                可隐藏 {dedupData.duplicates} 条
+                可移入回收站 {dedupData.duplicates} 条
               </Badge>
               {dedupData.missingContent > 0 ? (
                 <Badge tone="neutral">{dedupData.missingContent} 条缺正文，按标题保守判断</Badge>
@@ -589,7 +681,7 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
                     </span>
                     <span>
                       每组只保留最近活跃的一份，其余 {dedupData.duplicates} 条会移入回收站 —— 不删除会话正文文件，
-                      之后可在「回收站」逐条恢复；执行前会自动备份当前数据库。
+                      之后可在「回收站」逐条恢复，想永久清理可在回收站里「彻底删除」；执行前会自动备份当前数据库。
                       {dedupData.missingContent > 0
                         ? " 缺少正文文件的会话只在「标题与目录完全相同」时才归为一组。"
                         : ""}
@@ -627,7 +719,7 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
                             className="flex min-w-0 items-center gap-1.5"
                             style={{ color: "var(--muted)" }}
                           >
-                            <Badge tone="neutral">隐藏</Badge>
+                            <Badge tone="neutral">移入回收站</Badge>
                             <span className="min-w-0 flex-1 truncate">{h.title}</span>
                             <span className="shrink-0">{formatTime(h.lastActivityAt ?? h.updatedAt)}</span>
                           </div>
@@ -641,6 +733,15 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
           </div>
         ) : null}
       </Modal>
+
+      {/* 查看会话内容 */}
+      {viewing ? (
+        <SessionViewer
+          variant={scope.variant}
+          session={viewing}
+          onClose={() => setViewing(null)}
+        />
+      ) : null}
 
       {/* 编辑会话 */}
       {editing && data ? (

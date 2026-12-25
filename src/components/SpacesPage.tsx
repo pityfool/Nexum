@@ -5,12 +5,15 @@ import {
   type AccountsPayload,
   type FolderProbe,
   type MergeReport,
+  type SessionItem,
   type SpaceItem,
   type SpaceListPayload,
   type Variant,
 } from "@/lib/api";
+import { formatTime } from "@/lib/format";
 import { Badge, Button, Card, Field, Modal, Notice, Spinner, TextButton, inputStyle } from "./ui";
 import { ScopeBar, useAccountScope } from "./AccountScope";
+import { SessionViewer } from "./SessionViewer";
 import { CloseIcon, FolderIcon, MergeIcon, PlusIcon } from "./icons";
 
 type Tab = "active" | "trash";
@@ -30,10 +33,16 @@ export function SpacesPage({ payload }: { payload: AccountsPayload }) {
   const [dialog, setDialog] = useState<{ space: SpaceItem | null } | null>(null);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [mergeResult, setMergeResult] = useState<MergeReport | null>(null);
+  /** 正在查看详情的空间（点击空间行打开，列出其目录与会话）。 */
+  const [detail, setDetail] = useState<SpaceItem | null>(null);
+  /** 在空间详情里点开查看正文的会话。 */
+  const [viewingSession, setViewingSession] = useState<SessionItem | null>(null);
 
   useEffect(() => {
     setTab("active");
     setMergeResult(null);
+    setDetail(null);
+    setViewingSession(null);
   }, [scope.variant, scope.uid]);
 
   const reload = useCallback(async () => {
@@ -140,7 +149,7 @@ export function SpacesPage({ payload }: { payload: AccountsPayload }) {
               ) : null}
             </div>
             <p className="mt-1 text-[12px] leading-relaxed" style={{ color: "var(--muted)" }}>
-              空间就是侧栏里的项目分组：按目录把会话归到同一组。可以新建、改名、调整目录，也可以合并重复的分组。
+              空间就是侧栏里的项目分组：按目录把会话归到同一组。点击空间可查看其中的目录与会话；可以新建、改名、调整目录，也可以合并重复的分组。
             </p>
           </div>
         </div>
@@ -268,15 +277,24 @@ export function SpacesPage({ payload }: { payload: AccountsPayload }) {
                   >
                     <FolderIcon size={17} />
                   </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="truncate text-[13.5px] font-medium">{s.name}</span>
+                  <button
+                    type="button"
+                    className="min-w-0 flex-1 cursor-pointer text-left"
+                    title="点击查看空间详情与其中的会话"
+                    aria-label={`查看空间 ${s.name}`}
+                    onClick={() => {
+                      setViewingSession(null);
+                      setDetail(s);
+                    }}
+                  >
+                    <span className="flex flex-wrap items-center gap-1.5">
+                      <span className="truncate text-[13.5px] font-medium hover:underline">{s.name}</span>
                       <Badge tone="neutral">{s.sessionCount} 条会话</Badge>
                       {s.duplicateOf ? <Badge tone="warn">重复</Badge> : null}
                       {s.deleted ? <Badge tone="danger">回收站</Badge> : null}
                       {s.pinned ? <Badge tone="accent">已固定</Badge> : null}
-                    </div>
-                    <div className="mt-1.5 flex flex-wrap gap-1">
+                    </span>
+                    <span className="mt-1.5 flex flex-wrap gap-1">
                       {s.folders.length > 0 ? (
                         s.folders.map((f) => (
                           <span
@@ -297,13 +315,13 @@ export function SpacesPage({ payload }: { payload: AccountsPayload }) {
                           未设置目录
                         </span>
                       )}
-                    </div>
+                    </span>
                     {s.duplicateOf ? (
-                      <div className="mt-1.5 text-[11.5px]" style={{ color: "var(--warn)" }}>
+                      <span className="mt-1.5 block text-[11.5px]" style={{ color: "var(--warn)" }}>
                         合并时会并入同名空间「{canon ?? "同名分组"}」，会话自动归到该分组
-                      </div>
+                      </span>
                     ) : null}
-                  </div>
+                  </button>
                   <div className="flex shrink-0 flex-wrap items-center justify-end gap-0.5">
                     {!s.deleted ? (
                       <>
@@ -340,7 +358,7 @@ export function SpacesPage({ payload }: { payload: AccountsPayload }) {
         )}
 
         <p className="text-[11px] leading-relaxed" style={{ color: "var(--muted)" }}>
-          删除空间只会把它移入回收站，里面的会话会变成「未分组」，不会删除会话；彻底删除空间前会自动备份数据库。
+          点击空间可查看其中的会话与目录，点击会话可查看对话内容。删除空间只会把它移入回收站，里面的会话会变成「未分组」，不会删除会话；彻底删除空间前会自动备份数据库。
         </p>
       </Card>
 
@@ -357,6 +375,28 @@ export function SpacesPage({ payload }: { payload: AccountsPayload }) {
             void reload();
           }}
           onChanged={() => void reload()}
+        />
+      ) : null}
+
+      {detail ? (
+        <SpaceDetailDialog
+          variant={scope.variant}
+          uid={scope.uid ?? ""}
+          space={detail}
+          onClose={() => {
+            setViewingSession(null);
+            setDetail(null);
+          }}
+          onOpenSession={(s) => setViewingSession(s)}
+          viewerOpen={!!viewingSession}
+        />
+      ) : null}
+
+      {viewingSession ? (
+        <SessionViewer
+          variant={scope.variant}
+          session={viewingSession}
+          onClose={() => setViewingSession(null)}
         />
       ) : null}
 
@@ -422,6 +462,169 @@ export function SpacesPage({ payload }: { payload: AccountsPayload }) {
         ) : null}
       </Modal>
     </>
+  );
+}
+
+/** 空间详情：展示目录与该空间下的正常会话，点击会话可查看对话内容。 */
+function SpaceDetailDialog({
+  variant,
+  uid,
+  space,
+  onClose,
+  onOpenSession,
+  viewerOpen,
+}: {
+  variant: Variant;
+  uid: string;
+  space: SpaceItem;
+  onClose: () => void;
+  onOpenSession: (s: SessionItem) => void;
+  /** 上层是否已打开会话查看弹窗（打开时禁用本弹窗的 Esc / 遮罩关闭，避免一起关掉）。 */
+  viewerOpen: boolean;
+}) {
+  const [loading, setLoading] = useState(true);
+  const [sessions, setSessions] = useState<SessionItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [truncated, setTruncated] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    setLoading(true);
+    setError(null);
+    if (!uid) {
+      setSessions([]);
+      setTotal(0);
+      setTruncated(false);
+      setLoading(false);
+      return;
+    }
+    api
+      .sessionsList(variant, uid, { space: space.id, limit: 300 })
+      .then((r) => {
+        if (!alive) return;
+        const active = r.sessions.filter((s) => !s.deleted);
+        setSessions(active);
+        setTotal(r.total);
+        setTruncated(r.truncated);
+      })
+      .catch((e) => {
+        if (alive) setError(errText(e));
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [variant, uid, space.id]);
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title={
+        <span className="flex flex-wrap items-center gap-2">
+          <span className="min-w-0 break-words">{space.name}</span>
+          {space.deleted ? <Badge tone="danger">回收站</Badge> : null}
+          {space.pinned ? <Badge tone="accent">已固定</Badge> : null}
+        </span>
+      }
+      subtitle={`${space.folders.length} 个目录 · ${space.sessionCount} 条会话`}
+      width={620}
+      dismissible={!viewerOpen}
+      footer={
+        <>
+          <span className="mr-auto text-[11px]" style={{ color: "var(--muted)" }}>
+            点击会话可查看对话内容
+          </span>
+          <Button variant="soft" onClick={onClose}>
+            关闭
+          </Button>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-3">
+        <div className="flex flex-col gap-1.5">
+          <div className="text-[11px]" style={{ color: "var(--muted)" }}>
+            项目目录
+          </div>
+          {space.folders.length > 0 ? (
+            <div className="flex flex-wrap gap-1">
+              {space.folders.map((f) => (
+                <span
+                  key={f}
+                  className="max-w-full truncate rounded-md px-1.5 py-0.5 font-mono text-[10.5px]"
+                  style={{ background: "var(--panel-2)", border: "1px solid var(--border)", color: "var(--muted)" }}
+                  title={f}
+                >
+                  {f}
+                </span>
+              ))}
+            </div>
+          ) : (
+            <span className="text-[11.5px]" style={{ color: "var(--muted)" }}>
+              未设置目录
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px]" style={{ color: "var(--muted)" }}>
+              空间内的会话（正常状态）
+            </span>
+            {!loading && !error ? (
+              <span className="text-[11px]" style={{ color: "var(--muted)" }}>
+                {truncated ? `共 ${total} 条，显示前 ${sessions.length} 条` : `${sessions.length} 条`}
+              </span>
+            ) : null}
+          </div>
+          {loading ? (
+            <div className="flex items-center justify-center gap-2 py-8 text-[12px]" style={{ color: "var(--muted)" }}>
+              <Spinner size={15} />
+              正在读取空间内的会话…
+            </div>
+          ) : error ? (
+            <Notice tone="danger">读取会话失败：{error}</Notice>
+          ) : sessions.length === 0 ? (
+            <Notice tone="info">这个空间下还没有正常状态的会话。</Notice>
+          ) : (
+            <div className="flex max-h-[340px] flex-col gap-1.5 overflow-y-auto pr-0.5">
+              {sessions.map((ses) => (
+                <button
+                  key={ses.id}
+                  type="button"
+                  onClick={() => onOpenSession(ses)}
+                  title="点击查看对话内容"
+                  aria-label={`查看会话内容 ${ses.title}`}
+                  className="flex w-full items-start gap-3 rounded-xl border px-3 py-2.5 text-left transition-all hover:shadow-sm"
+                  style={{ borderColor: "var(--border)", background: "var(--panel-2)" }}
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="flex flex-wrap items-center gap-1.5">
+                      <span className="truncate text-[13px] font-medium">{ses.title}</span>
+                      {ses.pinned ? <Badge tone="accent">置顶</Badge> : null}
+                      {ses.cloud ? <Badge tone="neutral">云端</Badge> : null}
+                      {!ses.cloud && !ses.hasBody ? <Badge tone="neutral">无正文</Badge> : null}
+                      {ses.isPlayground ? <Badge tone="neutral">操练场</Badge> : null}
+                    </span>
+                    <span
+                      className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px]"
+                      style={{ color: "var(--muted)" }}
+                    >
+                      {ses.groupTitle ? <span>任务 · {ses.groupTitle}</span> : null}
+                      {ses.cwdLabel ? <span>目录 · {ses.cwdLabel}</span> : null}
+                      <span>{formatTime(ses.lastActivityAt ?? ses.updatedAt)}</span>
+                    </span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </Modal>
   );
 }
 

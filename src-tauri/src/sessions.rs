@@ -9,7 +9,8 @@
 //!
 //! 约束：只改本机 SQLite 里的元数据，不动会话正文文件（与去重隐藏保持同一口径）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::BufRead;
 
 use rusqlite::types::Value as Sql;
 use rusqlite::{params_from_iter, Connection, OptionalExtension};
@@ -53,6 +54,61 @@ fn cwd_label(cwd: &str) -> String {
     }
 }
 
+/// 数据源筛选参数归一化：`all` / `local` / `cloud`（未知值按「全部」处理）。
+fn normalize_source(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim).unwrap_or("") {
+        s if s.eq_ignore_ascii_case("local") => "local",
+        s if s.eq_ignore_ascii_case("cloud") => "cloud",
+        _ => "all",
+    }
+}
+
+/// 空占位会话 id：本机**本地**、没有任何标题（`title` / `custom_title` 都为空）、
+/// 且本机没有非空正文文件的会话。
+///
+/// WorkBuddy 打开项目时会自动生成 `wbHomeTaskPrewarm` 预热会话（从未发过消息、
+/// 正文为空），以及用户点了新建却从未发送消息的空会话。它们没有标题也没有内容，
+/// WorkBuddy 自己的侧栏也不展示；这里同样从列表与空间会话数里排除，避免出现
+/// 「未命名会话」点开却没有内容。
+fn placeholder_ids_with(conn: &Connection, nonempty_body: &HashSet<String>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if !table_exists(conn, "sessions") || !column_exists(conn, "sessions", "title") {
+        return out;
+    }
+    let title_expr = col_or_null(conn, "sessions", "title");
+    let custom_expr = col_or_null(conn, "sessions", "custom_title");
+    let transport_expr = col_or_null(conn, "sessions", "transport");
+    let active_expr = if column_exists(conn, "sessions", "deleted_at") {
+        "(deleted_at IS NULL OR deleted_at < 0)"
+    } else {
+        "1=1"
+    };
+    let sql = format!(
+        "SELECT id FROM sessions WHERE {active_expr} \
+         AND COALESCE({transport_expr}, '') <> 'cloud' \
+         AND TRIM(COALESCE({title_expr}, '')) = '' \
+         AND TRIM(COALESCE({custom_expr}, '')) = ''"
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return out;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+        return out;
+    };
+    for id in rows.flatten() {
+        if !nonempty_body.contains(&id) {
+            out.insert(id);
+        }
+    }
+    out
+}
+
+/// 读取本机正文索引后计算空占位会话 id（见 [`placeholder_ids_with`]）。
+pub fn placeholder_ids(conn: &Connection, v: Variant) -> HashSet<String> {
+    let body = dedup::nonempty_body_ids(&v.data_root().join("projects"));
+    placeholder_ids_with(conn, &body)
+}
+
 fn list_conn(conn: &Connection, v: Variant, uid: &str, opts: &ListOpts) -> Result<Value, String> {
     let uid = uid.trim();
     if uid.is_empty() {
@@ -81,11 +137,21 @@ fn list_conn(conn: &Connection, v: Variant, uid: &str, opts: &ListOpts) -> Resul
         "1=1"
     };
 
+    let source = normalize_source(opts.source.as_deref());
+
     // ---- 过滤条件 ----
     let mut where_sql = String::from("user_id = ?");
     let mut params: Vec<Sql> = vec![Sql::Text(uid.to_string())];
     if !opts.include_deleted {
         where_sql.push_str(&format!(" AND {active_expr}"));
+    }
+    if !opts.exclude_ids.is_empty() {
+        let ids: Vec<String> = opts.exclude_ids.iter().cloned().collect();
+        let holes = id_placeholders(ids.len());
+        where_sql.push_str(&format!(" AND id NOT IN ({holes})"));
+        for id in ids {
+            params.push(Sql::Text(id));
+        }
     }
     if let Some(q) = opts.query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
         let like = format!("%{q}%");
@@ -113,30 +179,60 @@ fn list_conn(conn: &Connection, v: Variant, uid: &str, opts: &ListOpts) -> Resul
         }
     }
 
-    // 命中总数
-    let total: usize = conn
-        .query_row(
-            &format!("SELECT COUNT(*) FROM sessions WHERE {where_sql}"),
-            params_from_iter(params.iter().cloned()),
+    // 数据源条件（本地 / 云端）—— 在相同其它筛选条件下统计各自条数
+    let local_clause = format!(" AND COALESCE({transport_expr}, '') <> 'cloud'");
+    let cloud_clause = format!(" AND COALESCE({transport_expr}, '') = 'cloud'");
+    let base_where = where_sql.clone();
+    let base_params = params.clone();
+    let count_with = |extra: &str| -> usize {
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM sessions WHERE {base_where}{extra}"),
+            params_from_iter(base_params.iter().cloned()),
             |r| r.get::<_, i64>(0),
         )
         .unwrap_or(0)
-        .max(0) as usize;
+        .max(0) as usize
+    };
+    let local_count = count_with(&local_clause);
+    let cloud_count = count_with(&cloud_clause);
 
-    // 账号维度统计（不受筛选条件影响）
+    // 命中总数（当前数据源筛选下）
+    let total: usize = match source {
+        "local" => local_count,
+        "cloud" => cloud_count,
+        _ => local_count + cloud_count,
+    };
+    let source_clause = match source {
+        "local" => local_clause.as_str(),
+        "cloud" => cloud_clause.as_str(),
+        _ => "",
+    };
+
+    // 账号维度统计（不受搜索 / 空间 / 数据源筛选影响；同样不含空占位会话）
     let counts = {
+        let acc_where = if opts.exclude_ids.is_empty() {
+            "user_id = ?1".to_string()
+        } else {
+            let holes: Vec<String> = (0..opts.exclude_ids.len()).map(|i| format!("?{}", i + 2)).collect();
+            format!("user_id = ?1 AND id NOT IN ({})", holes.join(","))
+        };
+        let mut acc_params: Vec<Sql> = vec![Sql::Text(uid.to_string())];
+        for id in &opts.exclude_ids {
+            acc_params.push(Sql::Text(id.clone()));
+        }
         let all: i64 = conn
-            .query_row("SELECT COUNT(*) FROM sessions WHERE user_id = ?1", [uid], |r| r.get(0))
+            .query_row(
+                &format!("SELECT COUNT(*) FROM sessions WHERE {acc_where}"),
+                params_from_iter(acc_params.iter().cloned()),
+                |r| r.get(0),
+            )
             .unwrap_or(0);
         let deleted: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sessions WHERE user_id = ?1 AND NOT (deleted_at IS NULL OR deleted_at < 0)",
-                [uid],
+                &format!("SELECT COUNT(*) FROM sessions WHERE {acc_where} AND NOT ({active_expr})"),
+                params_from_iter(acc_params.iter().cloned()),
                 |r| r.get(0),
             )
-            .or_else(|_| {
-                conn.query_row("SELECT 0", [], |r| r.get(0))
-            })
             .unwrap_or(0);
         json!({ "all": all, "active": (all - deleted).max(0), "deleted": deleted })
     };
@@ -147,12 +243,12 @@ fn list_conn(conn: &Connection, v: Variant, uid: &str, opts: &ListOpts) -> Resul
         "SELECT id, {title_expr}, {custom_expr}, {cwd_expr}, {space_expr}, {group_expr}, {group_title_expr}, \
          {model_expr}, {created_expr}, {updated_expr}, {activity_expr}, {deleted_expr}, {pin_expr}, \
          {transport_expr}, {playground_expr} \
-         FROM sessions WHERE {where_sql} \
+         FROM sessions WHERE {where_sql}{source_clause} \
          ORDER BY CASE WHEN {pin_expr} > 0 THEN 0 ELSE 1 END, {pin_expr} DESC, \
          COALESCE({activity_expr}, {updated_expr}, {created_expr}, 0) DESC, id \
          LIMIT ?"
     );
-    let mut query_params = params.clone();
+    let mut query_params = base_params;
     query_params.push(Sql::Integer(limit as i64));
     let mut stmt = conn.prepare(&sql).map_err(|e| format!("查询会话失败：{e}"))?;
     let rows = stmt
@@ -275,6 +371,7 @@ fn list_conn(conn: &Connection, v: Variant, uid: &str, opts: &ListOpts) -> Resul
                 "pinned": s.pin_order != 0,
                 "cloud": s.transport.as_deref() == Some("cloud"),
                 "isPlayground": s.is_playground != 0,
+                "hasBody": opts.body_ids.contains(s.id.as_str()),
             })
         })
         .collect();
@@ -282,10 +379,16 @@ fn list_conn(conn: &Connection, v: Variant, uid: &str, opts: &ListOpts) -> Resul
     Ok(json!({
         "variant": v.as_str(),
         "uid": uid,
+        "source": source,
         "sessions": sessions,
         "total": total,
         "truncated": total > sessions.len(),
         "counts": counts,
+        "sourceCounts": {
+            "local": local_count,
+            "cloud": cloud_count,
+            "all": local_count + cloud_count,
+        },
         "spaces": spaces_opts,
         "taskGroups": task_groups_opts,
     }))
@@ -298,28 +401,41 @@ pub struct ListOpts {
     pub space: Option<String>,
     /// `None` / 空 = 全部；`__none__` = 未归入任务分组；其余为 group_id
     pub group: Option<String>,
+    /// 数据源筛选：`None` / `"all"` = 全部；`"local"` = 仅本地；`"cloud"` = 仅云端
+    pub source: Option<String>,
     pub include_deleted: bool,
     pub limit: usize,
+    /// 不出现在列表与统计里的空占位会话（本机本地、无标题、无正文；见 [`placeholder_ids`]）
+    pub exclude_ids: HashSet<String>,
+    /// 本机有非空正文文件的会话 id（用于每行的 `hasBody` 标记）
+    pub body_ids: HashSet<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn list(
     variant: &str,
     uid: &str,
     query: Option<String>,
     space: Option<String>,
     group: Option<String>,
+    source: Option<String>,
     include_deleted: bool,
     limit: Option<usize>,
 ) -> Result<Value, String> {
     let v = Variant::from_str(variant);
     let db_path = db::workbuddy_db(v)?;
     let conn = db::open_ro(&db_path)?;
+    let body_ids = dedup::nonempty_body_ids(&v.data_root().join("projects"));
+    let exclude_ids = placeholder_ids_with(&conn, &body_ids);
     let opts = ListOpts {
         query,
         space,
         group,
+        source,
         include_deleted,
         limit: limit.unwrap_or(500),
+        exclude_ids,
+        body_ids,
     };
     list_conn(&conn, v, uid, &opts)
 }
@@ -640,6 +756,166 @@ pub fn dedup_run(variant: &str, uid: &str) -> Result<Value, String> {
 }
 
 // ---------------------------------------------------------------------------
+// 会话正文查看（只读解析 projects/*/<sessionId>.jsonl）
+// ---------------------------------------------------------------------------
+
+/// 最多返回的消息条数（超出时截断并标记 `truncated`）。
+pub(crate) const TRANSCRIPT_MAX_MESSAGES: usize = 400;
+/// 单条消息最多保留的字符数。
+pub(crate) const TRANSCRIPT_MAX_CHARS: usize = 20_000;
+
+/// 去掉成对标签块（如 `<system-reminder ...>...</system-reminder>`）及其中的内容。
+pub(crate) fn strip_blocks(text: &str, open: &str, close: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(open) {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + open.len()..];
+        match after.find(close) {
+            Some(j) => rest = &after[j + close.len()..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 清洗用户消息：去掉客户端注入的上下文块，优先取 `<user_query>` 里的真实提问。
+pub(crate) fn clean_user_text(raw: &str) -> String {
+    let s = strip_blocks(raw, "<system-reminder", "</system-reminder>");
+    let s = strip_blocks(&s, "<user-prompt-submit-hook", "</user-prompt-submit-hook>");
+    let mut queries: Vec<String> = Vec::new();
+    let mut rest = s.as_str();
+    while let Some(i) = rest.find("<user_query>") {
+        let after = &rest[i + "<user_query>".len()..];
+        match after.find("</user_query>") {
+            Some(j) => {
+                let q = after[..j].trim();
+                if !q.is_empty() {
+                    queries.push(q.to_string());
+                }
+                rest = &after[j + "</user_query>".len()..];
+            }
+            None => break,
+        }
+    }
+    if !queries.is_empty() {
+        return queries.join("\n\n");
+    }
+    s.trim().to_string()
+}
+
+/// 取出一条消息的文本：兼容 `content` 为字符串或内容块数组。
+pub(crate) fn content_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => {
+            let mut parts: Vec<String> = Vec::new();
+            for b in items {
+                if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
+                    if !t.trim().is_empty() {
+                        parts.push(t.to_string());
+                    }
+                    continue;
+                }
+                let ty = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if ty.starts_with("image") {
+                    parts.push("[图片]".to_string());
+                }
+            }
+            parts.join("\n\n")
+        }
+        _ => String::new(),
+    }
+}
+
+/// 解析 jsonl 正文，返回 `(消息列表, 是否截断, 有效消息总数)`。
+pub(crate) fn parse_transcript<R: BufRead>(mut reader: R) -> (Vec<Value>, bool, usize) {
+    let mut messages: Vec<Value> = Vec::new();
+    let mut truncated = false;
+    let mut total = 0usize;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if obj.get("type").and_then(|v| v.as_str()) != Some("message") {
+            continue;
+        }
+        let Some(role) = obj.get("role").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let raw = obj.get("content").map(content_text).unwrap_or_default();
+        let mut text = if role == "user" {
+            clean_user_text(&raw)
+        } else {
+            raw.trim().to_string()
+        };
+        if text.is_empty() {
+            continue;
+        }
+        total += 1;
+        if messages.len() >= TRANSCRIPT_MAX_MESSAGES {
+            truncated = true;
+            continue;
+        }
+        if text.chars().count() > TRANSCRIPT_MAX_CHARS {
+            text = text.chars().take(TRANSCRIPT_MAX_CHARS).collect::<String>();
+            text.push_str("\n…（内容过长，已截断）");
+            truncated = true;
+        }
+        let ts = obj
+            .get("timestamp")
+            .and_then(|v| v.as_i64())
+            .filter(|t| *t > 0);
+        messages.push(json!({ "role": role, "text": text, "timestamp": ts }));
+    }
+    (messages, truncated, total)
+}
+
+/// 只读查看某个会话的对话内容（本地正文 jsonl）。
+/// 找不到正文文件时返回 `found = false`，不报错（云端会话 / 已被清理的会话没有本地正文）。
+pub fn transcript(variant: &str, session_id: &str) -> Result<Value, String> {
+    let v = Variant::from_str(variant);
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return Err("缺少会话 id".to_string());
+    }
+    let projects = v.data_root().join("projects");
+    let index = dedup::jsonl_index(&projects);
+    let path = index.get(sid);
+    let (messages, truncated, total) = match path {
+        Some(p) => match std::fs::File::open(p) {
+            Ok(f) => parse_transcript(std::io::BufReader::with_capacity(256 * 1024, f)),
+            Err(_) => (Vec::new(), false, 0),
+        },
+        None => (Vec::new(), false, 0),
+    };
+    Ok(json!({
+        "variant": v.as_str(),
+        "sessionId": sid,
+        "found": path.is_some(),
+        "messages": messages,
+        "count": messages.len(),
+        "totalMessages": total,
+        "truncated": truncated,
+        "maxMessages": TRANSCRIPT_MAX_MESSAGES,
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // 测试
 // ---------------------------------------------------------------------------
 
@@ -690,7 +966,16 @@ mod tests {
     }
 
     fn opts() -> ListOpts {
-        ListOpts { query: None, space: None, group: None, include_deleted: false, limit: 100 }
+        ListOpts {
+            query: None,
+            space: None,
+            group: None,
+            source: None,
+            include_deleted: false,
+            limit: 100,
+            exclude_ids: HashSet::new(),
+            body_ids: HashSet::new(),
+        }
     }
 
     #[test]
@@ -896,5 +1181,149 @@ mod tests {
         assert_eq!(deps, 0);
         let others: i64 = conn.query_row("SELECT COUNT(*) FROM sessions WHERE user_id='u1'", [], |r| r.get(0)).unwrap();
         assert_eq!(others, 2);
+    }
+
+    #[test]
+    fn transcript_parses_messages_and_strips_injected_context() {
+        let jsonl = concat!(
+            r#"{"type":"session-meta","id":"x"}"#, "\n",
+            r#"{"type":"message","role":"user","timestamp":1000,"content":[{"type":"input_text","text":"<system-reminder data-role=\"user-context\">secret ctx</system-reminder>\n<user_query>你好，帮我看看</user_query>"}]}"#, "\n",
+            r#"{"type":"message","role":"user","timestamp":1100,"content":[{"type":"input_text","text":"   "}]}"#, "\n",
+            r#"{"type":"reasoning","timestamp":1500,"content":[]}"#, "\n",
+            r#"{"type":"message","role":"assistant","timestamp":2000,"content":[{"type":"output_text","text":"好的，我先看一下。"}]}"#, "\n",
+            r#"{"type":"message","role":"user","timestamp":3000,"content":[{"type":"input_text","text":"之前的工作区"},{"type":"image_blob_ref","mimeType":"image/png"}]}"#, "\n",
+            r#"{"type":"message","role":"assistant","timestamp":4000,"content":"纯文本回复"}"#, "\n"
+        );
+        let (msgs, truncated, total) = parse_transcript(std::io::Cursor::new(jsonl));
+        assert_eq!(total, 4);
+        assert!(!truncated);
+        assert_eq!(msgs.len(), 4);
+        // 用户消息：去掉系统注入上下文，只保留 <user_query> 里的内容
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["text"], "你好，帮我看看");
+        assert_eq!(msgs[0]["timestamp"], 1000);
+        // 助手消息：保留 output_text
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["text"], "好的，我先看一下。");
+        // 普通用户消息 + 图片占位
+        assert_eq!(msgs[2]["text"], "之前的工作区\n\n[图片]");
+        // content 为字符串的兼容
+        assert_eq!(msgs[3]["text"], "纯文本回复");
+        // 空白消息与非 message 行被忽略
+        assert!(msgs.iter().all(|m| !m["text"].as_str().unwrap_or("").trim().is_empty()));
+    }
+
+    #[test]
+    fn list_filters_by_source_and_excludes_placeholders() {
+        let conn = mem();
+        seed(&conn);
+        conn.execute_batch(
+            "INSERT INTO sessions (id, cwd, user_id, title, created_at, updated_at, transport) VALUES
+               ('c1', '', 'u1', '云端会话甲', 60, 60, 'cloud'),
+               ('c2', '', 'u1', '云端会话乙', 70, 70, 'cloud'),
+               ('p1', 'E:\\proj\\alpha', 'u1', NULL, 80, 80, 'local');
+             INSERT INTO sessions (id, cwd, user_id, title, created_at, updated_at, transport, deleted_at) VALUES
+               ('c3', '', 'u1', '云端已删除', 90, 90, 'cloud', 500);",
+        )
+        .unwrap();
+
+        let mut body_ids = HashSet::new();
+        body_ids.insert("s1".to_string());
+        let exclude_ids = placeholder_ids_with(&conn, &body_ids);
+        assert!(exclude_ids.contains("p1"));
+        assert_eq!(exclude_ids.len(), 1);
+
+        let mut o = opts();
+        o.exclude_ids = exclude_ids.clone();
+        o.body_ids = body_ids;
+
+        // 全部：本地 3 + 云端 2，空占位 p1 不出现
+        let all = list_conn(&conn, Variant::Cn, "u1", &o).unwrap();
+        assert_eq!(all["source"], "all");
+        assert_eq!(all["total"], 5);
+        assert_eq!(all["sourceCounts"]["local"], 3);
+        assert_eq!(all["sourceCounts"]["cloud"], 2);
+        assert_eq!(all["sourceCounts"]["all"], 5);
+        assert_eq!(all["counts"]["all"], 7);
+        assert_eq!(all["counts"]["active"], 5);
+        assert_eq!(all["counts"]["deleted"], 2);
+        let ids: Vec<&str> = all["sessions"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
+        assert!(!ids.contains(&"p1"));
+        assert!(ids.contains(&"c1") && ids.contains(&"c2"));
+
+        // 每行 hasBody：只有有非空正文的 s1 为 true，云端为 false
+        let by_id = |payload: &Value, id: &str| -> Value {
+            payload["sessions"].as_array().unwrap().iter().find(|s| s["id"] == id).cloned().unwrap()
+        };
+        assert_eq!(by_id(&all, "s1")["hasBody"], true);
+        assert_eq!(by_id(&all, "s2")["hasBody"], false);
+        assert_eq!(by_id(&all, "c1")["hasBody"], false);
+        assert_eq!(by_id(&all, "c1")["cloud"], true);
+
+        // 本地：只剩 3 条本地会话，但数据源统计仍给出本地 / 云端各自数量
+        let mut local = opts();
+        local.source = Some("local".to_string());
+        local.exclude_ids = exclude_ids.clone();
+        let r = list_conn(&conn, Variant::Cn, "u1", &local).unwrap();
+        assert_eq!(r["source"], "local");
+        assert_eq!(r["total"], 3);
+        assert!(r["sessions"].as_array().unwrap().iter().all(|s| s["cloud"] == false));
+        assert_eq!(r["sourceCounts"]["cloud"], 2);
+
+        // 云端：只剩 2 条云端会话
+        let mut cloud = opts();
+        cloud.source = Some("cloud".to_string());
+        cloud.exclude_ids = exclude_ids.clone();
+        let r = list_conn(&conn, Variant::Cn, "u1", &cloud).unwrap();
+        assert_eq!(r["source"], "cloud");
+        assert_eq!(r["total"], 2);
+        assert!(r["sessions"].as_array().unwrap().iter().all(|s| s["cloud"] == true));
+
+        // 未知数据源值按「全部」处理
+        let mut weird = opts();
+        weird.source = Some("whatever".to_string());
+        weird.exclude_ids = exclude_ids;
+        let r = list_conn(&conn, Variant::Cn, "u1", &weird).unwrap();
+        assert_eq!(r["source"], "all");
+        assert_eq!(r["total"], 5);
+    }
+
+    #[test]
+    fn placeholder_ids_only_flag_untitled_local_sessions_without_body() {
+        let conn = mem();
+        seed(&conn);
+        conn.execute_batch(
+            "INSERT INTO sessions (id, cwd, user_id, title, custom_title, created_at, updated_at, transport) VALUES
+               ('p1', 'E:\\p', 'u1', NULL, NULL, 1, 1, 'local'),
+               ('p2', 'E:\\p', 'u1', '   ', '', 1, 1, 'local'),
+               ('p3', 'E:\\p', 'u1', NULL, NULL, 1, 1, 'cloud'),
+               ('t1', 'E:\\p', 'u1', '有标题无正文', NULL, 1, 1, 'local'),
+               ('u1', 'E:\\p', 'u1', NULL, NULL, 1, 1, 'local');",
+        )
+        .unwrap();
+        let body: HashSet<String> = ["u1".to_string()].into_iter().collect();
+        let ph = placeholder_ids_with(&conn, &body);
+        assert!(ph.contains("p1"));
+        assert!(ph.contains("p2"));
+        // 云端会话不按本地占位处理；有标题的保留；有正文的保留
+        assert!(!ph.contains("p3"));
+        assert!(!ph.contains("t1"));
+        assert!(!ph.contains("u1"));
+        assert_eq!(ph.len(), 2);
+    }
+
+    #[test]
+    fn nonempty_body_ids_skips_missing_and_zero_byte_files() {
+        let root = std::env::temp_dir().join(format!("nexum-body-{}", std::process::id()));
+        let proj = root.join("projects").join("p1");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("a-real.jsonl"), b"{\"type\":\"message\"}\n").unwrap();
+        std::fs::write(proj.join("b-empty.jsonl"), b"").unwrap();
+        let set = dedup::nonempty_body_ids(&root.join("projects"));
+        assert!(set.contains("a-real"));
+        assert!(!set.contains("b-empty"));
+        // projects 目录不存在时返回空集合
+        assert!(dedup::nonempty_body_ids(&root.join("nope")).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

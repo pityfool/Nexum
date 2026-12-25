@@ -281,7 +281,7 @@ export function AccountsPanel({
                     onClick={() => setDetailUid(a.uid)}
                     title="查看账号详情"
                   >
-                    <Avatar label={a.name} size={38} active={a.isCurrent} />
+                    <Avatar label={a.name} src={a.avatarUrl} size={38} active={a.isCurrent} />
                     <span className="min-w-0 flex-1">
                       <span className="flex flex-wrap items-center gap-1.5">
                         <span className="truncate text-[13.5px] font-medium">{a.name}</span>
@@ -339,7 +339,7 @@ export function AccountsPanel({
                   已把本机 {switchReport.migration.accountsMerged} 个账号的{" "}
                   {switchReport.migration.sessionsMoved} 条本地会话、{switchReport.migration.spacesMoved} 个空间合并到该账号
                   {switchReport.migration.dedupHidden > 0
-                    ? `（隐藏了 ${switchReport.migration.dedupHidden} 条重复副本，只保留最新一份）`
+                    ? `（其中 ${switchReport.migration.dedupHidden} 条较旧的重复副本已移入回收站，每组只保留最新一份，可随时恢复）`
                     : ""}
                   {switchReport.migration.spacesMerged
                     ? `；自动合并了 ${switchReport.migration.spacesMerged} 个同名重复空间`
@@ -429,7 +429,7 @@ export function AccountsPanel({
         {pendingSwitch ? (
           <div className="flex flex-col gap-3">
             <div className="flex items-center gap-3">
-              <Avatar label={pendingSwitch.name} size={40} />
+              <Avatar label={pendingSwitch.name} src={pendingSwitch.avatarUrl} size={40} />
               <div className="min-w-0">
                 <div className="truncate text-[13.5px] font-medium">{pendingSwitch.name}</div>
                 <div className="text-[11.5px]" style={{ color: "var(--muted)" }}>
