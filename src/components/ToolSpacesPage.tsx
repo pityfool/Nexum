@@ -4,6 +4,7 @@ import {
   api,
   type AgentSessionItem,
   type ToolSessionItem,
+  type ToolSpaceCascade,
   type ToolSpaceItem,
   type ToolSpaceListPayload,
 } from "@/lib/api";
@@ -28,8 +29,11 @@ type Confirm =
  *
  * 与 WorkBuddy 的真实数据库空间不同，这里的空间由 Nexum 依据会话的工作目录维护：
  * - 手动空间：用户新建 / 重命名 / 绑定多个目录 / 置顶 / 回收站；
- * - 自动空间：未被任何手动空间认领的目录会实时聚合为「未归入空间」的虚拟分组，只读展示。
- * 会话本身的增删改仍走各平台的「会话管理」，这里只负责空间维度。
+ * - 自动分组：没绑定到任何空间的目录会实时聚合为只读分组展示（不可编辑、不可置顶）。
+ * - 空间级 CRUD 作用于该空间下的全部归属会话（约定见 docs/SPACE_CRUD.md）：
+ *   软删空间连带把目录下的活跃会话移入各平台回收站；恢复空间只恢复这批被连带移入的会话；
+ *   彻底删除空间先备份，再彻底删除其目录下全部归属会话（含回收站），全部成功才移除空间定义。
+ *   会话本身的单条增删改仍走各平台的「会话管理」。
  */
 export function ToolSpacesPage({ platformId, platformName }: { platformId: string; platformName: string }) {
   const [data, setData] = useState<ToolSpaceListPayload | null>(null);
@@ -92,6 +96,14 @@ export function ToolSpacesPage({ platformId, platformName }: { platformId: strin
 
   const totals = data?.totals;
 
+  /** 组合级联结果提示：成功文案 + 未处理干净的会话明细（有则附在后面）。 */
+  function cascadeHint(base: string, cascade: ToolSpaceCascade | undefined): string {
+    if (!cascade || cascade.failed.length === 0) return base;
+    const sample = cascade.failed.slice(0, 3).join("；");
+    const more = cascade.failed.length > 3 ? ` 等 ${cascade.failed.length} 条` : "";
+    return `${base}；仍有会话未能处理，可稍后重试：${sample}${more}`;
+  }
+
   async function runConfirm() {
     if (!confirm) return;
     setBusy(true);
@@ -99,16 +111,41 @@ export function ToolSpacesPage({ platformId, platformName }: { platformId: strin
       if (confirm.kind === "delete") {
         const r = await api.toolSpaceDelete(platformId, confirm.space.id, false);
         setData(r);
-        ok(`已把空间「${confirm.space.name}」移入回收站`);
+        const n = r.cascade?.sessions ?? 0;
+        ok(
+          cascadeHint(
+            n > 0
+              ? `已把空间「${confirm.space.name}」移入回收站，连带移入 ${n} 条会话`
+              : `已把空间「${confirm.space.name}」移入回收站`,
+            r.cascade
+          )
+        );
       } else if (confirm.kind === "purge") {
         const r = await api.toolSpacePurge(platformId, confirm.space.id);
         setData(r);
-        ok(`已彻底删除空间「${confirm.space.name}」，删除前已备份空间状态文件`);
+        const c = r.cascade;
+        const n = c?.sessions ?? 0;
+        if (c && c.failed.length > 0) {
+          // 有会话没删干净时后端会保留空间定义，便于重试。
+          fail(
+            `空间「${confirm.space.name}」仍有 ${c.failed.length} 条会话未能彻底删除，空间已保留可重试：${c.failed
+              .slice(0, 3)
+              .join("；")}`
+          );
+        } else {
+          ok(
+            `已彻底删除空间「${confirm.space.name}」${n > 0 ? `及其 ${n} 条会话` : ""}，删除前已备份空间状态文件${
+              c?.backup ? `（${c.backup}）` : ""
+            }`
+          );
+        }
       } else {
         const r = await api.toolSpacesMergeDuplicates(platformId);
         ok(
           r.mergedGroups > 0
-            ? `已合并 ${r.mergedSpaces} 个重复空间（${r.mergedGroups} 组）`
+            ? `已合并 ${r.mergedSpaces} 个重复空间（${r.mergedGroups} 组）${
+                r.movedSessions > 0 ? `，${r.movedSessions} 条会话随目录自动归入保留空间` : ""
+              }`
             : "没有需要合并的重复空间"
         );
         await reload();
@@ -127,7 +164,13 @@ export function ToolSpacesPage({ platformId, platformName }: { platformId: strin
     try {
       const r = await api.toolSpaceDelete(platformId, s.id, true);
       setData(r);
-      ok(`已恢复空间「${s.name}」`);
+      const n = r.cascade?.sessions ?? 0;
+      ok(
+        cascadeHint(
+          n > 0 ? `已恢复空间「${s.name}」，连带恢复 ${n} 条会话` : `已恢复空间「${s.name}」`,
+          r.cascade
+        )
+      );
     } catch (e) {
       fail(e);
     } finally {
@@ -167,7 +210,7 @@ export function ToolSpacesPage({ platformId, platformName }: { platformId: strin
             </div>
             <p className="mt-1 text-[12px] leading-relaxed" style={{ color: "var(--muted)" }}>
               按会话所在的工作目录把 {platformName} 的会话归到一起：新建空间、绑定目录、置顶、合并同名、回收站。
-              会话本身的增删改请到「会话管理」。
+              删除 / 恢复 / 彻底删除空间会作用于空间下的全部归属会话；单条会话的增删改请到「会话管理」。
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-2">
@@ -321,11 +364,7 @@ export function ToolSpacesPage({ platformId, platformName }: { platformId: strin
                         彻底删除
                       </TextButton>
                     </>
-                  ) : s.sourceKind === "auto" ? (
-                    <Button size="sm" variant="soft" onClick={() => setDialog({ space: s })} disabled={busy}>
-                      纳入空间
-                    </Button>
-                  ) : (
+                  ) : s.sourceKind === "auto" ? null : (
                     <>
                       <TextButton
                         onClick={() => void togglePin(s)}
@@ -353,8 +392,9 @@ export function ToolSpacesPage({ platformId, platformName }: { platformId: strin
         )}
 
         <p className="text-[11px] leading-relaxed" style={{ color: "var(--muted)" }}>
-          空间定义保存在 ~/.nexum/tool-spaces.json；「自动」分组是未纳入任何空间的目录，按会话所在目录实时聚合、只读。
-          本页不会改动 {platformName} 的原始会话数据。
+          空间定义保存在 ~/.nexum/tool-spaces.json；「自动」分组是还没绑定到任何空间的目录，按会话所在目录实时聚合、只读。
+          删除空间会连带把其目录下的活跃会话移入 {platformName} 的回收站，恢复空间时一并恢复；彻底删除空间会先备份空间状态文件与
+          {platformName} 的会话原始数据，再彻底删除该目录下的全部归属会话（含回收站）。
         </p>
       </Card>
 
@@ -417,17 +457,24 @@ export function ToolSpacesPage({ platformId, platformName }: { platformId: strin
       >
         {confirm?.kind === "delete" ? (
           <div className="flex flex-col gap-2 text-[13px] leading-relaxed">
-            <p>将把空间「{confirm.space.name}」移入回收站，其目录下的会话会变为「自动 / 未归入」分组。</p>
-            <p style={{ color: "var(--muted)" }}>会话本身不会被删除，之后可以在回收站恢复这个空间。</p>
+            <p>
+              将把空间「{confirm.space.name}」移入回收站，并把它目录下的活跃会话一并移入 {platformName} 的回收站。
+            </p>
+            <p style={{ color: "var(--muted)" }}>
+              之后在回收站恢复这个空间时，这批被连带移入的会话也会一并恢复；删除空间前就已单独删掉的会话不会被恢复。
+            </p>
           </div>
         ) : confirm?.kind === "purge" ? (
           <Notice tone="danger">
-            将彻底删除空间「{confirm.space.name}」，无法恢复：空间记录与目录设置会被永久移除。删除前会自动备份空间状态文件（~/.nexum/backups/tool-spaces/）。
+            将彻底删除空间「{confirm.space.name}」，无法恢复：空间记录、目录设置以及该目录下的全部归属会话（含已在回收站里的会话）都会被永久删除。
+            删除前会先备份空间状态文件（~/.nexum/backups/tool-spaces/），会话原始数据由各会话模块各自备份；若有会话未能删掉，空间定义会保留以便重试。
           </Notice>
         ) : confirm?.kind === "merge" ? (
           <div className="flex flex-col gap-2 text-[13px] leading-relaxed">
             <p>将合并同名（忽略大小写）且目录有重叠的空间：把它们的目录并入保留的那个空间，冗余空间移入回收站。</p>
-            <p style={{ color: "var(--muted)" }}>执行前会自动备份空间状态文件；被合并的空间可以在回收站里恢复。</p>
+            <p style={{ color: "var(--muted)" }}>
+              冗余空间目录下的会话会因目录并入自动归入保留空间（不改写会话数据）。执行前会自动备份空间状态文件；被合并的空间可以在回收站里恢复。
+            </p>
           </div>
         ) : null}
       </Modal>
@@ -454,8 +501,6 @@ function SpaceEditDialog({
   const [busy, setBusy] = useState(false);
   const [picking, setPicking] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
-
-  const isAuto = initial?.sourceKind === "auto";
 
   async function pickFolders() {
     if (busy || picking) return;
@@ -502,10 +547,9 @@ function SpaceEditDialog({
     setLocalError(null);
     try {
       let d: ToolSpaceListPayload;
-      if (initial && !isAuto) {
+      if (initial) {
         d = await api.toolSpaceUpdate(platformId, initial.id, { name: n, folders });
       } else {
-        // 新建，或把「自动」分组纳入为正式空间（预填其目录）
         d = await api.toolSpaceCreate(platformId, n, folders);
       }
       onSaved(d);
@@ -523,7 +567,7 @@ function SpaceEditDialog({
       onClose={() => {
         if (!busy) onClose();
       }}
-      title={initial ? (isAuto ? "纳入为空间" : "编辑空间") : "新建空间"}
+      title={initial ? "编辑空间" : "新建空间"}
       subtitle="空间 = 一组工作目录；目录下已有的会话会自动归入这个空间"
       width={520}
       dismissible={!busy}
@@ -534,7 +578,7 @@ function SpaceEditDialog({
           </Button>
           <Button onClick={() => void save()} disabled={busy || picking}>
             {busy ? <Spinner size={14} /> : null}
-            {initial && !isAuto ? "保存" : "创建"}
+            {initial ? "保存" : "创建"}
           </Button>
         </>
       }

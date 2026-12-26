@@ -28,12 +28,29 @@ Nexum 定位为「多智能体平台 · 账号与会话管理面板」。当前�
   ├─ tool_process.rs  跨平台进程枚举 / 优雅关闭 / 启动
   ├─ codebuddy_ide.rs CodeBuddy IDE 检测与切换（国内版 / 国际版）
   ├─ codebuddy_cli.rs CodeBuddy CLI 配置与切换（settings.json + 档位缓存）
-  └─ vscode_ext.rs    VS Code CodeBuddy 插件检测与切换（state.vscdb）
+  ├─ vscode_ext.rs    VS Code CodeBuddy 插件检测与切换（state.vscdb）
+  ├─ tool_spaces.rs   工具 / agent 平台空间管理（tool-spaces.json）+ 空间级会话级联 CRUD
+  ├─ tool_sessions.rs 工具平台会话 CRUD（ADAPTERS：vscode-ext / codebuddy-ide / codebuddy-cli）
+  ├─ agent_sessions.rs agent 平台会话 CRUD（16 个会话来源，含虚拟回收站）
+  └─ spaces.rs        WorkBuddy 空间管理（数据库实体：sessions.space_id / space_folders）
 ```
 
 **关键设计**：前端只依赖 `providers::platforms_payload()` 返回的元数据渲染，
 不为每个平台写死 UI。新增平台后，侧边栏会自动出现入口，状态为 `supported`
 时展示完整操作面板，为 `planned` 时展示占位页。
+
+## 会话 / 空间管理层
+
+- 会话与空间都是**对平台原始数据的 CRUD**（不是只读视图）：删除先进各平台回收站可恢复，
+  彻底删除前自动备份；约定见仓库根 `AGENTS.md` 与 `docs/SPACE_CRUD.md`。
+- 工具平台：平台 id 与会话来源不同名（如 `vscode-codebuddy` → `vscode-ext`），
+  统一经 `providers::session_source_of` 解析；前端 `src/lib/platformManifest.ts`
+  （`isAgentToolPlatform` / `toolSourceOf` / `folderKey`）镜像同一份清单。
+- 工具 / agent 平台的空间定义由 Nexum 维护（`~/.nexum/tool-spaces.json`），归属按会话工作目录
+  （`workspace` / `projectDir`）归一后精确匹配；**空间级 CRUD 级联作用于归属会话**：
+  软删空间连带移入活跃会话并记 `cascaded_sessions`，恢复空间只恢复这一批，彻底删除空间先备份再
+  硬删全部归属会话（全部干净才移除空间定义），合并重复空间的会话随目录自动归入保留空间。
+  详见 [SPACE_CRUD.md](./SPACE_CRUD.md)。
 
 ## 平台注册表
 
@@ -60,7 +77,10 @@ struct PlatformDef {
 3. **登录态读写**：参考 `auth_file.rs`，实现该平台登录态文件的解析与安全写回。
 4. **账号捕获与切换**：在 `accounts.rs` / `switch.rs` 中复用通用的「捕获 → 备份 → 写入 → 重启」流程。
 5. **迁移与去重**：按该平台的数据模型（如 SQLite / JSON）实现 `migrate` / `dedup`。
-6. **置为 supported**：把 `status` 改为 `SUPPORTED`，前端即自动展示完整面板。
+6. **会话与空间 CRUD**：在 `tool_sessions.rs` 适配器表（或 `agent_sessions.rs`）实现会话的
+   `list / delete / restore / update`（返回 `{ changed, failed?, warnings? }`），并按
+   [SPACE_CRUD.md](./SPACE_CRUD.md) 的约定补齐前端 `platformManifest.ts` 登记；空间级 CRUD 会自动级联生效。
+7. **置为 supported**：把 `status` 改为 `SUPPORTED`，前端即自动展示完整面板。
 
 ## 各平台数据位置（调研线索）
 

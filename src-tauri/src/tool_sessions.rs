@@ -859,6 +859,7 @@ fn list_ext_at(source: &str, root: &Path, state_path: &Path) -> Result<Value, St
                             "deletedAt": deleted_at,
                             "archived": archived,
                             "dbBacked": meta.is_some(),
+                            "dirExists": conv_dir.is_dir(),
                             "canEdit": true,
                         }));
                     }
@@ -866,6 +867,38 @@ fn list_ext_at(source: &str, root: &Path, state_path: &Path) -> Result<Value, St
             }
         }
     }
+
+    // 同一条会话可能因为历史迁移残留，同时挂在多个哈希目录的索引里（旧的那条往往
+    // 读不到正文、也没有工作区）。按 convId 去重：优先保留「正文目录存在 > 有工作区 > 有目录记录」
+    // 的那一份，避免列表里出现重复 / 空壳会话。
+    fn rank(s: &Value) -> (bool, bool, bool) {
+        (
+            s.get("dirExists").and_then(Value::as_bool).unwrap_or(false),
+            s.get("workspace")
+                .and_then(Value::as_str)
+                .map(|w| !w.trim().is_empty())
+                .unwrap_or(false),
+            s.get("dbBacked").and_then(Value::as_bool).unwrap_or(false),
+        )
+    }
+    let mut best: HashMap<String, Value> = HashMap::new();
+    for s in sessions {
+        let id = s
+            .get("convId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if id.is_empty() {
+            continue;
+        }
+        match best.get(&id) {
+            Some(prev) if rank(prev) >= rank(&s) => {}
+            _ => {
+                best.insert(id, s);
+            }
+        }
+    }
+    let mut sessions: Vec<Value> = best.into_values().collect();
 
     sessions.sort_by(|a, b| {
         let pa = a["pinned"].as_bool().unwrap_or(false);
@@ -3015,7 +3048,12 @@ pub fn ext_workspace_hash(workspace: &str) -> String {
     crate::md5::md5_hex(fs_path_norm(workspace).as_bytes())
 }
 
-/// 对齐 `path.normalize(URI.file(p).fsPath)`：反斜杠、折叠重复分隔符、去尾部 `\`。
+/// 对齐 VS Code `path.normalize(URI.file(p).fsPath)`：反斜杠、折叠重复分隔符、去尾部 `\`。
+///
+/// 关键：`URI.file(p).fsPath` 在 Windows 上会把盘符转小写（`E:\x` → `e:\x`），扩展的
+/// `hashIdeMainWorkspace` 正是拿它的 md5 当历史目录名。若这里保留大写盘符，用户输入的
+/// `E:\project\X` 会算出另一个哈希，迁移后的会话就落进扩展永远不会读取的目录里
+/// ——表现就是「迁移成功但原平台 / 空间里看不到这条会话」。
 fn fs_path_norm(workspace: &str) -> String {
     let mut s = workspace.trim().replace('/', "\\");
     while s.contains("\\\\") {
@@ -3023,6 +3061,11 @@ fn fs_path_norm(workspace: &str) -> String {
     }
     while s.len() > 3 && s.ends_with('\\') {
         s.pop();
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let lower = (bytes[0] as char).to_ascii_lowercase();
+        s.replace_range(0..1, &lower.to_string());
     }
     s
 }
@@ -3077,9 +3120,11 @@ fn migrate_ext(
     let new_hash = ext_workspace_hash(new_ws);
     let ns_is_ws = decode_ns_workspace(&key.ns).is_some();
     let new_ns = if ns_is_ws {
-        // default 账号：ns = base64(旧工作区路径)，需按新路径重算
+        // default 账号：ns = base64(旧工作区路径)，需按新路径重算。
+        // 与扩展一致：小写盘符 + 正斜杠（真实数据如 `ZTovcHJvamVjdC9ibGVuZGVyLTNEcHk=` → `e:/project/blender-3Dpy`）。
         use base64::{engine::general_purpose, Engine as _};
-        general_purpose::STANDARD.encode(new_ws.as_bytes())
+        let ns_path = fs_path_norm(new_ws).replace('\\', "/");
+        general_purpose::STANDARD.encode(ns_path.as_bytes())
     } else {
         key.ns.clone()
     };
@@ -3091,7 +3136,9 @@ fn migrate_ext(
         .join(&new_hash);
     let new_conv_dir = new_ws_dir.join(&key.conv_id);
 
-    // 工作区未变化则直接返回
+    // 工作区未变化且目录也已经在目标哈希目录里，才直接返回。
+    // 注意：必须同时满足「目录一致」——否则用户第一次迁移落进了错误的哈希目录时，
+    // 再次迁移会因为「工作区没变」被提前挡回，永远修不好。
     let ctx = inspect_ext_conv(root, source, &key).ok();
     let old_workspace = ctx.as_ref().and_then(|c| c.workspace.clone());
     if old_workspace
@@ -3099,6 +3146,7 @@ fn migrate_ext(
         .map(|w| fs_path_norm(w).eq_ignore_ascii_case(&fs_path_norm(new_ws)))
         .unwrap_or(false)
         && !ns_is_ws
+        && old_ws_dir == new_ws_dir
     {
         return Ok(json!({
             "ok": true, "changed": false,
@@ -3130,11 +3178,15 @@ fn migrate_ext(
     // 2) 搬会话正文目录并合并历史索引（源=重命名后的哈希目录，目标=用户要迁到的新目录，
     //    两者都可能有 data，按「读→合并→清理源」进行，绝不直接报错覆盖）
     let mut physically_moved = false;
+    let mut index_changed = false;
     if old_conv_dir.is_dir() || old_ws_dir.is_dir() {
         if old_ws_dir == new_ws_dir {
             steps.push("正文目录位置未变，跳过搬移".to_string());
         } else {
-            physically_moved = move_ext_dir(&old_ws_dir, &new_ws_dir, &key.conv_id, &new_hash)?;
+            let (moved, idx_changed) =
+                move_ext_dir(&old_ws_dir, &new_ws_dir, &key.conv_id, &new_hash)?;
+            physically_moved = moved;
+            index_changed = idx_changed;
             if physically_moved {
                 steps.push(format!("会话正文目录已搬至 / 合并到 {}", new_ws_dir.display()));
             } else {
@@ -3146,6 +3198,24 @@ fn migrate_ext(
         }
     } else {
         warnings.push("未找到旧会话正文目录，仅更新索引 / 数据库".to_string());
+    }
+
+    // 2.5) 清理其它哈希目录里残留的同一条索引条目。
+    //      历史迁移（或旧版本只搬目录没删旧索引）会让同一条会话同时挂在旧、新两个哈希目录里，
+    //      列表里就会出现两条（旧的那条还读不到正文 / 工作区），这里顺手清干净。
+    let mut stale_indexes_cleaned = 0usize;
+    for dir in find_ext_ws_dirs_with_conv(root, source, &key.uid, &key.conv_id) {
+        if dir == new_ws_dir {
+            continue;
+        }
+        if remove_ext_index_entry(&dir.join("index.json"), &key.conv_id).unwrap_or(false) {
+            stale_indexes_cleaned += 1;
+        }
+    }
+    if stale_indexes_cleaned > 0 {
+        steps.push(format!(
+            "已清理 {stale_indexes_cleaned} 个旧哈希目录里残留的索引条目"
+        ));
     }
 
     // 3) 改写数据库工作区列
@@ -3171,15 +3241,21 @@ fn migrate_ext(
     }
 
     // 4) 改写会话正文里内嵌的「Workspace Folder:」工作区提示（列表正是从这里兜底读工作区）。
-    //    只在源目录（旧哈希）与目标目录（新哈希）里找这条会话的正文，改完即就近覆盖旧提示。
+    //    在「所有出现过这条会话的哈希目录」里找正文，避免旧目录被搬走 / 改名后漏改。
     let from_ws_for_hint: Option<String> = old_workspace
         .clone()
         .filter(|w| !w.trim().is_empty());
     let mut hint_targets: Vec<PathBuf> = Vec::new();
-    if new_conv_dir.is_dir() {
+    for ws_dir in find_ext_ws_dirs_with_conv(root, source, &key.uid, &key.conv_id) {
+        let cd = ws_dir.join(&key.conv_id);
+        if cd.is_dir() && !hint_targets.contains(&cd) {
+            hint_targets.push(cd);
+        }
+    }
+    if new_conv_dir.is_dir() && !hint_targets.contains(&new_conv_dir) {
         hint_targets.push(new_conv_dir.clone());
     }
-    if old_conv_dir.is_dir() && old_conv_dir != new_conv_dir {
+    if old_conv_dir.is_dir() && !hint_targets.contains(&old_conv_dir) {
         hint_targets.push(old_conv_dir.clone());
     }
     let mut msg_files_rewritten = 0usize;
@@ -3194,9 +3270,14 @@ fn migrate_ext(
     // 5) 本地状态里的该会话复合键若引用了旧 ns，清理旧键（如果有 stash 等）
     let _ = source;
 
+    let changed = physically_moved
+        || index_changed
+        || stale_indexes_cleaned > 0
+        || db_updated
+        || msg_files_rewritten > 0;
     Ok(json!({
         "ok": true,
-        "changed": physically_moved || db_updated || msg_files_rewritten > 0,
+        "changed": changed,
         "source": source,
         "sessionId": session_id,
         "from": old_workspace,
@@ -3211,14 +3292,16 @@ fn migrate_ext(
 
 /// 把一个 ws 的 `index.json` 里的会话条目取出（`want` 为空表示全部取出）。
 ///
-/// 返回 `(被取出的条目, 该条目原本是否为 current)`。只读，不改动原文件——
-/// 因为源工作区可能已经是「重命名后」的新哈希目录，不能先删再搬（否则会丢数据）。
+/// 返回 `(被取出的条目, 该条目原本是否为 current, 取出后剩余的索引文档)`。
+/// 只读，不改动原文件——调用方负责把剩余文档写回源索引（写回前先维护 `current`）。
+/// 注意：必须写回这里返回的剩余文档，不能重新 `read_json` 原文件，否则被取出的条目
+/// 会被原样写回去（旧条目删不掉 → 同一条会话在旧、新两个哈希目录里各出现一次）。
 fn take_ext_index_entries(
     index: &Path,
     want: &HashSet<String>,
-) -> (Vec<Value>, bool) {
+) -> (Vec<Value>, bool, Option<Value>) {
     let Some(mut doc) = read_json(index) else {
-        return (Vec::new(), false);
+        return (Vec::new(), false, None);
     };
     let current = doc
         .get("current")
@@ -3243,7 +3326,87 @@ fn take_ext_index_entries(
         }
         *convs = keep;
     }
-    (taken, current_taken)
+    (taken, current_taken, Some(doc))
+}
+
+/// 从某个 ws 的 `index.json` 里移除一条会话（并维护 `current`）。返回是否真的移除了。
+fn remove_ext_index_entry(index: &Path, conv_id: &str) -> Result<bool, String> {
+    if !index.is_file() {
+        return Ok(false);
+    }
+    let want: HashSet<String> = HashSet::from([conv_id.to_string()]);
+    let (taken, current_taken, doc) = take_ext_index_entries(index, &want);
+    if taken.is_empty() {
+        return Ok(false);
+    }
+    let Some(mut doc) = doc else {
+        return Ok(false);
+    };
+    if current_taken {
+        let next = doc
+            .get("conversations")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_default();
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert("current".to_string(), Value::String(next));
+        }
+    }
+    write_json_atomic(index, &doc)?;
+    Ok(true)
+}
+
+/// 列出某 uid 下所有「出现过该会话」的 ws 目录：正文目录在、或索引里登记了它。
+///
+/// 同一条会话可能因为历史迁移失败 / 只搬了目录没删旧索引而散落在多个 ns 或哈希目录里；
+/// 迁移时用它定位全部副本（改提示、清旧条目），避免只认会话 id 里那一个 `ws`。
+fn find_ext_ws_dirs_with_conv(
+    root: &Path,
+    source: &str,
+    uid: &str,
+    conv_id: &str,
+) -> Vec<PathBuf> {
+    let Some(seg) = ext_segment(source) else {
+        return Vec::new();
+    };
+    let uid_dir = root.join(uid).join(seg);
+    let mut out: Vec<PathBuf> = Vec::new();
+    let Ok(ns_entries) = std::fs::read_dir(&uid_dir) else {
+        return out;
+    };
+    for ns_entry in ns_entries.flatten() {
+        let history = ns_entry.path().join("history");
+        if !history.is_dir() {
+            continue;
+        }
+        let Ok(ws_entries) = std::fs::read_dir(&history) else {
+            continue;
+        };
+        for ws_entry in ws_entries.flatten() {
+            let ws_dir = ws_entry.path();
+            if !ws_dir.is_dir() {
+                continue;
+            }
+            let has_dir = ws_dir.join(conv_id).is_dir();
+            let in_index = read_json(&ws_dir.join("index.json"))
+                .as_ref()
+                .and_then(|v| v.get("conversations"))
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .any(|c| c.get("id").and_then(Value::as_str) == Some(conv_id))
+                })
+                .unwrap_or(false);
+            if has_dir || in_index {
+                out.push(ws_dir);
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 /// 把 `entries` 合并进目标 `index.json`（去重；必要时维护 `current`）。
@@ -3425,15 +3588,15 @@ fn rewrite_conv_message_workspace(conv_dir: &Path, from_ws: Option<&str>, to_ws:
 ///   源 index 里的这一条被移除，其余会话原样保留。
 ///
 /// 全程不删除源工作区目录、不覆盖目标已有数据，绝不因为「目标已存在」而丢数据或报错。
-/// 返回是否真的搬迁了正文目录（用于向调用方如实说明「无需搬移」）。
+/// 返回 `(是否真的搬了正文目录, 是否改动了索引)`，供调用方如实说明「无需搬移」。
 fn move_ext_dir(
     old_ws_dir: &Path,
     new_ws_dir: &Path,
     conv_id: &str,
     _new_hash: &str,
-) -> Result<bool, String> {
+) -> Result<(bool, bool), String> {
     if old_ws_dir == new_ws_dir {
-        return Ok(false);
+        return Ok((false, false));
     }
     std::fs::create_dir_all(new_ws_dir).map_err(|e| format!("创建目标 ws 目录失败：{e}"))?;
 
@@ -3450,10 +3613,12 @@ fn move_ext_dir(
     let src_index = old_ws_dir.join("index.json");
     let dst_index = new_ws_dir.join("index.json");
     let want: HashSet<String> = HashSet::from([conv_id.to_string()]);
-    let (src_entry, src_current_taken) = take_ext_index_entries(&src_index, &want);
+    let (src_entry, src_current_taken, src_doc) = take_ext_index_entries(&src_index, &want);
+    let mut index_changed = src_current_taken || !src_entry.is_empty();
 
-    // 源 index 里这一条已被 take 移除，回写源 index（保留其余会话）；若原本是 current 则回退
-    if let Some(mut doc) = read_json(&src_index) {
+    // 源 index 里这一条已被 take 移除：回写「剩余文档」（保留其余会话），不能重新读原文件，
+    // 否则被取出的条目又会被原样写回去。若原本是 current 则回退到剩下第一条。
+    if let Some(mut doc) = src_doc {
         if src_current_taken {
             let next = doc
                 .get("conversations")
@@ -3471,8 +3636,17 @@ fn move_ext_dir(
     }
 
     // 目标 index：登记该会话（无条目则确保文件存在）
+    let registered_before = read_json(&dst_index)
+        .as_ref()
+        .and_then(|v| v.get("conversations"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().any(|c| c.get("id").and_then(Value::as_str) == Some(conv_id)))
+        .unwrap_or(false);
     let set_current = Some(conv_id);
     put_ext_index_entries(&dst_index, &src_entry, set_current)?;
+    if !registered_before && !src_entry.is_empty() {
+        index_changed = true;
+    }
 
     // 兜底：目标有该会话目录但索引仍没登记（例如数据早已在目标、源索引也是空的）
     if new_conv.is_dir() {
@@ -3485,9 +3659,10 @@ fn move_ext_dir(
         if !registered {
             let minimal = json!({ "id": conv_id, "type": "craft" });
             let _ = put_ext_index_entries(&dst_index, &[minimal], Some(conv_id));
+            index_changed = true;
         }
     }
-    Ok(moved)
+    Ok((moved, index_changed))
 }
 
 /// 改写 `conversations` 的工作区五列，保持乐观锁语义（head_revision +1）。
@@ -4610,5 +4785,148 @@ mod tests {
         assert!(!proj_dir.exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ext_workspace_hash_lowercases_drive_letter_like_extension() {
+        // 扩展 hashIdeMainWorkspace = md5(path.normalize(URI.file(p).fsPath))，
+        // 而 URI.file().fsPath 会把盘符转小写。用户输入的 `E:\...` 必须算出与 `e:\...`
+        // 相同的哈希，否则迁移后的会话会落进扩展永远不会读取的目录（表现为「迁移后不显示」）。
+        assert_eq!(
+            ext_workspace_hash("E:\\project\\KiCad-PCBpy"),
+            "bf1b269c6c26e5d770816f8aba8283f1"
+        );
+        assert_eq!(
+            ext_workspace_hash("E:\\project\\qinglong\\MyTask\\tencentMaps"),
+            "d50a3abdf02c3ffeac4d1fab8bba5b15"
+        );
+        assert_eq!(
+            ext_workspace_hash("E:/project/qinglong/MyTask/tencentMaps"),
+            "d50a3abdf02c3ffeac4d1fab8bba5b15"
+        );
+    }
+
+    #[test]
+    fn migrate_ext_uppercase_drive_lands_in_extension_hash_dir_and_drops_old_index() {
+        let fx = ExtFixture::new("migrate-upper-drive");
+        let conv = fx.conv_a;
+        let key = fx.key(conv);
+        let new_ws = "E:\\project\\KiCad-PCBpy";
+
+        let r = migrate_workspace_with_env(&fx.env, "vscode-ext", &key, new_ws).unwrap();
+        assert_eq!(r["changed"], true);
+
+        // 1) 正文目录必须落在扩展按 fsPath 算出来的哈希目录（小写盘符）
+        let hash = "bf1b269c6c26e5d770816f8aba8283f1";
+        let new_dir = fx.seg_dir().join(fx.ns).join("history").join(hash);
+        assert!(new_dir.join(conv).join("messages").join("m1.json").is_file());
+
+        // 2) 旧索引里这条会话必须被移除（之前会原样写回，导致列表出现旧、新两条）
+        let old_idx = read_json(&fx.ws_dir().join("index.json")).unwrap();
+        assert!(old_idx["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["id"] != conv));
+
+        // 3) 列表里只出现一次，且工作区是新路径
+        let list = fx.list();
+        let hits: Vec<&Value> = list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["convId"] == conv)
+            .collect();
+        assert_eq!(hits.len(), 1, "同一条会话不应在列表里重复出现: {list}");
+        assert_eq!(hits[0]["workspace"], new_ws);
+    }
+
+    #[test]
+    fn migrate_ext_cleans_stale_duplicate_index_in_other_ws_dir() {
+        let fx = ExtFixture::new("migrate-stale-dup");
+        let conv = fx.conv_a;
+        let key = fx.key(conv);
+        // 造一份「历史残留」：另一个哈希目录的索引里也登记了同一条会话，但没有正文目录
+        let stale_ws = fx.seg_dir().join(fx.ns).join("history").join("stalehash0001");
+        std::fs::create_dir_all(&stale_ws).unwrap();
+        std::fs::write(
+            stale_ws.join("index.json"),
+            serde_json::to_string(&json!({
+                "conversations": [{ "id": conv, "name": "旧残留" }],
+                "current": conv,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 去重：列表里同一条会话只应出现一次（优先保留正文目录存在的那份）
+        let before = fx.list();
+        let hits = before["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["convId"] == conv)
+            .count();
+        assert_eq!(hits, 1, "列表应按 convId 去重: {before}");
+
+        // 迁移后残留条目被清掉
+        let new_ws = "E:\\project\\fresh";
+        let r = migrate_workspace_with_env(&fx.env, "vscode-ext", &key, new_ws).unwrap();
+        assert_eq!(r["changed"], true);
+        let stale_idx = read_json(&stale_ws.join("index.json")).unwrap();
+        assert!(
+            stale_idx["conversations"].as_array().unwrap().is_empty(),
+            "其它哈希目录里残留的同一条索引应被清理: {stale_idx}"
+        );
+    }
+
+    #[test]
+    fn migrate_ext_repairs_session_stuck_in_wrong_hash_dir() {
+        // 旧版本哈希没把盘符转小写：会话被搬进了「大写盘符」算出来的哈希目录（扩展永远不读）。
+        // 用户再迁移到同一个路径时，不能因为「工作区没变化」被提前返回挡掉，必须把目录搬到正确哈希。
+        let fx = ExtFixture::new("migrate-wrong-hash");
+        let conv = fx.conv_a;
+        let new_ws = "E:\\project\\KiCad-PCBpy";
+        let wrong_hash = crate::md5::md5_hex(b"E:\\project\\KiCad-PCBpy");
+        let right_hash = "bf1b269c6c26e5d770816f8aba8283f1";
+        assert_ne!(wrong_hash, right_hash);
+
+        let wrong_dir = fx.seg_dir().join(fx.ns).join("history").join(&wrong_hash);
+        std::fs::create_dir_all(&wrong_dir).unwrap();
+        std::fs::rename(fx.ws_dir().join(conv), wrong_dir.join(conv)).unwrap();
+        std::fs::write(
+            wrong_dir.join("index.json"),
+            serde_json::to_string(&json!({
+                "conversations": [{ "id": conv, "name": "已迁移" }],
+                "current": conv,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let conn = Connection::open(fx.db_path()).unwrap();
+        conn.execute(
+            "UPDATE conversations SET workspace = ?1 WHERE id = ?2",
+            params![new_ws, conv],
+        )
+        .unwrap();
+        drop(conn);
+        // 提示也已是新路径（模拟旧版本迁移已经改过提示、只是目录落错了哈希）
+        let msg_path = wrong_dir.join(conv).join("messages").join("m1.json");
+        let raw = std::fs::read_to_string(&msg_path).unwrap();
+        std::fs::write(&msg_path, raw.replace("e:/project/demo", new_ws)).unwrap();
+
+        let wrong_key = format!("vscode-ext|{}|{}|{}|{}", fx.uid, fx.ns, wrong_hash, conv);
+        let r = migrate_workspace_with_env(&fx.env, "vscode-ext", &wrong_key, new_ws).unwrap();
+        assert_eq!(r["changed"], true, "工作区没变但目录不在正确哈希目录时仍应搬移: {r}");
+
+        let right_dir = fx.seg_dir().join(fx.ns).join("history").join(right_hash);
+        assert!(right_dir.join(conv).join("messages").join("m1.json").is_file());
+        assert!(!wrong_dir.join(conv).exists());
+        let idx = read_json(&wrong_dir.join("index.json")).unwrap();
+        assert!(idx["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["id"] != conv));
     }
 }

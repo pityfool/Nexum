@@ -427,6 +427,17 @@ export interface ToolSpaceItem {
   updatedAt: number;
 }
 
+/** 空间级 CRUD 操作（删除 / 恢复 / 彻底删除）对归属会话的级联结果（见 docs/SPACE_CRUD.md）。 */
+export interface ToolSpaceCascade {
+  action: "delete" | "restore" | "purge";
+  /** 实际被移入回收站 / 从回收站恢复 / 彻底删除的会话数。 */
+  sessions: number;
+  /** 未能处理的会话或问题明细（为空表示全部成功）。 */
+  failed: string[];
+  /** 操作前备份的空间状态文件路径（彻底删除时返回）。 */
+  backup: string | null;
+}
+
 export interface ToolSpaceListPayload {
   platformId: string;
   spaces: ToolSpaceItem[];
@@ -438,6 +449,8 @@ export interface ToolSpaceListPayload {
     manual: number;
     sessions: number;
   };
+  /** 仅删除 / 恢复 / 彻底删除空间的返回带此字段。 */
+  cascade?: ToolSpaceCascade;
 }
 
 export interface ToolSpaceProbe {
@@ -452,6 +465,8 @@ export interface ToolSpaceMergeReport {
   ok: boolean;
   mergedGroups: number;
   mergedSpaces: number;
+  /** 因目录并入保留空间而自动改归保留空间的会话数。 */
+  movedSessions: number;
   backup: string | null;
 }
 
@@ -1034,10 +1049,10 @@ export const api = {
       folders: patch.folders ?? null,
       pinned: patch.pinned ?? null,
     }),
-  /** 软删除空间（restore=true 时从回收站恢复）。 */
+  /** 软删除空间（连带把空间目录下的活跃会话移入回收站；restore=true 恢复空间及这批会话）。 */
   toolSpaceDelete: (platform: string, spaceId: string, restore = false) =>
     invoke<ToolSpaceListPayload>("tool_space_delete", { platform, spaceId, restore }),
-  /** 彻底删除空间（先备份状态文件）。 */
+  /** 彻底删除空间（先备份空间状态文件，再彻底删除空间下全部归属会话，全部成功后移除空间定义）。 */
   toolSpacePurge: (platform: string, spaceId: string) =>
     invoke<ToolSpaceListPayload>("tool_space_purge", { platform, spaceId }),
   /** 合并同名且目录重叠的空间。 */

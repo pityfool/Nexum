@@ -153,6 +153,19 @@ Nexum 就是为这些场景做的一个桌面小工具：
 - 检测到同名且重复的空间时，页面顶部会出现提示，点「**一键合并**」：会话和目录并入保留的那个，多余的空壳移入回收站。
 - 删除空间也只是移入回收站，里面的会话会变成「未分组」，不会被删掉。
 
+### 工具 / AI Agent 平台的空间管理
+
+CodeBuddy IDE / CLI、VS Code CodeBuddy 插件，以及 Claude Code、Codex 等 16 个会话来源没有原生空间，
+Nexum 按**会话所在的工作目录**维护空间（定义存于 `~/.nexum/tool-spaces.json`）：
+
+- **空间 = 名称 + 一组工作目录**，目录下的会话自动归入；没绑定到任何空间的目录实时聚合为只读的「自动」分组。
+- **删除 / 恢复 / 彻底删除 / 合并都作用于空间下的全部归属会话**（与 WorkBuddy 空间语义一致）：
+  - 删除空间：空间与其目录下的活跃会话一并移入回收站；恢复空间时这批会话一并恢复（删除空间前就已单独删掉的会话不会复活）。
+  - 彻底删除空间：先备份空间状态文件，再彻底删除该空间目录下的全部归属会话（含回收站里的）；有会话未删干净时空间定义会保留，方便重试。
+  - 合并同名且目录重叠的空间：目录并入保留空间，冗余空间进回收站，其会话随目录自动归入保留空间。
+  - 新建 / 编辑空间只改空间定义，不改会话数据。
+- 完整约定见 [docs/SPACE_CRUD.md](./docs/SPACE_CRUD.md)（仓库开发约定见 [AGENTS.md](./AGENTS.md)）。
+
 ### 任务管理
 
 - 任务分组用来把一批相关的会话归到一起。
@@ -247,7 +260,7 @@ cd src-tauri && cargo test
 在 Windows 上产出 `nsis`/`msi`；macOS 上产出 `.dmg`；Linux 上产出 `.AppImage`/`.deb`。
 正式发布由 GitHub Actions 多平台矩阵在各自原生 runner 上构建（见 `.github/workflows/release.yml`）。
 
-多平台适配说明见 [docs/PLATFORMS.md](./docs/PLATFORMS.md)，更新记录见 [CHANGELOG.md](./CHANGELOG.md)。
+多平台适配说明见 [docs/PLATFORMS.md](./docs/PLATFORMS.md)，空间级 CRUD 约定见 [docs/SPACE_CRUD.md](./docs/SPACE_CRUD.md)，开发约定见 [AGENTS.md](./AGENTS.md)，更新记录见 [CHANGELOG.md](./CHANGELOG.md)。
 
 </details>
 

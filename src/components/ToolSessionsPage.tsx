@@ -703,7 +703,9 @@ function WorkspaceMigrateDialog({
 
   const next = target.trim();
   const sameAsCurrent = next !== "" && next.toLowerCase() === current.trim().toLowerCase();
-  const changed = next !== "" && !sameAsCurrent;
+  // 即使目标与当前工作目录相同也允许执行：之前迁移可能只改了记录、正文目录还留在错误的哈希目录里，
+  // 后端会检测目录位置并把它搬到正确位置（真没变化时返回「无需迁移」）。
+  const canRun = next !== "";
 
   // 目标路径变化时防抖探测（是否存在 / 是否为目录 / 是否绝对路径）。
   useEffect(() => {
@@ -835,7 +837,7 @@ function WorkspaceMigrateDialog({
           <Button variant="soft" onClick={onClose} disabled={busy}>
             取消
           </Button>
-          <Button onClick={() => void run()} disabled={busy || !changed}>
+          <Button onClick={() => void run()} disabled={busy || !canRun}>
             {busy ? <Spinner size={14} /> : null}
             {busy ? "迁移中…" : "开始迁移"}
           </Button>
@@ -876,7 +878,7 @@ function WorkspaceMigrateDialog({
         {next ? (
           <div className="text-[11.5px]" style={{ color: "var(--muted)" }}>
             {sameAsCurrent ? (
-              "与当前工作目录相同，无需迁移"
+              "与当前工作目录相同；若之前迁移没生效（正文目录不在正确位置），仍可点「开始迁移」修复"
             ) : probe ? (
               !probe.absolute ? (
                 <span style={{ color: "var(--danger, #c44)" }}>请填写绝对路径</span>
