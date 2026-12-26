@@ -269,7 +269,7 @@ export function AccountsPanel({
               return (
                 <div
                   key={a.uid}
-                  className="flex items-center gap-3 rounded-2xl border px-3.5 py-3 transition-all"
+                  className="flex items-center gap-3 rounded-xl border px-3 py-2 transition-all"
                   style={{
                     borderColor: a.isCurrent ? "var(--brand-border)" : "var(--border)",
                     background: a.isCurrent ? "var(--brand-soft)" : "var(--panel-2)",
@@ -277,14 +277,14 @@ export function AccountsPanel({
                 >
                   <button
                     type="button"
-                    className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                    className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
                     onClick={() => setDetailUid(a.uid)}
                     title="查看账号详情"
                   >
-                    <Avatar label={a.name} src={a.avatarUrl} size={38} active={a.isCurrent} />
+                    <Avatar label={a.name} src={a.avatarUrl} size={34} active={a.isCurrent} />
                     <span className="min-w-0 flex-1">
                       <span className="flex flex-wrap items-center gap-1.5">
-                        <span className="truncate text-[13.5px] font-medium">{a.name}</span>
+                        <span className="truncate text-[13px] font-medium">{a.name}</span>
                         <Badge tone={a.variant === "cn" ? "neutral" : "accent"}>
                           {a.variant === "cn" ? "国内版" : "国际版"}
                         </Badge>
@@ -296,7 +296,7 @@ export function AccountsPanel({
                         {!a.hasToken ? <Badge tone="warn">仅迁移</Badge> : null}
                       </span>
                       <span
-                        className="mt-1 flex items-center gap-1.5 truncate text-[11.5px]"
+                        className="mt-0.5 flex items-center gap-1.5 truncate text-[11px]"
                         style={{ color: "var(--muted)" }}
                       >
                         <span className="truncate">{subtitle}</span>

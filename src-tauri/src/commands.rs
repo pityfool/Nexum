@@ -505,6 +505,22 @@ pub async fn tool_sessions_restore(source: String, ids: Vec<String>) -> Result<V
     run_blocking(move || crate::tool_sessions::restore(&source, &ids)).await
 }
 
+/// 迁移会话的工作目录（真写平台原始数据：搬正文目录、改索引、改写数据库工作区列）。
+#[tauri::command]
+pub async fn tool_session_migrate_workspace(
+    source: String,
+    id: String,
+    workspace: String,
+) -> Result<Value, String> {
+    run_blocking(move || crate::tool_sessions::migrate_workspace(&source, &id, &workspace)).await
+}
+
+/// 迁移前探测目标工作目录是否合法（存在、是目录、绝对路径）。
+#[tauri::command]
+pub fn tool_session_probe_workspace(path: String) -> Value {
+    crate::tool_sessions::probe_workspace(&path)
+}
+
 // ---------------------------------------------------------------------------
 // 通用 AI 工具会话资产：Claude Code / Codex / Gemini CLI / Copilot CLI / Qoder CLI
 // ---------------------------------------------------------------------------
@@ -595,6 +611,67 @@ pub async fn agent_account_recapture(tool: String, id: String) -> Result<Value, 
 #[tauri::command]
 pub async fn agent_account_remove(tool: String, id: String) -> Result<Value, String> {
     run_blocking(move || crate::tool_accounts::remove(&tool, &id)).await
+}
+
+// ---------------------------------------------------------------------------
+// 工具 / AI Agent 平台空间管理（工作空间 = 一组工作目录）
+// ---------------------------------------------------------------------------
+
+/// 列出某平台的空间（含实时聚合的「未归入目录」虚拟分组与回收站）。
+#[tauri::command]
+pub async fn tool_spaces_list(platform: String) -> Result<Value, String> {
+    run_blocking(move || crate::tool_spaces::list(&platform)).await
+}
+
+/// 新建空间（可含 0..n 个工作目录）。
+#[tauri::command]
+pub async fn tool_space_create(
+    platform: String,
+    name: String,
+    folders: Vec<String>,
+) -> Result<Value, String> {
+    run_blocking(move || crate::tool_spaces::create(&platform, &name, folders)).await
+}
+
+/// 修改空间（重命名 / 调整目录 / 置顶）。
+#[tauri::command]
+pub async fn tool_space_update(
+    platform: String,
+    space_id: String,
+    name: Option<String>,
+    folders: Option<Vec<String>>,
+    pinned: Option<bool>,
+) -> Result<Value, String> {
+    run_blocking(move || crate::tool_spaces::update(&platform, &space_id, name, folders, pinned)).await
+}
+
+/// 软删除空间（`restore = true` 时恢复）。
+#[tauri::command]
+pub async fn tool_space_delete(
+    platform: String,
+    space_id: String,
+    restore: Option<bool>,
+) -> Result<Value, String> {
+    let restore = restore.unwrap_or(false);
+    run_blocking(move || crate::tool_spaces::delete(&platform, &space_id, restore)).await
+}
+
+/// 彻底删除空间（先备份状态文件）。
+#[tauri::command]
+pub async fn tool_space_purge(platform: String, space_id: String) -> Result<Value, String> {
+    run_blocking(move || crate::tool_spaces::purge(&platform, &space_id)).await
+}
+
+/// 合并同名且目录重叠的空间。
+#[tauri::command]
+pub async fn tool_spaces_merge_duplicates(platform: String) -> Result<Value, String> {
+    run_blocking(move || crate::tool_spaces::merge_duplicates(&platform)).await
+}
+
+/// 探测目录是否存在 / 是否为空（添加目录时校验）。
+#[tauri::command]
+pub fn tool_space_probe(path: String) -> Value {
+    crate::tool_spaces::probe_dir(&path)
 }
 
 #[allow(dead_code)]

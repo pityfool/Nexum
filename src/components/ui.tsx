@@ -69,7 +69,7 @@ export function Card({
 }) {
   return (
     <div
-      className={cn("rounded-2xl border p-5", className)}
+      className={cn("rounded-xl border p-4", className)}
       style={{ background: "var(--panel)", borderColor: "var(--border)", boxShadow: "var(--shadow)", ...style }}
     >
       {children}
@@ -98,7 +98,7 @@ export function Button({
 }) {
   const base =
     "inline-flex items-center justify-center gap-1.5 rounded-lg font-medium transition-all disabled:cursor-not-allowed";
-  const sizeCls = size === "sm" ? "px-2.5 py-1.5 text-[12px]" : "px-3.5 py-2 text-[13px]";
+  const sizeCls = size === "sm" ? "px-2 py-1 text-[11.5px]" : "px-3 py-1.5 text-[12.5px]";
   const style: React.CSSProperties = disabled
     ? {
         background: "var(--panel-2)",

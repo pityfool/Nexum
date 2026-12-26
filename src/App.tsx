@@ -18,8 +18,10 @@ import { SpacesPage } from "@/components/SpacesPage";
 import { TasksPage } from "@/components/TasksPage";
 import { ToolPlatformPanel } from "@/components/ToolPlatformPanel";
 import { ToolSessionsPage } from "@/components/ToolSessionsPage";
+import { ToolSpacesPage } from "@/components/ToolSpacesPage";
 import { UpdatesPage } from "@/components/UpdatesPage";
 import { prefetchToolStatuses } from "@/lib/toolStatus";
+import { isAgentToolPlatform as isAgentPlatformId } from "@/lib/platformSource";
 import { Badge, Notice } from "@/components/ui";
 import { LogoMark, PlatformGlyph } from "@/components/brand";
 import {
@@ -38,6 +40,7 @@ type Page =
   | "cross"
   | "sessions"
   | "tool-sessions"
+  | "tool-spaces"
   | "spaces"
   | "tasks"
   | "overview"
@@ -48,24 +51,7 @@ type Page =
 const TOOL_PLATFORM_IDS = ["codebuddy-ide", "codebuddy-cli", "vscode-codebuddy"];
 
 /** 仅提供「会话管理」的 AI 工具应用（与 cc-switch 已支持平台对齐的 16 个会话来源）。 */
-const AGENT_TOOL_PLATFORM_IDS = [
-  "claude-code",
-  "codex",
-  "gemini-cli",
-  "copilot-cli",
-  "qoder-cli",
-  "opencode",
-  "openclaw",
-  "hermes",
-  "pi",
-  "omp",
-  "mcode",
-  "kimi",
-  "dsh",
-  "agy",
-  "grokbuild",
-  "zcode",
-];
+// 列表与判定逻辑统一放在 @/lib/platformSource，避免与空间管理页各写一份导致不一致。
 
 const PAGE_META: Record<Page, { title: string; desc: string }> = {
   accounts: { title: "账号管理", desc: "管理你的账号：OAuth 扫码添加、导入导出，或一键切换登录" },
@@ -74,6 +60,10 @@ const PAGE_META: Record<Page, { title: string; desc: string }> = {
   "tool-sessions": {
     title: "会话管理",
     desc: "管理该应用保存在本机的会话：查看正文、重命名、置顶、移入回收站、恢复与彻底删除",
+  },
+  "tool-spaces": {
+    title: "空间管理",
+    desc: "按会话所在工作目录把会话归到一起：新建空间、绑定目录、置顶、合并同名与回收站",
   },
   spaces: { title: "空间管理", desc: "管理空间分组与目录，合并同名重复空间，删除进入回收站" },
   tasks: { title: "任务管理", desc: "用任务分组把一组会话归到一起，随时增删成员" },
@@ -160,7 +150,7 @@ export default function App() {
 
   const active = useMemo(() => platforms.find((p) => p.id === activeId) || null, [platforms, activeId]);
   const isToolPlatform = !!active && TOOL_PLATFORM_IDS.includes(active.id);
-  const isAgentToolPlatform = !!active && AGENT_TOOL_PLATFORM_IDS.includes(active.id);
+  const isAgentToolPlatform = !!active && isAgentPlatformId(active.id);
 
   function selectPlatform(p: PlatformInfo) {
     setActiveId(p.id);
@@ -178,26 +168,30 @@ export default function App() {
         ? { title: "账号管理", desc: `${active.name} · 捕获本机登录 / 配置并一键切换，切换前自动备份` }
         : isAgentToolPlatform && page === "tool-sessions" && active
           ? { title: "会话管理", desc: `${active.name} · 查看正文、重命名、置顶、移入回收站与彻底删除` }
-          : PAGE_META[page];
+          : isAgentToolPlatform && page === "tool-spaces" && active
+            ? { title: "空间管理", desc: `${active.name} · 按工作目录把会话归入空间，新建 / 绑定目录 / 置顶 / 合并 / 回收站` }
+            : page === "tool-spaces" && active
+              ? { title: "空间管理", desc: `${active.name} · 按工作目录把会话归入空间，新建 / 绑定目录 / 置顶 / 合并 / 回收站` }
+              : PAGE_META[page];
   const showStatus = page === "accounts" && activeId === "workbuddy";
 
   return (
     <div className="flex h-full w-full">
       {/* ================= 一级侧栏：应用（平台）切换 ================= */}
       <aside
-        className="relative z-10 flex w-[92px] shrink-0 flex-col items-center gap-1 overflow-y-auto border-r px-2 pb-4 pt-5"
+        className="relative z-10 flex w-[74px] shrink-0 flex-col items-center gap-0.5 overflow-y-auto border-r px-1.5 pb-3 pt-3.5"
         style={{ background: "var(--panel-2)", borderColor: "var(--border)" }}
       >
-        <div className="mb-4" title="Nexum · AI Agent Control">
-          <LogoMark size={30} />
+        <div className="mb-2.5" title="Nexum · AI Agent Control">
+          <LogoMark size={26} />
         </div>
         <div
-          className="mb-1.5 text-[9px] font-medium uppercase tracking-[0.18em]"
+          className="mb-1 text-[8.5px] font-medium uppercase tracking-[0.16em]"
           style={{ color: "var(--muted)" }}
         >
           应用
         </div>
-        <nav className="flex w-full flex-col items-center gap-1.5">
+        <nav className="flex w-full flex-col items-center gap-0.5">
           {platforms.map((p) => {
             const on = p.id === activeId;
             return (
@@ -206,16 +200,16 @@ export default function App() {
                 type="button"
                 onClick={() => selectPlatform(p)}
                 title={p.name + (p.supported ? "" : "（规划中）")}
-                className="flex w-full flex-col items-center gap-1 rounded-2xl px-1 py-2 transition-all"
+                className="flex w-full flex-col items-center gap-0.5 rounded-lg px-0.5 py-1 transition-all"
                 style={{
                   background: on ? "var(--panel)" : "transparent",
                   border: `1px solid ${on ? "var(--brand-border)" : "transparent"}`,
                   boxShadow: on ? "var(--shadow-sm)" : "none",
                 }}
               >
-                <PlatformGlyph id={p.id} name={p.name} size={32} active={on} />
+                <PlatformGlyph id={p.id} name={p.name} size={24} active={on} />
                 <span
-                  className="w-full text-center text-[10px] leading-[1.15]"
+                  className="line-clamp-2 w-full text-center text-[8.5px] leading-[1.1]"
                   style={{ color: on ? "var(--text)" : "var(--muted)", fontWeight: on ? 600 : 400 }}
                 >
                   {p.name}
@@ -228,35 +222,35 @@ export default function App() {
 
       {/* ================= 二级侧栏：当前应用的导航 ================= */}
       <aside
-        className="relative flex w-[212px] shrink-0 flex-col border-r"
+        className="relative flex w-[196px] shrink-0 flex-col border-r"
         style={{ background: "var(--panel)", borderColor: "var(--border)" }}
       >
-        <div className="pointer-events-none absolute inset-x-0 top-0 h-32 brand-grid opacity-40" />
+        <div className="pointer-events-none absolute inset-x-0 top-0 h-24 brand-grid opacity-40" />
         {/* 当前应用 */}
-        <div className="relative flex items-center gap-2.5 px-4 pb-4 pt-5">
+        <div className="relative flex items-center gap-2 px-3 pb-3 pt-4">
           {active ? (
-            <PlatformGlyph id={active.id} name={active.name} size={36} active />
+            <PlatformGlyph id={active.id} name={active.name} size={30} active />
           ) : (
-            <LogoMark size={32} />
+            <LogoMark size={28} />
           )}
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
-              <span className="truncate text-[14px] font-semibold">{active ? active.name : "Nexum"}</span>
+              <span className="truncate text-[13px] font-semibold">{active ? active.name : "Nexum"}</span>
               {active && !active.supported ? <Badge tone="warn">规划</Badge> : null}
             </div>
-            <div className="mt-0.5 truncate text-[11px]" style={{ color: "var(--muted)" }}>
+            <div className="mt-0.5 truncate text-[10.5px]" style={{ color: "var(--muted)" }}>
               {active ? active.tagline : "多智能体管理面板"}
             </div>
           </div>
         </div>
 
-        <div className="mx-4 h-px" style={{ background: "var(--border)" }} />
+        <div className="mx-3 h-px" style={{ background: "var(--border)" }} />
 
-        <nav className="flex flex-1 flex-col gap-5 overflow-y-auto px-3 py-4">
+        <nav className="flex flex-1 flex-col gap-3 overflow-y-auto px-2 py-3">
           {/* 平台功能 */}
-          <div className="flex flex-col gap-1">
+          <div className="flex flex-col gap-0.5">
             <div
-              className="px-2.5 pb-1 text-[10px] font-medium uppercase tracking-[0.14em]"
+              className="px-2 pb-1 text-[9px] font-medium uppercase tracking-[0.12em]"
               style={{ color: "var(--muted)" }}
             >
               {active ? active.name : "平台"}
@@ -265,25 +259,25 @@ export default function App() {
               active.id === "workbuddy" ? (
                 <>
                   <NavItem
-                    icon={<UsersIcon size={17} />}
+                    icon={<UsersIcon size={15} />}
                     label="账号管理"
                     active={page === "accounts"}
                     onClick={() => setPage("accounts")}
                   />
                   <NavItem
-                    icon={<ChatIcon size={17} />}
+                    icon={<ChatIcon size={15} />}
                     label="会话管理"
                     active={page === "sessions"}
                     onClick={() => setPage("sessions")}
                   />
                   <NavItem
-                    icon={<FolderIcon size={17} />}
+                    icon={<FolderIcon size={15} />}
                     label="空间管理"
                     active={page === "spaces"}
                     onClick={() => setPage("spaces")}
                   />
                   <NavItem
-                    icon={<ChecklistIcon size={17} />}
+                    icon={<ChecklistIcon size={15} />}
                     label="任务管理"
                     active={page === "tasks"}
                     onClick={() => setPage("tasks")}
@@ -293,7 +287,7 @@ export default function App() {
                 <>
                   {active.accounts ? (
                     <NavItem
-                      icon={<UsersIcon size={17} />}
+                      icon={<UsersIcon size={15} />}
                       label="账号管理"
                       active={page === "accounts"}
                       onClick={() => setPage("accounts")}
@@ -301,17 +295,25 @@ export default function App() {
                   ) : null}
                   {active.sessions ? (
                     <NavItem
-                      icon={<ChatIcon size={17} />}
+                      icon={<ChatIcon size={15} />}
                       label="会话管理"
                       active={page === "tool-sessions"}
                       onClick={() => setPage("tool-sessions")}
+                    />
+                  ) : null}
+                  {active.sessions ? (
+                    <NavItem
+                      icon={<FolderIcon size={15} />}
+                      label="空间管理"
+                      active={page === "tool-spaces"}
+                      onClick={() => setPage("tool-spaces")}
                     />
                   ) : null}
                 </>
               )
             ) : (
               <NavItem
-                icon={<SparklesIcon size={17} />}
+                icon={<SparklesIcon size={15} />}
                 label="平台介绍"
                 active={page === "overview"}
                 onClick={() => setPage("overview")}
@@ -320,27 +322,27 @@ export default function App() {
           </div>
 
           {/* 全局功能 */}
-          <div className="flex flex-col gap-1">
+          <div className="flex flex-col gap-0.5">
             <div
-              className="px-2.5 pb-1 text-[10px] font-medium uppercase tracking-[0.14em]"
+              className="px-2 pb-1 text-[9px] font-medium uppercase tracking-[0.12em]"
               style={{ color: "var(--muted)" }}
             >
               应用
             </div>
             <NavItem
-              icon={<SwapIcon size={17} />}
+              icon={<SwapIcon size={15} />}
               label="跨平台迁移"
               active={page === "cross"}
               onClick={() => setPage("cross")}
             />
             <NavItem
-              icon={<SettingsIcon size={17} />}
+              icon={<SettingsIcon size={15} />}
               label="设置"
               active={page === "settings"}
               onClick={() => setPage("settings")}
             />
             <NavItem
-              icon={<DownloadIcon size={17} />}
+              icon={<DownloadIcon size={15} />}
               label="应用更新"
               active={page === "updates"}
               onClick={() => setPage("updates")}
@@ -350,20 +352,20 @@ export default function App() {
         </nav>
 
         {/* 底部版本信息 */}
-        <div className="p-3">
+        <div className="p-2.5">
           <button
             type="button"
             onClick={() => setPage("updates")}
-            className="flex w-full items-center gap-2 rounded-xl border px-2.5 py-2.5 text-left transition-all hover:shadow-sm"
+            className="flex w-full items-center gap-2 rounded-lg border px-2 py-1.5 text-left transition-all hover:shadow-sm"
             style={{ borderColor: "var(--border)", background: "var(--panel-2)" }}
             title="查看应用更新"
           >
-            <LogoMark size={16} />
+            <LogoMark size={15} />
             <span className="min-w-0 flex-1">
-              <span className="block truncate text-[11.5px] font-semibold">
+              <span className="block truncate text-[11px] font-semibold">
                 Nexum {settings ? `v${settings.appVersion}` : ""}
               </span>
-              <span className="block truncate text-[10px]" style={{ color: "var(--muted)" }}>
+              <span className="block truncate text-[9.5px]" style={{ color: "var(--muted)" }}>
                 {updateReady
                   ? `发现新版本 v${update?.latest}`
                   : checkingUpdate
@@ -383,10 +385,10 @@ export default function App() {
 
       {/* ================= 主内容区 ================= */}
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <header className="flex items-center justify-between gap-4 px-7 pb-4 pt-5">
+        <header className="flex items-center justify-between gap-4 px-6 pb-3 pt-4">
           <div className="min-w-0">
-            <h1 className="truncate text-[19px] font-semibold tracking-tight">{meta.title}</h1>
-            <p className="mt-0.5 truncate text-[12.5px]" style={{ color: "var(--muted)" }}>
+            <h1 className="truncate text-[17px] font-semibold tracking-tight">{meta.title}</h1>
+            <p className="mt-0.5 truncate text-[12px]" style={{ color: "var(--muted)" }}>
               {page === "overview" && active ? active.tagline : meta.desc}
             </p>
           </div>
@@ -404,8 +406,8 @@ export default function App() {
           </div>
         </header>
 
-        <div className="flex-1 overflow-auto px-7 pb-7">
-          <div className="mx-auto flex w-full max-w-[860px] flex-col gap-4">
+        <div className="flex-1 overflow-auto px-6 pb-6">
+          <div className="mx-auto flex w-full max-w-[880px] flex-col gap-3.5">
             {error ? <Notice tone="danger">{error}</Notice> : null}
 
             {page === "accounts" && active?.supported && isToolPlatform ? (
@@ -432,6 +434,14 @@ export default function App() {
 
             {page === "tool-sessions" && isAgentToolPlatform && active ? (
               <AgentSessionsPage key={active.id} platformId={active.id} />
+            ) : null}
+
+            {page === "tool-spaces" && isToolPlatform && active ? (
+              <ToolSpacesPage key={active.id} platformId={active.id} platformName={active.name} />
+            ) : null}
+
+            {page === "tool-spaces" && isAgentToolPlatform && active ? (
+              <ToolSpacesPage key={active.id} platformId={active.id} platformName={active.name} />
             ) : null}
 
             {page === "spaces" && active?.supported && payload ? (
@@ -498,7 +508,7 @@ function NavItem({
     <button
       type="button"
       onClick={onClick}
-      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition-all hover:bg-[var(--panel-2)]"
+      className="flex w-full items-center gap-2 rounded-lg px-2 py-[5px] text-left text-[12px] transition-all hover:bg-[var(--panel-2)]"
       style={
         active
           ? { background: "var(--brand-soft)", color: "var(--accent)", border: "1px solid var(--brand-border)" }

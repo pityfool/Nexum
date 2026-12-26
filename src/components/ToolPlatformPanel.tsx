@@ -213,7 +213,7 @@ export function ToolPlatformPanel({
       <Card>
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
-            <div className="text-[13.5px] font-semibold">工具状态</div>
+            <div className="text-[13px] font-semibold">工具状态</div>
             <p className="mt-1 text-[12px] leading-relaxed" style={{ color: "var(--muted)" }}>
               {TOOL_DESC[platformId] ?? ""}
             </p>
@@ -361,7 +361,7 @@ export function ToolPlatformPanel({
       <Card>
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
-            <div className="text-[13.5px] font-semibold">从账号库切换</div>
+            <div className="text-[13px] font-semibold">从账号库切换</div>
             <p className="mt-1 text-[12px] leading-relaxed" style={{ color: "var(--muted)" }}>
               仅支持保存了明文 token 的账号；使用加密信封（$wbEncrypted）的账号需要重新扫码登录后才能用于此工具。
             </p>
@@ -398,7 +398,7 @@ export function ToolPlatformPanel({
               return (
                 <div
                   key={a.uid}
-                  className="flex items-center gap-3 rounded-xl border px-3 py-2.5"
+                  className="flex items-center gap-2.5 rounded-xl border px-3 py-2"
                   style={{ borderColor: "var(--border)", background: "var(--panel-2)" }}
                 >
                   <Avatar label={a.name} src={a.avatarUrl} size={34} active={current} />

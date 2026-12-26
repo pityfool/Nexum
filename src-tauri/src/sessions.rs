@@ -795,6 +795,43 @@ pub(crate) fn paginate_transcript(
     (page, total, has_more, next_cursor)
 }
 
+/// 用户提问索引：从全量消息里截取所有 `role == "user"` 的提问（seq 为在全文中的顺序号）。
+/// 供「历史提问 / 快速跳转」导航使用。`summary` 为去掉换行后截断的摘要，`text` 为完整原文（可能较大）。
+pub(crate) fn question_index(all: &[Value]) -> Vec<Value> {
+    all.iter()
+        .enumerate()
+        .filter_map(|(i, msg)| {
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+            if role != "user" {
+                return None;
+            }
+            let text = msg.get("text").and_then(Value::as_str).unwrap_or("").trim();
+            if text.is_empty() {
+                return None;
+            }
+            let ts = msg.get("timestamp").and_then(Value::as_i64).filter(|t| *t > 0);
+            Some(json!({
+                "seq": i,
+                "summary": question_summary(text),
+                "text": text,
+                "timestamp": ts,
+            }))
+        })
+        .collect()
+}
+
+/// 生成提问摘要：压缩空白，超长截断到约 60 个字符（按字符而非字节，避免截断多字节）。
+pub(crate) fn question_summary(text: &str) -> String {
+    let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX: usize = 60;
+    if single.chars().count() <= MAX {
+        return single;
+    }
+    let mut out: String = single.chars().take(MAX).collect();
+    out.push('…');
+    out
+}
+
 /// 去掉成对标签块（如 `<system-reminder ...>...</system-reminder>`）及其中的内容。
 pub(crate) fn strip_blocks(text: &str, open: &str, close: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -912,12 +949,15 @@ fn transcript_payload(
     before: Option<usize>,
     limit: Option<usize>,
 ) -> Value {
+    // 仅在首屏（before 为空）附带历史提问索引，翻页时不必重复计算。
+    let questions = if before.is_none() { question_index(&all) } else { Vec::new() };
     let (messages, total, has_more, next_cursor) = paginate_transcript(all, before, limit);
     json!({
         "variant": variant.as_str(),
         "sessionId": session_id,
         "found": found,
         "messages": messages,
+        "questions": questions,
         "count": messages.len(),
         "totalMessages": total,
         "hasMore": has_more,
@@ -1298,6 +1338,28 @@ mod tests {
         // limit 超上限时收敛到最大页大小
         let (page, _, _, _) = paginate_transcript(many, None, Some(9999));
         assert_eq!(page.len(), TRANSCRIPT_MAX_PAGE_SIZE);
+    }
+
+    #[test]
+    fn question_index_lists_user_turns_with_summary() {
+        let msgs = vec![
+            json!({ "role": "user", "text": "第一个提问\n带换行", "timestamp": 1 }),
+            json!({ "role": "assistant", "text": "回答", "timestamp": 2 }),
+            json!({ "role": "user", "text": "   ", "timestamp": 3 }),
+            json!({ "role": "user", "text": "第二个提问", "timestamp": 4 }),
+        ];
+        let idx = question_index(&msgs);
+        assert_eq!(idx.len(), 2, "只收非空用户提问");
+        assert_eq!(idx[0]["seq"], 0);
+        assert_eq!(idx[0]["summary"], "第一个提问 带换行");
+        assert_eq!(idx[0]["text"], "第一个提问\n带换行");
+        assert_eq!(idx[1]["seq"], 3);
+
+        // 摘要截断到约 60 字符并追加省略号
+        let long = "问".repeat(120);
+        let s = question_summary(&long);
+        assert!(s.chars().count() <= 61);
+        assert!(s.ends_with('…'));
     }
 
     #[test]

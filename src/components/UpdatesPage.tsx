@@ -64,19 +64,19 @@ export function UpdatesPage({
     : "点击右侧按钮检查是否有新版本";
 
   return (
-    <div className="flex flex-col gap-4">
-      <Card className="flex flex-col gap-4">
+    <div className="flex flex-col gap-3">
+      <Card className="flex flex-col gap-3">
         {/* 版本信息 */}
-        <div className="flex flex-wrap items-center gap-4">
+        <div className="flex flex-wrap items-center gap-3.5">
           <div
-            className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl text-white"
+            className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl text-white"
             style={{ background: "var(--brand-grad)", boxShadow: "0 12px 28px -14px var(--ring)" }}
           >
-            <DownloadIcon size={26} />
+            <DownloadIcon size={24} />
           </div>
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[16px] font-semibold">Nexum</span>
+              <span className="text-[15px] font-semibold">Nexum</span>
               <Badge tone="neutral">当前版本 v{settings.appVersion}</Badge>
               {hasUpdate ? (
                 <Badge tone="accent" dot>
@@ -102,12 +102,12 @@ export function UpdatesPage({
         {hasUpdate && update ? (
           <>
             <div
-              className="rounded-2xl border p-4"
+              className="rounded-xl border p-3"
               style={{ borderColor: "var(--brand-border)", background: "var(--brand-soft)" }}
             >
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="min-w-0">
-                  <div className="text-[15px] font-semibold">发现新版本 v{update.latest}</div>
+                  <div className="text-[14px] font-semibold">发现新版本 v{update.latest}</div>
                   <div className="mt-1 text-[11.5px]" style={{ color: "var(--muted)" }}>
                     {update.title ? `${update.title} · ` : ""}
                     {update.publishedAt ? `发布于 ${formatDate(update.publishedAt)}` : ""}
@@ -287,7 +287,7 @@ function ReleaseNotes({ text }: { text: string }) {
     } else if (line.startsWith("# ")) {
       flush();
       blocks.push(
-        <div key={i} className="mb-1 text-[14px] font-semibold">
+        <div key={i} className="mb-1 text-[13px] font-semibold">
           {renderInline(line.slice(2))}
         </div>
       );

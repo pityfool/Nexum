@@ -260,11 +260,24 @@ export interface TranscriptMessage {
   timestamp: number | null;
 }
 
+/** 一条历史提问（用于「历史提问 / 快速跳转」导航）。 */
+export interface TranscriptQuestion {
+  /** 在全文中的顺序号（与消息 seq 对齐，跳转定位用）。 */
+  seq: number;
+  /** 压缩空白后的简要摘要（列表展示）。 */
+  summary: string;
+  /** 完整提问原文。 */
+  text: string;
+  timestamp: number | null;
+}
+
 /** 正文分页返回：首屏为最新一页，`nextCursor` 传给下一次的 `before` 继续取更早的消息。 */
 export interface TranscriptPage {
   /** 本机是否找到该会话的正文文件（云端 / 已清理的会话可能没有）。 */
   found: boolean;
   messages: TranscriptMessage[];
+  /** 历史提问索引（仅首屏返回，翻页为空）。 */
+  questions?: TranscriptQuestion[];
   count: number;
   totalMessages: number;
   /** 是否还有更早的消息未加载。 */
@@ -377,6 +390,65 @@ export interface FolderProbe {
   symlink: boolean;
   isEmpty: boolean;
   error?: string;
+}
+
+/* ============ 工具 / AI Agent 平台空间管理（工作空间 = 一组工作目录） ============ */
+
+/** 空间里的一个目录及其实时会话统计。 */
+export interface ToolSpaceFolderView {
+  path: string;
+  label: string;
+  sessions: number;
+  /** 该目录当前是否存在（磁盘上）。 */
+  exists: boolean;
+}
+
+/** 工具平台的一个空间（手动定义或按目录自动聚合）。 */
+export interface ToolSpaceItem {
+  id: string;
+  name: string;
+  folders: string[];
+  folderViews: ToolSpaceFolderView[];
+  path: string | null;
+  pinned: boolean;
+  sortOrder: number | null;
+  active: boolean;
+  deleted: boolean;
+  sessionCount: number;
+  folderCount: number;
+  /** `manual` = 用户新建；`auto` = 由未归入目录实时聚合（虚拟分组，不可编辑）。 */
+  sourceKind: "manual" | "auto";
+  duplicateOf: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ToolSpaceListPayload {
+  platformId: string;
+  spaces: ToolSpaceItem[];
+  totals: {
+    spaces: number;
+    active: number;
+    deleted: number;
+    auto: number;
+    manual: number;
+    sessions: number;
+  };
+}
+
+export interface ToolSpaceProbe {
+  path: string;
+  exists: boolean;
+  isDir: boolean;
+  isEmpty: boolean;
+  entries: number;
+}
+
+export interface ToolSpaceMergeReport {
+  ok: boolean;
+  mergedGroups: number;
+  mergedSpaces: number;
+  backup: string | null;
 }
 
 /* ============ 任务管理（任务分组） ============ */
@@ -550,6 +622,31 @@ export interface ToolSessionsPayload {
   root: string | null;
   total: number;
   sessions: ToolSessionItem[];
+}
+
+/** 工作目录迁移结果（真写平台原始数据）。 */
+export interface WorkspaceMigrateResult {
+  ok: boolean;
+  /** 是否真的发生了迁移（工作目录未变化时为 false）。 */
+  changed: boolean;
+  source: string;
+  sessionId: string;
+  from?: string | null;
+  to: string;
+  oldDir?: string;
+  newDir?: string;
+  /** 迁移前备份目录（数据库 / 会话文件）。 */
+  backup?: string | null;
+  steps: string[];
+  warnings: string[];
+}
+
+/** 目标工作目录探测结果。 */
+export interface WorkspaceProbeResult {
+  path: string;
+  exists: boolean;
+  isDir: boolean;
+  absolute: boolean;
 }
 
 export interface ToolSessionTranscript extends TranscriptPage {
@@ -849,6 +946,12 @@ export const api = {
   /** 从回收站恢复扩展会话。 */
   toolSessionsRestore: (source: string, ids: string[]) =>
     invoke<{ ok: boolean; changed: number }>("tool_sessions_restore", { source, ids }),
+  /** 迁移会话的工作目录（真写平台原始数据：搬正文目录 / 改索引 / 改写数据库工作区列）。 */
+  toolSessionMigrateWorkspace: (source: string, id: string, workspace: string) =>
+    invoke<WorkspaceMigrateResult>("tool_session_migrate_workspace", { source, id, workspace }),
+  /** 迁移前探测目标工作目录是否合法。 */
+  toolSessionProbeWorkspace: (path: string) =>
+    invoke<WorkspaceProbeResult>("tool_session_probe_workspace", { path }),
 
   // 通用 AI 工具会话管理（Claude Code / Codex / Gemini CLI / Copilot CLI / Qoder CLI）
   /** 列出某个工具的会话（正常 + 回收站）；不传 `tool` 时列出全部工具。 */
@@ -906,4 +1009,36 @@ export const api = {
   /** 删除账号档案（只删 Nexum 保存的快照，不改动本机当前配置）。 */
   agentAccountRemove: (tool: string, id: string) =>
     invoke<AgentAccountActionResult>("agent_account_remove", { tool, id }),
+
+  // 工具 / AI Agent 平台空间管理（工作空间 = 一组工作目录）
+  /** 列出某平台的空间（含实时聚合的未归入目录虚拟分组与回收站）。 */
+  toolSpacesList: (platform: string) =>
+    invoke<ToolSpaceListPayload>("tool_spaces_list", { platform }),
+  /** 新建空间（可含 0..n 个工作目录）。 */
+  toolSpaceCreate: (platform: string, name: string, folders: string[]) =>
+    invoke<ToolSpaceListPayload>("tool_space_create", { platform, name, folders }),
+  /** 修改空间（重命名 / 调整目录 / 置顶）。 */
+  toolSpaceUpdate: (
+    platform: string,
+    spaceId: string,
+    patch: { name?: string; folders?: string[]; pinned?: boolean }
+  ) =>
+    invoke<ToolSpaceListPayload>("tool_space_update", {
+      platform,
+      spaceId,
+      name: patch.name ?? null,
+      folders: patch.folders ?? null,
+      pinned: patch.pinned ?? null,
+    }),
+  /** 软删除空间（restore=true 时从回收站恢复）。 */
+  toolSpaceDelete: (platform: string, spaceId: string, restore = false) =>
+    invoke<ToolSpaceListPayload>("tool_space_delete", { platform, spaceId, restore }),
+  /** 彻底删除空间（先备份状态文件）。 */
+  toolSpacePurge: (platform: string, spaceId: string) =>
+    invoke<ToolSpaceListPayload>("tool_space_purge", { platform, spaceId }),
+  /** 合并同名且目录重叠的空间。 */
+  toolSpacesMergeDuplicates: (platform: string) =>
+    invoke<ToolSpaceMergeReport>("tool_spaces_merge_duplicates", { platform }),
+  /** 探测目录是否存在 / 是否为空。 */
+  toolSpaceProbe: (path: string) => invoke<ToolSpaceProbe>("tool_space_probe", { path }),
 };

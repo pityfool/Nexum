@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
 import {
   api,
   type ToolSessionItem,
   type ToolSessionsPayload,
+  type WorkspaceMigrateResult,
+  type WorkspaceProbeResult,
 } from "@/lib/api";
 import { formatTime } from "@/lib/format";
 import { Badge, Button, Card, Field, Modal, Notice, Spinner, Switch, TextButton, inputStyle } from "./ui";
@@ -52,6 +55,7 @@ export function ToolSessionsPage({ platformId }: { platformId: string }) {
   const [editing, setEditing] = useState<ToolSessionItem | null>(null);
   const [confirm, setConfirm] = useState<{ kind: ConfirmKind; ids: string[] } | null>(null);
   const [viewing, setViewing] = useState<ToolSessionItem | null>(null);
+  const [migrating, setMigrating] = useState<ToolSessionItem | null>(null);
 
   const reload = useCallback(async () => {
     setLoading(true);
@@ -76,6 +80,7 @@ export function ToolSessionsPage({ platformId }: { platformId: string }) {
     setEditing(null);
     setConfirm(null);
     setViewing(null);
+    setMigrating(null);
     setError(null);
     setHint(null);
     void reload();
@@ -214,7 +219,7 @@ export function ToolSessionsPage({ platformId }: { platformId: string }) {
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-[14px] font-semibold">会话管理</h2>
+              <h2 className="text-[13px] font-semibold">会话管理</h2>
               {data ? (
                 <>
                   <Badge tone="neutral">{counts.active} 条会话</Badge>
@@ -349,7 +354,7 @@ export function ToolSessionsPage({ platformId }: { platformId: string }) {
           </div>
         ) : rows.length === 0 ? (
           <div
-            className="flex flex-col items-center gap-1.5 rounded-2xl border border-dashed px-4 py-10 text-center"
+            className="flex flex-col items-center gap-1.5 rounded-xl border border-dashed px-4 py-8 text-center"
             style={{ borderColor: "var(--border)" }}
           >
             <p className="text-[13px] font-medium">
@@ -401,7 +406,7 @@ export function ToolSessionsPage({ platformId }: { platformId: string }) {
             {rows.map((s) => (
               <div
                 key={s.id}
-                className="flex items-start gap-3 rounded-2xl border px-3.5 py-3 transition-all"
+                className="flex items-start gap-2.5 rounded-xl border px-3 py-2 transition-all"
                 style={{
                   borderColor: selected.has(s.id) ? "var(--brand-border)" : "var(--border)",
                   background: selected.has(s.id) ? "var(--brand-soft)" : "var(--panel-2)",
@@ -425,7 +430,7 @@ export function ToolSessionsPage({ platformId }: { platformId: string }) {
                   onClick={() => setViewing(s)}
                 >
                   <span className="flex flex-wrap items-center gap-1.5">
-                    <span className="min-w-0 break-words text-[13.5px] font-medium hover:underline">{s.title}</span>
+                    <span className="min-w-0 break-words text-[13px] font-medium hover:underline">{s.title}</span>
                     {s.pinned ? <Badge tone="accent">置顶</Badge> : null}
                     {s.type ? <Badge tone="neutral">{s.type}</Badge> : null}
                     {s.model ? <Badge tone="neutral">{s.model}</Badge> : null}
@@ -457,6 +462,13 @@ export function ToolSessionsPage({ platformId }: { platformId: string }) {
                           编辑
                         </Button>
                         <TextButton
+                          onClick={() => setMigrating(s)}
+                          disabled={busy}
+                          title="把这条会话迁移到另一个工作目录（真写平台数据）"
+                        >
+                          迁移
+                        </TextButton>
+                        <TextButton
                           tone="danger"
                           disabled={busy}
                           onClick={() => setConfirm({ kind: "delete", ids: [s.id] })}
@@ -487,7 +499,7 @@ export function ToolSessionsPage({ platformId }: { platformId: string }) {
 
         <p className="text-[11px] leading-relaxed" style={{ color: "var(--muted)" }}>
           {editable
-            ? "点击会话标题或内容区可查看对话记录（只读）。重命名 / 置顶 / 删除都可以直接操作：有目录记录的扩展会话写入 codebuddy.db（沿用扩展的 revision 与写入方标记），只存在于旧版索引的会话写入历史索引与本地状态，CLI 会话写入 .jsonl 与本地状态；会话正文内容不会被修改，彻底删除前会自动备份。"
+            ? "点击会话标题或内容区可查看对话记录（只读）。重命名 / 置顶 / 删除都可以直接操作：有目录记录的扩展会话写入 codebuddy.db（沿用扩展的 revision 与写入方标记），只存在于旧版索引的会话写入历史索引与本地状态，CLI 会话写入 .jsonl 与本地状态；「迁移」会真正改写平台原始数据，把会话搬到新的工作目录（搬迁目录 / 文件 + 更新数据库工作区字段，迁移前自动备份）。会话正文内容不会被修改，彻底删除前会自动备份。"
             : "点击会话标题或内容区可查看对话记录（只读）。"}
         </p>
       </Card>
@@ -503,6 +515,21 @@ export function ToolSessionsPage({ platformId }: { platformId: string }) {
           onClose={() => setEditing(null)}
           onSaved={(msg) => {
             setEditing(null);
+            ok(msg);
+            void reload();
+          }}
+        />
+      ) : null}
+
+      {/* 迁移工作目录 */}
+      {migrating ? (
+        <WorkspaceMigrateDialog
+          key={migrating.id}
+          source={source}
+          session={migrating}
+          onClose={() => setMigrating(null)}
+          onSaved={(msg) => {
+            setMigrating(null);
             ok(msg);
             void reload();
           }}
@@ -643,9 +670,244 @@ function ToolSessionEditDialog({
   );
 }
 
-/** 只读查看单条工具会话的对话内容：默认最新消息，向上滚动懒加载更早的消息。 */
-function ToolSessionViewer({
+/**
+ * 迁移单条会话的工作目录：真正改写平台原始数据。
+ *
+ * - VS Code CodeBuddy 扩展：按扩展的 `md5(normalize(fsPath))` 算出新的历史目录哈希，
+ *   把会话目录整体搬到新哈希下，同步 history/index.json，并 UPDATE codebuddy.db 的
+ *   workspace / workspace_key / workspace_uri / workspace_authority / workspace_display_name
+ *   （沿用扩展的 revision 递增与写入方标记）。
+ * - CodeBuddy CLI：把项目目录从按旧 cwd 编码的目录搬到按新 cwd 编码的目录，
+ *   逐行改写 .jsonl 里内嵌的 cwd 字段，并搬走回滚与附件目录。
+ *
+ * 迁移前会自动备份平台数据库 / 会话文件，正文内容不会被修改。
+ */
+function WorkspaceMigrateDialog({
   source,
+  session,
+  onClose,
+  onSaved,
+}: {
+  source: string;
+  session: ToolSessionItem;
+  onClose: () => void;
+  onSaved: (msg: string) => void;
+}) {
+  const current = session.workspace ?? "";
+  const [target, setTarget] = useState(current);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [probe, setProbe] = useState<WorkspaceProbeResult | null>(null);
+  const [result, setResult] = useState<WorkspaceMigrateResult | null>(null);
+  const probeTimer = useRef<number | null>(null);
+
+  const next = target.trim();
+  const sameAsCurrent = next !== "" && next.toLowerCase() === current.trim().toLowerCase();
+  const changed = next !== "" && !sameAsCurrent;
+
+  // 目标路径变化时防抖探测（是否存在 / 是否为目录 / 是否绝对路径）。
+  useEffect(() => {
+    setProbe(null);
+    if (probeTimer.current) window.clearTimeout(probeTimer.current);
+    if (!next) return;
+    probeTimer.current = window.setTimeout(() => {
+      void api
+        .toolSessionProbeWorkspace(next)
+        .then((p) => setProbe(p))
+        .catch(() => setProbe(null));
+    }, 320);
+    return () => {
+      if (probeTimer.current) window.clearTimeout(probeTimer.current);
+    };
+  }, [next]);
+
+  async function pick() {
+    try {
+      const picked = await open({ directory: true, multiple: false, title: "选择迁移目标工作目录" });
+      if (typeof picked === "string" && picked) setTarget(picked);
+    } catch (e) {
+      setError(errText(e));
+    }
+  }
+
+  async function run() {
+    if (!changed) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await api.toolSessionMigrateWorkspace(source, session.id, next);
+      setResult(r);
+      if (!r.changed) {
+        // 后端判定无需迁移（例如路径等价），直接结束。
+        onSaved("工作目录未变化，无需迁移");
+        return;
+      }
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // 迁移成功后展示结果详情。
+  if (result) {
+    return (
+      <Modal
+        open
+        onClose={() => onSaved("会话工作目录已迁移")}
+        title="迁移完成"
+        subtitle="已改写平台原始数据"
+        width={560}
+        footer={
+          <Button onClick={() => onSaved("会话工作目录已迁移")}>完成</Button>
+        }
+      >
+        <div className="flex flex-col gap-3">
+          <Notice tone="ok">会话已迁移到新的工作目录，平台原始数据已同步更新。</Notice>
+          <div className="flex flex-col gap-1.5 text-[12px]" style={{ color: "var(--muted)" }}>
+            {result.from ? (
+              <div className="break-all">
+                <span className="font-medium" style={{ color: "var(--text)" }}>
+                  原目录：
+                </span>
+                {result.from}
+              </div>
+            ) : null}
+            <div className="break-all">
+              <span className="font-medium" style={{ color: "var(--text)" }}>
+                新目录：
+              </span>
+              {result.to}
+            </div>
+            {result.oldDir && result.newDir ? (
+              <div className="break-all">
+                <span className="font-medium" style={{ color: "var(--text)" }}>
+                  目录搬迁：
+                </span>
+                {result.oldDir} → {result.newDir}
+              </div>
+            ) : null}
+          </div>
+          {result.steps.length > 0 ? (
+            <div>
+              <div className="mb-1 text-[12px] font-medium">执行步骤</div>
+              <ul className="flex flex-col gap-1 text-[11.5px]" style={{ color: "var(--muted)" }}>
+                {result.steps.map((s, i) => (
+                  <li key={i} className="flex gap-1.5">
+                    <span>·</span>
+                    <span className="break-all">{s}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+          {result.warnings.length > 0 ? (
+            <Notice tone="warn">
+              <ul className="flex flex-col gap-1">
+                {result.warnings.map((w, i) => (
+                  <li key={i} className="break-all">
+                    {w}
+                  </li>
+                ))}
+              </ul>
+            </Notice>
+          ) : null}
+          {result.backup ? (
+            <p className="break-all text-[11px]" style={{ color: "var(--muted)" }}>
+              迁移前备份：{result.backup}
+            </p>
+          ) : null}
+        </div>
+      </Modal>
+    );
+  }
+
+  return (
+    <Modal
+      open
+      onClose={() => {
+        if (!busy) onClose();
+      }}
+      title="迁移工作目录"
+      subtitle="真正改写平台原始数据，把会话迁到新的工作目录"
+      width={560}
+      dismissible={!busy}
+      footer={
+        <>
+          <Button variant="soft" onClick={onClose} disabled={busy}>
+            取消
+          </Button>
+          <Button onClick={() => void run()} disabled={busy || !changed}>
+            {busy ? <Spinner size={14} /> : null}
+            {busy ? "迁移中…" : "开始迁移"}
+          </Button>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-3.5">
+        {error ? <Notice tone="danger">{error}</Notice> : null}
+
+        <Field label="当前工作目录">
+          <input
+            style={{ ...inputStyle, opacity: 0.85 }}
+            value={current || "（无工作目录记录）"}
+            readOnly
+            aria-label="当前工作目录"
+          />
+        </Field>
+
+        <Field
+          label="迁移到"
+          hint="会同步搬迁会话目录、历史索引，并更新平台的会话数据库（codebuddy.db）中记录的工作区字段"
+        >
+          <div className="flex items-center gap-2">
+            <input
+              style={{ ...inputStyle, flex: 1 }}
+              value={target}
+              onChange={(e) => setTarget(e.target.value)}
+              placeholder="例如 E:\project\新目录"
+              autoFocus
+              autoComplete="off"
+            />
+            <Button variant="soft" onClick={() => void pick()} disabled={busy}>
+              选择…
+            </Button>
+          </div>
+        </Field>
+
+        {next ? (
+          <div className="text-[11.5px]" style={{ color: "var(--muted)" }}>
+            {sameAsCurrent ? (
+              "与当前工作目录相同，无需迁移"
+            ) : probe ? (
+              !probe.absolute ? (
+                <span style={{ color: "var(--danger, #c44)" }}>请填写绝对路径</span>
+              ) : probe.exists ? (
+                probe.isDir ? (
+                  <span style={{ color: "var(--ok, #2a7)" }}>目标目录已存在，可直接迁入</span>
+                ) : (
+                  <span style={{ color: "var(--danger, #c44)" }}>该路径是一个文件，不是目录</span>
+                )
+              ) : (
+                <span>目标目录尚不存在，迁移时将自动创建</span>
+              )
+            ) : (
+              "正在检查目标目录…"
+            )}
+          </div>
+        ) : null}
+
+        <Notice tone="warn">
+          这是对<strong>原平台数据</strong>的写操作：会搬迁该会话的目录 / 文件，并把平台数据库里记录的工作区路径改成新路径，
+          迁移前会自动备份。迁移后原工具再次打开这条会话时，会显示并关联到新的工作目录。
+        </Notice>
+      </div>
+    </Modal>
+  );
+}
+
+/** 只读查看单条工具会话的对话内容：默认最新消息，向上滚动懒加载更早的消息。 */
+function ToolSessionViewer({  source,
   session,
   onClose,
 }: {

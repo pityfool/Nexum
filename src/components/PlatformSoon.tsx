@@ -5,12 +5,12 @@ import { PlatformGlyph } from "./brand";
 /** 计划中平台的占位页：展示能力矩阵与将支持的数据位置，说明「预留中」。 */
 export function PlatformSoon({ platform }: { platform: PlatformInfo }) {
   return (
-    <Card className="flex flex-col gap-4">
+    <Card className="flex flex-col gap-3">
       <div className="flex items-center gap-3">
-        <PlatformGlyph id={platform.id} name={platform.name} size={40} />
+        <PlatformGlyph id={platform.id} name={platform.name} size={34} />
         <div>
           <div className="flex items-center gap-2">
-            <h2 className="text-[16px] font-semibold">{platform.name}</h2>
+            <h2 className="text-[14px] font-semibold">{platform.name}</h2>
             <Badge tone="warn" dot>
               规划中
             </Badge>
@@ -37,7 +37,7 @@ export function PlatformSoon({ platform }: { platform: PlatformInfo }) {
           {platform.capabilities.map((c) => (
             <div
               key={c.name}
-              className="flex items-center justify-between rounded-xl border px-3 py-2 text-[13px]"
+              className="flex items-center justify-between rounded-lg border px-3 py-1.5 text-[12px]"
               style={{ borderColor: "var(--border)", background: "var(--panel-2)" }}
             >
               <span>{c.name}</span>

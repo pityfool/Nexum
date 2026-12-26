@@ -139,7 +139,7 @@ export function SpacesPage({ payload }: { payload: AccountsPayload }) {
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-[14px] font-semibold">空间管理</h2>
+              <h2 className="text-[13px] font-semibold">空间管理</h2>
               {totals ? (
                 <>
                   <Badge tone="neutral">{totals.active} 个空间</Badge>
@@ -236,7 +236,7 @@ export function SpacesPage({ payload }: { payload: AccountsPayload }) {
           </div>
         ) : rows.length === 0 ? (
           <div
-            className="flex flex-col items-center gap-1.5 rounded-2xl border border-dashed px-4 py-10 text-center"
+            className="flex flex-col items-center gap-1.5 rounded-xl border border-dashed px-4 py-8 text-center"
             style={{ borderColor: "var(--border)" }}
           >
             <p className="text-[13px] font-medium">
@@ -261,7 +261,7 @@ export function SpacesPage({ payload }: { payload: AccountsPayload }) {
               return (
                 <div
                   key={s.id}
-                  className="flex items-start gap-3 rounded-2xl border px-3.5 py-3 transition-all"
+                  className="flex items-start gap-2.5 rounded-xl border px-3 py-2 transition-all"
                   style={{
                     borderColor: s.duplicateOf ? "var(--warn)" : "var(--border)",
                     background: "var(--panel-2)",
@@ -288,7 +288,7 @@ export function SpacesPage({ payload }: { payload: AccountsPayload }) {
                     }}
                   >
                     <span className="flex flex-wrap items-center gap-1.5">
-                      <span className="truncate text-[13.5px] font-medium hover:underline">{s.name}</span>
+                      <span className="truncate text-[13px] font-medium hover:underline">{s.name}</span>
                       <Badge tone="neutral">{s.sessionCount} 条会话</Badge>
                       {s.duplicateOf ? <Badge tone="warn">重复</Badge> : null}
                       {s.deleted ? <Badge tone="danger">回收站</Badge> : null}

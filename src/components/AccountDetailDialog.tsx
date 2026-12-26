@@ -113,7 +113,7 @@ export function AccountDetailDialog({
       <div className="flex flex-col gap-4">
         {/* 概要 */}
         <div
-          className="flex items-center gap-3 rounded-xl border px-3 py-3"
+          className="flex items-center gap-3 rounded-xl border px-3 py-2"
           style={{
             borderColor: account.isCurrent ? "var(--brand-border)" : "var(--border)",
             background: account.isCurrent ? "var(--brand-soft)" : "var(--panel-2)",
@@ -122,7 +122,7 @@ export function AccountDetailDialog({
           <Avatar label={account.name} src={account.avatarUrl} size={46} active={account.isCurrent} />
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="truncate text-[14px] font-semibold">{account.name}</span>
+              <span className="truncate text-[13px] font-semibold">{account.name}</span>
               <Badge tone={account.variant === "cn" ? "neutral" : "accent"}>
                 {account.variant === "cn" ? "国内版" : "国际版"}
               </Badge>
@@ -141,7 +141,7 @@ export function AccountDetailDialog({
 
         {/* 资料 */}
         <div
-          className="grid grid-cols-2 gap-y-2 rounded-xl border px-3 py-3 text-[12px]"
+          className="grid grid-cols-2 gap-y-2 rounded-xl border px-3 py-2 text-[12px]"
           style={{ borderColor: "var(--border)" }}
         >
           <InfoRow label="邮箱" value={account.email || "—"} />
@@ -181,7 +181,7 @@ export function AccountDetailDialog({
         <div className="rounded-xl border" style={{ borderColor: "var(--border)" }}>
           <button
             type="button"
-            className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-[12px]"
+            className="flex w-full items-center gap-2 px-3 py-2 text-left text-[12px]"
             onClick={() => setAdvancedOpen((v) => !v)}
             style={{ color: "var(--muted)" }}
           >

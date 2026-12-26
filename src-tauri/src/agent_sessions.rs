@@ -88,6 +88,12 @@ fn tool_name(id: &str) -> Option<&'static str> {
     TOOLS.iter().find(|t| t.id == id).map(|t| t.name)
 }
 
+/// 判断某个平台 id 是否属于「AI 工具会话来源」（Claude Code / Codex 等 16 个）。
+/// 供空间管理等模块区分「agent 会话」与「tool 扩展会话」的数据来源。
+pub fn is_agent_tool(id: &str) -> bool {
+    TOOLS.iter().any(|t| t.id == id)
+}
+
 /// 数据根目录集合（生产走真实用户目录，测试可指向临时目录）。
 pub(crate) struct AgentEnv {
     pub(crate) home: PathBuf,
@@ -4282,11 +4288,16 @@ fn transcript_with_env(
         }));
     }
     let all = load_messages(tool, sid, &path)?;
+    let questions = if before.is_none() {
+        crate::sessions::question_index(&all)
+    } else {
+        Vec::new()
+    };
     let (page, total, has_more, next_cursor) = paginate_transcript(all, before, limit);
     let count = page.len();
     Ok(json!({
         "tool": tool, "sessionId": sid, "found": true,
-        "messages": page, "count": count, "totalMessages": total,
+        "messages": page, "questions": questions, "count": count, "totalMessages": total,
         "hasMore": has_more, "nextCursor": next_cursor,
     }))
 }

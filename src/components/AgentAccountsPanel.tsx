@@ -214,7 +214,7 @@ export function AgentAccountsPanel({ platformId }: { platformId: string }) {
         {/* 标题 + 操作 */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <h2 className="text-[14px] font-semibold">我的账号</h2>
+            <h2 className="text-[13px] font-semibold">我的账号</h2>
             <Badge tone="neutral">{total} 个</Badge>
             <span className="hidden text-[11.5px] sm:inline" style={{ color: "var(--muted)" }}>
               · 凭据仅保存在本机，不会上传
@@ -274,7 +274,7 @@ export function AgentAccountsPanel({ platformId }: { platformId: string }) {
         {/* 还没有账号 */}
         {!loading && data && total === 0 ? (
           <div
-            className="flex flex-col items-center gap-2 rounded-2xl border border-dashed px-4 py-10 text-center"
+            className="flex flex-col items-center gap-2 rounded-xl border border-dashed px-4 py-8 text-center"
             style={{ borderColor: "var(--border)" }}
           >
             <div
@@ -283,7 +283,7 @@ export function AgentAccountsPanel({ platformId }: { platformId: string }) {
             >
               <CaptureIcon size={22} />
             </div>
-            <p className="mt-1 text-[13.5px] font-medium">还没有保存这个工具的账号</p>
+            <p className="mt-1 text-[13px] font-medium">还没有保存这个工具的账号</p>
             <p className="max-w-[440px] text-[12px] leading-relaxed" style={{ color: "var(--muted)" }}>
               {canCapture
                 ? "把本机已登录或配置好的状态捕获为账号档案，之后即可一键切换；切换前会自动备份当前配置。"
@@ -311,7 +311,7 @@ export function AgentAccountsPanel({ platformId }: { platformId: string }) {
             {accounts.map((a) => (
               <div
                 key={a.id}
-                className="flex items-center gap-3 rounded-2xl border px-3.5 py-3 transition-all"
+                className="flex items-center gap-2.5 rounded-xl border px-3 py-2 transition-all"
                 style={{
                   borderColor: a.isCurrent ? "var(--brand-border)" : "var(--border)",
                   background: a.isCurrent ? "var(--brand-soft)" : "var(--panel-2)",
@@ -319,14 +319,14 @@ export function AgentAccountsPanel({ platformId }: { platformId: string }) {
               >
                 <button
                   type="button"
-                  className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                  className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
                   onClick={() => openDetail(a)}
                   title="查看账号详情"
                 >
-                  <Avatar label={a.name} size={38} active={a.isCurrent} />
+                  <Avatar label={a.name} size={34} active={a.isCurrent} />
                   <span className="min-w-0 flex-1">
                     <span className="flex flex-wrap items-center gap-1.5">
-                      <span className="truncate text-[13.5px] font-medium">{a.name}</span>
+                      <span className="truncate text-[13px] font-medium">{a.name}</span>
                       {a.isCurrent ? (
                         <Badge tone="ok" dot>
                           当前使用
@@ -334,7 +334,7 @@ export function AgentAccountsPanel({ platformId }: { platformId: string }) {
                       ) : null}
                     </span>
                     <span
-                      className="mt-1 flex flex-wrap items-center gap-x-1.5 truncate text-[11.5px]"
+                      className="mt-0.5 flex flex-wrap items-center gap-x-1.5 truncate text-[11px]"
                       style={{ color: "var(--muted)" }}
                     >
                       <span className="truncate">

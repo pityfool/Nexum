@@ -284,7 +284,7 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-[14px] font-semibold">会话管理</h2>
+              <h2 className="text-[13px] font-semibold">会话管理</h2>
               {counts ? (
                 <>
                   <Badge tone="neutral">{counts.active} 条会话</Badge>
@@ -498,7 +498,7 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
           </div>
         ) : rows.length === 0 ? (
           <div
-            className="flex flex-col items-center gap-1.5 rounded-2xl border border-dashed px-4 py-10 text-center"
+            className="flex flex-col items-center gap-1.5 rounded-xl border border-dashed px-4 py-8 text-center"
             style={{ borderColor: "var(--border)" }}
           >
             <p className="text-[13px] font-medium">
@@ -542,7 +542,7 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
             {rows.map((s) => (
               <div
                 key={s.id}
-                className="flex items-start gap-3 rounded-2xl border px-3.5 py-3 transition-all"
+                className="flex items-start gap-2.5 rounded-xl border px-3 py-2 transition-all"
                 style={{
                   borderColor: selected.has(s.id) ? "var(--brand-border)" : "var(--border)",
                   background: selected.has(s.id) ? "var(--brand-soft)" : "var(--panel-2)",
@@ -563,7 +563,7 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
                   onClick={() => setViewing(s)}
                 >
                   <span className="flex flex-wrap items-center gap-1.5">
-                    <span className="truncate text-[13.5px] font-medium hover:underline">{s.title}</span>
+                    <span className="truncate text-[13px] font-medium hover:underline">{s.title}</span>
                     {s.pinned ? <Badge tone="accent">置顶</Badge> : null}
                     {s.cloud ? <Badge tone="neutral">云端</Badge> : null}
                     {!s.cloud && !s.hasBody ? <Badge tone="neutral">无正文</Badge> : null}

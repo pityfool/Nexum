@@ -149,7 +149,7 @@ export function AddAccountDialog({
           <div className="rounded-xl border" style={{ borderColor: "var(--border)" }}>
             <button
               type="button"
-              className="flex w-full items-center gap-2 px-3 py-2.5 text-left"
+              className="flex w-full items-center gap-2 px-3 py-2 text-left"
               onClick={() => setManualOpen((v) => !v)}
             >
               <span className="flex-1 text-[12.5px] font-medium">
@@ -246,7 +246,7 @@ function OptionCard({
     <button
       type="button"
       onClick={onClick}
-      className="flex w-full items-center gap-3 rounded-xl border px-3 py-3 text-left transition-all hover:shadow-sm"
+      className="flex w-full items-center gap-3 rounded-xl border px-3 py-2 text-left transition-all hover:shadow-sm"
       style={{ borderColor: "var(--border)", background: "var(--panel-2)" }}
       onMouseEnter={(e) => {
         e.currentTarget.style.borderColor = "var(--brand-border)";

@@ -72,10 +72,10 @@ export function SettingsPage({
   }
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-col gap-3">
       {/* 外观 */}
-      <Card className="flex flex-col gap-4">
-        <SectionTitle icon={<PaletteIcon size={17} />} title="外观" desc="选择界面配色，立即生效" />
+      <Card className="flex flex-col gap-3">
+        <SectionTitle icon={<PaletteIcon size={16} />} title="外观" desc="选择界面配色，立即生效" />
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="text-[13px] font-medium">主题</div>
@@ -92,8 +92,8 @@ export function SettingsPage({
       </Card>
 
       {/* 通用 */}
-      <Card className="flex flex-col gap-4">
-        <SectionTitle icon={<SettingsIcon size={17} />} title="通用" desc="启动行为与网络" />
+      <Card className="flex flex-col gap-3">
+        <SectionTitle icon={<SettingsIcon size={16} />} title="通用" desc="启动行为与网络" />
 
         <div className="flex items-center justify-between gap-4">
           <div className="min-w-0">
@@ -140,10 +140,10 @@ export function SettingsPage({
       </Card>
 
       {/* 数据 */}
-      <Card className="flex flex-col gap-4">
-        <SectionTitle icon={<DatabaseIcon size={17} />} title="数据与备份" desc="所有数据只保存在你的电脑上" />
+      <Card className="flex flex-col gap-3">
+        <SectionTitle icon={<DatabaseIcon size={16} />} title="数据与备份" desc="所有数据只保存在你的电脑上" />
 
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3 py-3" style={{ borderColor: "var(--border)" }}>
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3 py-2.5" style={{ borderColor: "var(--border)" }}>
           <div className="min-w-0">
             <div className="text-[13px] font-medium">数据目录</div>
             <div className="mt-1 break-all font-mono text-[11px]" style={{ color: "var(--muted)" }}>
@@ -155,7 +155,7 @@ export function SettingsPage({
           </Button>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3 py-3" style={{ borderColor: "var(--border)" }}>
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3 py-2.5" style={{ borderColor: "var(--border)" }}>
           <div className="min-w-0">
             <div className="text-[13px] font-medium">迁移备份</div>
             <div className="mt-1 text-[11.5px]" style={{ color: "var(--muted)" }}>
@@ -180,8 +180,8 @@ export function SettingsPage({
       </Card>
 
       {/* 关于 */}
-      <Card className="flex flex-col gap-4">
-        <SectionTitle icon={<InfoIconCircle size={17} />} title="关于 Nexum" desc="多智能体平台 · 账号与会话管理面板" />
+      <Card className="flex flex-col gap-3">
+        <SectionTitle icon={<InfoIconCircle size={16} />} title="关于 Nexum" desc="多智能体平台 · 账号与会话管理面板" />
         <div className="flex flex-wrap items-center gap-3">
           <LogoMark size={40} />
           <div className="min-w-0 flex-1">
@@ -222,13 +222,13 @@ function SectionTitle({
   return (
     <div className="flex items-center gap-2.5">
       <span
-        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl"
+        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
         style={{ background: "var(--brand-soft)", color: "var(--accent)" }}
       >
         {icon}
       </span>
       <div className="min-w-0">
-        <div className="text-[14px] font-semibold">{title}</div>
+        <div className="text-[13px] font-semibold">{title}</div>
         <div className="mt-0.5 text-[11.5px]" style={{ color: "var(--muted)" }}>
           {desc}
         </div>

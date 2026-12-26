@@ -42,11 +42,11 @@ export function CrossMigratePanel({ platforms }: { platforms: PlatformInfo[] }) 
     .map((p) => ({ id: p.id, name: p.name, tagline: p.tagline }));
 
   return (
-    <Card className="flex flex-col gap-4">
+    <Card className="flex flex-col gap-3">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-[14px] font-semibold">跨平台迁移</h2>
+            <h2 className="text-[13px] font-semibold">跨平台迁移</h2>
             <Badge tone="warn" dot>
               规划中
             </Badge>
@@ -105,11 +105,11 @@ export function CrossMigratePanel({ platforms }: { platforms: PlatformInfo[] }) 
 
       {/* 路线示意 */}
       <div
-        className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3.5"
+        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3 py-2.5"
         style={{ borderColor: "var(--border)", background: "var(--panel-2)" }}
       >
         <div className="flex min-w-0 items-center gap-3">
-          {source ? <PlatformGlyph id={source.id} name={source.name} size={36} active /> : null}
+          {source ? <PlatformGlyph id={source.id} name={source.name} size={30} active /> : null}
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
               <span className="truncate text-[13px] font-medium">{source ? source.name : "未选择"}</span>
@@ -131,7 +131,7 @@ export function CrossMigratePanel({ platforms }: { platforms: PlatformInfo[] }) 
         </div>
 
         <div className="flex min-w-0 items-center gap-3">
-          {target ? <PlatformGlyph id={target.id} name={target.name} size={36} active /> : null}
+          {target ? <PlatformGlyph id={target.id} name={target.name} size={30} active /> : null}
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
               <span className="truncate text-[13px] font-medium">{target ? target.name : "未选择"}</span>

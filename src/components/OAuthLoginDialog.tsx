@@ -177,7 +177,7 @@ export function OAuthLoginDialog({
       {phase === "intro" ? (
         <div className="flex flex-col items-center gap-3 px-2 py-5 text-center">
           <div
-            className="flex h-16 w-16 items-center justify-center rounded-2xl text-white"
+            className="flex h-14 w-14 items-center justify-center rounded-xl text-white"
             style={{ background: "var(--brand-grad)", boxShadow: "0 12px 30px -12px var(--ring)" }}
           >
             {variant === "cn" ? <ScanIcon size={30} /> : <GlobeIcon size={30} />}
@@ -233,7 +233,7 @@ export function OAuthLoginDialog({
           </div>
 
           <div
-            className="flex items-center gap-2.5 rounded-xl border px-3 py-3 text-[12.5px]"
+            className="flex items-center gap-2.5 rounded-xl border px-3 py-2 text-[12.5px]"
             style={{ borderColor: "var(--brand-border)", background: "var(--brand-soft)", color: "var(--accent)" }}
           >
             <Spinner size={16} />
@@ -251,7 +251,7 @@ export function OAuthLoginDialog({
           >
             <CheckCircleIcon size={28} />
           </div>
-          <div className="text-[14px] font-semibold">已添加账号「{resultName}」</div>
+          <div className="text-[13px] font-semibold">已添加账号「{resultName}」</div>
           <p className="text-[12px] leading-relaxed" style={{ color: "var(--muted)" }}>
             登录凭据已保存到本机账号库，可随时在账号列表中一键切换。
           </p>

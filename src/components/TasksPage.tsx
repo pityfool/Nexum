@@ -99,7 +99,7 @@ export function TasksPage({ payload }: { payload: AccountsPayload }) {
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-[14px] font-semibold">任务管理</h2>
+              <h2 className="text-[13px] font-semibold">任务管理</h2>
               {data ? (
                 <>
                   <Badge tone="neutral">{data.totals.groups} 个任务分组</Badge>
@@ -137,7 +137,7 @@ export function TasksPage({ payload }: { payload: AccountsPayload }) {
           </div>
         ) : groups.length === 0 ? (
           <div
-            className="flex flex-col items-center gap-1.5 rounded-2xl border border-dashed px-4 py-10 text-center"
+            className="flex flex-col items-center gap-1.5 rounded-xl border border-dashed px-4 py-8 text-center"
             style={{ borderColor: "var(--border)" }}
           >
             <div
@@ -164,7 +164,7 @@ export function TasksPage({ payload }: { payload: AccountsPayload }) {
             {groups.map((g) => (
               <div
                 key={g.groupId}
-                className="rounded-2xl border px-3.5 py-3 transition-all"
+                className="rounded-xl border px-3 py-2 transition-all"
                 style={{ borderColor: "var(--border)", background: "var(--panel-2)" }}
               >
                 <div className="flex items-start gap-3">
@@ -180,7 +180,7 @@ export function TasksPage({ payload }: { payload: AccountsPayload }) {
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="truncate text-[13.5px] font-medium">{g.title ?? "未命名分组"}</span>
+                      <span className="truncate text-[13px] font-medium">{g.title ?? "未命名分组"}</span>
                       <Badge tone="neutral">{g.sessionCount} 条会话</Badge>
                       <span className="text-[11px]" style={{ color: "var(--muted)" }}>
                         更新于 {formatTime(g.updatedAt)}

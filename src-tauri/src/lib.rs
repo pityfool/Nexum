@@ -9,6 +9,7 @@ mod db;
 mod dedup;
 mod fsutil;
 mod links;
+mod md5;
 mod migrate;
 mod net;
 mod oauth;
@@ -24,6 +25,7 @@ mod switch;
 mod tool_accounts;
 mod tool_process;
 mod tool_sessions;
+mod tool_spaces;
 mod updates;
 mod vscode_ext;
 
@@ -110,6 +112,9 @@ pub fn run() {
             commands::tool_session_update,
             commands::tool_sessions_delete,
             commands::tool_sessions_restore,
+            // 会话工作目录迁移（真写平台原始数据）
+            commands::tool_session_migrate_workspace,
+            commands::tool_session_probe_workspace,
             // 通用 AI 工具会话资产（Claude Code / Codex / Gemini CLI / Copilot CLI / Qoder CLI）
             commands::agent_sessions_list,
             commands::agent_session_transcript,
@@ -123,6 +128,14 @@ pub fn run() {
             commands::agent_account_update,
             commands::agent_account_recapture,
             commands::agent_account_remove,
+            // 工具 / AI Agent 平台空间管理（工作空间 = 一组工作目录）
+            commands::tool_spaces_list,
+            commands::tool_space_create,
+            commands::tool_space_update,
+            commands::tool_space_delete,
+            commands::tool_space_purge,
+            commands::tool_spaces_merge_duplicates,
+            commands::tool_space_probe,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nexum");

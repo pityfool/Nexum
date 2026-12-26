@@ -1065,12 +1065,18 @@ fn tool_transcript_payload(
     before: Option<usize>,
     limit: Option<usize>,
 ) -> Value {
+    let questions = if before.is_none() {
+        crate::sessions::question_index(&all)
+    } else {
+        Vec::new()
+    };
     let (messages, total, has_more, next_cursor) = paginate_transcript(all, before, limit);
     json!({
         "source": source,
         "sessionId": session_id,
         "found": found,
         "messages": messages,
+        "questions": questions,
         "count": messages.len(),
         "totalMessages": total,
         "hasMore": has_more,
@@ -2881,6 +2887,403 @@ fn hard_delete_cli(env: &ToolEnv, keys: &[CliKey], backup_dir: &Path) -> Result<
     }))
 }
 
+// ---------------------------------------------------------------------------
+// 工作目录迁移（真写平台原始数据）
+// ---------------------------------------------------------------------------
+//
+// 目的：把某条会话的「工作目录」从旧路径迁到新路径，真正改写平台自身存储，
+// 而不是只改 Nexum 元数据。这是跨平台迁移的底座。
+//
+// 扩展（VS Code 插件 / CodeBuddy IDE）格式：
+//   - 正文目录 `<root>/<uid>/<seg>/<ns>/history/<wsHash>/<convId>`，`wsHash = md5(fsPath)`
+//   - 工作区在 `codebuddy.db.conversations` 的 workspace / workspace_key / workspace_uri /
+//     workspace_authority / workspace_display_name 五列（乐观锁 revision + head_revision）
+//   - `default` 账号的 `ns` 本身是 base64(工作区路径)，迁移时需同步重算
+// CLI 格式：
+//   - `~/.codebuddy/projects/<编码cwd>/<sid>.jsonl`，目录名 = cwd 去 `:` 换 `-`；每行内嵌 `cwd`
+
+/// 扩展历史目录的 `wsHash`：`md5(path.normalize(URI.file(ws).fsPath))`。
+/// 与扩展 `hashIdeMainWorkspace` 逐字节一致。
+pub fn ext_workspace_hash(workspace: &str) -> String {
+    crate::md5::md5_hex(fs_path_norm(workspace).as_bytes())
+}
+
+/// 对齐 `path.normalize(URI.file(p).fsPath)`：反斜杠、折叠重复分隔符、去尾部 `\`。
+fn fs_path_norm(workspace: &str) -> String {
+    let mut s = workspace.trim().replace('/', "\\");
+    while s.contains("\\\\") {
+        s = s.replace("\\\\", "\\");
+    }
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s
+}
+
+/// CLI 项目目录名：cwd 去掉 `:`，`\` 与 `/` 换成 `-`。
+pub fn cli_project_dir_name(cwd: &str) -> String {
+    cwd.trim().replace(':', "").replace(['\\', '/'], "-")
+}
+
+/// 迁移结果。
+fn migrate_backup_dir(env: &ToolEnv) -> PathBuf {
+    env.new_backup_dir("workspace-migrate")
+}
+
+/// 迁移一条会话的工作目录。
+pub fn migrate_workspace(
+    source: &str,
+    session_id: &str,
+    new_workspace: &str,
+) -> Result<Value, String> {
+    let env = ToolEnv::real();
+    migrate_workspace_with_env(&env, source.trim(), session_id, new_workspace.trim())
+}
+
+fn migrate_workspace_with_env(
+    env: &ToolEnv,
+    source: &str,
+    session_id: &str,
+    new_workspace: &str,
+) -> Result<Value, String> {
+    if new_workspace.is_empty() {
+        return Err("新的工作目录不能为空".to_string());
+    }
+    match source {
+        SOURCE_VSCODE_EXT | SOURCE_CODEBUDDY_IDE => {
+            migrate_ext(env, source, session_id, new_workspace)
+        }
+        SOURCE_CODEBUDDY_CLI => migrate_cli(env, session_id, new_workspace),
+        other => Err(format!("暂不支持迁移该来源的会话：{other}")),
+    }
+}
+
+fn migrate_ext(
+    env: &ToolEnv,
+    source: &str,
+    session_id: &str,
+    new_ws: &str,
+) -> Result<Value, String> {
+    let key = parse_ext_key(source, session_id)?;
+    let root = env.ext_root()?;
+    let seg = ext_segment(source).ok_or_else(|| unsupported_source_error(source))?;
+
+    let old_ws_dir = ext_ws_dir(root, source, &key)?;
+    let old_conv_dir = old_ws_dir.join(&key.conv_id);
+    let new_hash = ext_workspace_hash(new_ws);
+    let ns_is_ws = decode_ns_workspace(&key.ns).is_some();
+    let new_ns = if ns_is_ws {
+        // default 账号：ns = base64(旧工作区路径)，需按新路径重算
+        use base64::{engine::general_purpose, Engine as _};
+        general_purpose::STANDARD.encode(new_ws.as_bytes())
+    } else {
+        key.ns.clone()
+    };
+    let new_ws_dir = root
+        .join(&key.uid)
+        .join(seg)
+        .join(&new_ns)
+        .join("history")
+        .join(&new_hash);
+    let new_conv_dir = new_ws_dir.join(&key.conv_id);
+
+    // 工作区未变化则直接返回
+    let ctx = inspect_ext_conv(root, source, &key).ok();
+    let old_workspace = ctx.as_ref().and_then(|c| c.workspace.clone());
+    if old_workspace
+        .as_deref()
+        .map(|w| fs_path_norm(w).eq_ignore_ascii_case(&fs_path_norm(new_ws)))
+        .unwrap_or(false)
+        && !ns_is_ws
+    {
+        return Ok(json!({
+            "ok": true, "changed": false,
+            "source": source, "sessionId": session_id,
+            "from": old_workspace, "to": new_ws,
+            "steps": ["工作目录未变化，无需迁移"],
+            "warnings": [],
+            "backup": Value::Null,
+        }));
+    }
+
+    let backup_dir = migrate_backup_dir(env);
+    std::fs::create_dir_all(&backup_dir).map_err(|e| format!("创建迁移备份目录失败：{e}"))?;
+    let mut steps: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    // 1) 备份数据库与会话正文目录
+    let db_path = ext_db_path(root, source, &key.uid)?;
+    if db_path.is_file() {
+        backup_ext_db(root, source, &key.uid, &backup_dir)?;
+        steps.push("已备份 codebuddy.db".to_string());
+    }
+    if old_conv_dir.is_dir() {
+        let dst = backup_dir.join("conv").join(&key.conv_id);
+        copy_path(&old_conv_dir, &dst)?;
+        steps.push("已备份会话正文目录".to_string());
+    }
+
+    // 2) 搬会话正文目录
+    if old_conv_dir.is_dir() {
+        if old_conv_dir == new_conv_dir {
+            steps.push("正文目录位置未变，跳过搬移".to_string());
+        } else {
+            if new_conv_dir.exists() {
+                return Err(format!(
+                    "目标位置已存在同名会话目录，已中止以免覆盖：{}",
+                    new_conv_dir.display()
+                ));
+            }
+            move_path(&old_conv_dir, &new_conv_dir)?;
+            steps.push(format!("会话正文目录已搬至 {}", new_ws_dir.display()));
+        }
+    } else {
+        warnings.push("未找到旧会话正文目录，仅更新索引 / 数据库".to_string());
+    }
+
+    // 3) 更新两处历史索引
+    migrate_ext_index_entries(&key, &old_ws_dir, &new_ws_dir)?;
+    steps.push("已更新历史索引 index.json".to_string());
+
+    // 4) 改写数据库工作区列
+    if db_path.is_file() {
+        update_ext_workspace_columns(&db_path, &key, new_ws)?;
+        steps.push("已改写 codebuddy.db 工作区列并递增 revision".to_string());
+    } else {
+        warnings.push("该账号没有 codebuddy.db，仅处理历史目录与索引".to_string());
+    }
+
+    // 5) 本地状态里的该会话复合键若引用了旧 ns，清理旧键（如果有 stash 等）
+    let _ = source;
+
+    Ok(json!({
+        "ok": true,
+        "changed": true,
+        "source": source,
+        "sessionId": session_id,
+        "from": old_workspace,
+        "to": new_ws,
+        "oldDir": old_conv_dir.display().to_string(),
+        "newDir": new_conv_dir.display().to_string(),
+        "backup": backup_dir.display().to_string(),
+        "steps": steps,
+        "warnings": warnings,
+    }))
+}
+
+/// 把会话条目从旧 ws 索引移到新 ws 索引（去重 + 维护 `current`）。
+fn migrate_ext_index_entries(
+    key: &ExtKey,
+    old_ws_dir: &Path,
+    new_ws_dir: &Path,
+) -> Result<(), String> {
+    let old_index = old_ws_dir.join("index.json");
+    let new_index = new_ws_dir.join("index.json");
+
+    let mut entry: Option<Value> = None;
+    let mut old_doc: Option<Value> = None;
+    if let Some(mut doc) = read_json(&old_index) {
+        // 先算出是否移除、以及移除后的新 current，再统一改写，避免同时可变/不可变借用。
+        let mut removed = false;
+        let mut next_current: Option<String> = None;
+        if let Some(convs) = doc.get_mut("conversations").and_then(Value::as_array_mut) {
+            if let Some(pos) = convs
+                .iter()
+                .position(|c| c.get("id").and_then(Value::as_str) == Some(key.conv_id.as_str()))
+            {
+                entry = Some(convs.remove(pos));
+                removed = true;
+            }
+            if removed {
+                next_current = convs
+                    .first()
+                    .and_then(|c| c.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+        }
+        if removed {
+            let current_was_target = doc.get("current").and_then(Value::as_str)
+                == Some(key.conv_id.as_str());
+            if current_was_target {
+                if let Some(obj) = doc.as_object_mut() {
+                    obj.insert(
+                        "current".to_string(),
+                        Value::String(next_current.unwrap_or_default()),
+                    );
+                }
+            }
+        }
+        old_doc = Some(doc);
+    }
+
+    std::fs::create_dir_all(new_ws_dir).map_err(|e| format!("创建目标 ws 目录失败：{e}"))?;
+    let mut new_doc = read_json(&new_index)
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({ "conversations": [], "current": "" }));
+    if !new_doc.get("conversations").map(Value::is_array).unwrap_or(false) {
+        new_doc["conversations"] = json!([]);
+    }
+    if let Some(e) = entry {
+        let convs = new_doc["conversations"].as_array_mut().unwrap();
+        if !convs
+            .iter()
+            .any(|c| c.get("id").and_then(Value::as_str) == Some(key.conv_id.as_str()))
+        {
+            convs.push(e);
+        }
+        if new_doc.get("current").and_then(Value::as_str).unwrap_or("").is_empty() {
+            new_doc["current"] = Value::String(key.conv_id.clone());
+        }
+    }
+    write_json_atomic(&new_index, &new_doc)?;
+    if let Some(doc) = old_doc {
+        write_json_atomic(&old_index, &doc)?;
+    }
+    Ok(())
+}
+
+/// 改写 `conversations` 的工作区五列，保持乐观锁语义（head_revision +1）。
+fn update_ext_workspace_columns(
+    db_path: &Path,
+    key: &ExtKey,
+    new_ws: &str,
+) -> Result<(), String> {
+    let conn = db::open_rw(db_path)?;
+    let (wkey, wuri, wauth, wdisplay) = workspace_identity(new_ws)?;
+    db::in_transaction(&conn, || {
+        let rev = next_revision(&conn)?;
+        let affected = conn
+            .execute(
+                "UPDATE conversations SET workspace = ?1, workspace_key = ?2, workspace_uri = ?3, \
+                 workspace_authority = ?4, workspace_display_name = ?5, revision = ?6, \
+                 updated_by = ?7 WHERE id = ?8 AND user_id = ?9",
+                params![
+                    new_ws,
+                    wkey,
+                    wuri,
+                    wauth,
+                    wdisplay,
+                    rev,
+                    EXT_UPDATED_BY,
+                    key.conv_id,
+                    key.uid
+                ],
+            )
+            .map_err(db_err)?;
+        if affected == 0 {
+            return Err("数据库中没有找到这条会话，未改写工作区".to_string());
+        }
+        Ok(())
+    })
+}
+
+fn migrate_cli(env: &ToolEnv, session_id: &str, new_ws: &str) -> Result<Value, String> {
+    let key = parse_cli_key(session_id)?;
+    let old_file = cli_session_path(env, &key);
+    if !old_file.is_file() {
+        return Err(format!("未找到会话文件：{}", old_file.display()));
+    }
+    let old_rollback = cli_rollback_path(env, &key);
+    let old_side = cli_side_dir(env, &key);
+
+    let new_proj = cli_project_dir_name(new_ws);
+    let new_dir = env.cli_projects.join(&new_proj);
+    let new_file = new_dir.join(format!("{}.jsonl", key.sid));
+
+    let backup_dir = migrate_backup_dir(env);
+    let dst = backup_dir.join("cli");
+    copy_path(&old_file, &dst.join(format!("{}.jsonl", key.sid)))?;
+    if old_rollback.is_file() {
+        let _ = copy_path(&old_rollback, &dst.join(format!("{}.file-rollback.ndjson", key.sid)));
+    }
+    if old_side.is_dir() {
+        let _ = copy_path(&old_side, &dst.join(&key.sid));
+    }
+
+    std::fs::create_dir_all(&new_dir).map_err(|e| format!("创建目标项目目录失败：{e}"))?;
+    if new_file.exists() && new_file != old_file {
+        return Err(format!("目标位置已存在同名会话文件：{}", new_file.display()));
+    }
+    rewrite_cli_cwd(&old_file, &new_file, new_ws)?;
+
+    if old_file != new_file {
+        if old_rollback.is_file() {
+            let _ = move_path(&old_rollback, &new_dir.join(format!("{}.file-rollback.ndjson", key.sid)));
+        }
+        if old_side.is_dir() {
+            let _ = move_path(&old_side, &new_dir.join(&key.sid));
+        }
+        let _ = remove_path(&old_file);
+        let old_proj_dir = env.cli_projects.join(&key.proj);
+        if old_proj_dir.is_dir()
+            && std::fs::read_dir(&old_proj_dir)
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(false)
+        {
+            let _ = std::fs::remove_dir(&old_proj_dir);
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "changed": true,
+        "source": SOURCE_CODEBUDDY_CLI,
+        "sessionId": session_id,
+        "from": key.proj,
+        "to": new_proj,
+        "oldDir": old_file.display().to_string(),
+        "newDir": new_file.display().to_string(),
+        "backup": backup_dir.display().to_string(),
+        "steps": ["已备份 CLI 会话文件", "已改写每行 cwd 并搬移文件"],
+        "warnings": [],
+    }))
+}
+
+/// 逐行改写 CLI jsonl 里的 `cwd` 字段并写到 `dst`。
+fn rewrite_cli_cwd(src: &Path, dst: &Path, new_ws: &str) -> Result<(), String> {
+    let file = std::fs::File::open(src).map_err(|e| format!("读取会话文件失败：{e}"))?;
+    let reader = BufReader::with_capacity(256 * 1024, file);
+    let tmp = dst.with_extension("jsonl.nexum-tmp");
+    let out = std::fs::File::create(&tmp).map_err(|e| format!("创建目标文件失败：{e}"))?;
+    let mut writer = BufWriter::new(out);
+    for line in reader.lines() {
+        let line = line.map_err(|e| format!("读取行失败：{e}"))?;
+        if line.trim().is_empty() {
+            writer.write_all(b"\n").map_err(|e| format!("写入失败：{e}"))?;
+            continue;
+        }
+        let out_line = match serde_json::from_str::<Value>(&line) {
+            Ok(mut v) if v.get("cwd").map(Value::is_string).unwrap_or(false) => {
+                v["cwd"] = Value::String(new_ws.to_string());
+                serde_json::to_string(&v).map_err(|e| format!("序列化行失败：{e}"))?
+            }
+            _ => line,
+        };
+        writer
+            .write_all(out_line.as_bytes())
+            .and_then(|_| writer.write_all(b"\n"))
+            .map_err(|e| format!("写入失败：{e}"))?;
+    }
+    writer.flush().map_err(|e| format!("刷新失败：{e}"))?;
+    drop(writer);
+    std::fs::rename(&tmp, dst).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("替换会话文件失败：{e}")
+    })
+}
+
+/// 探测目标工作目录是否合法（存在、是目录、绝对路径）。
+pub fn probe_workspace(path: &str) -> Value {
+    let p = Path::new(path.trim());
+    json!({
+        "path": path,
+        "exists": p.exists(),
+        "isDir": p.is_dir(),
+        "absolute": p.is_absolute(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3600,6 +4003,124 @@ mod tests {
             .unwrap()
             .iter()
             .all(|s| s["convId"] != sid));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrate_ext_moves_dir_index_and_db_columns() {
+        let fx = ExtFixture::new("migrate-ext");
+        let key = fx.key(fx.conv_a);
+
+        // 旧目录存在，新目录不存在
+        let old_conv_dir = fx.ws_dir().join(fx.conv_a);
+        assert!(old_conv_dir.is_dir());
+        let new_ws = "e:/project/renamed";
+        let new_hash = ext_workspace_hash(new_ws);
+        // 夹具 uid=uid-test / ns=ns-test（非 base64），ns 保持不变
+        let new_ws_dir = fx.seg_dir().join(fx.ns).join("history").join(&new_hash);
+        let new_conv_dir = new_ws_dir.join(fx.conv_a);
+        assert!(!new_conv_dir.exists());
+
+        let r = migrate_workspace_with_env(&fx.env, "vscode-ext", &key, new_ws).unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["changed"], true);
+
+        // 1) 正文目录已搬移到新 hash 目录
+        assert!(!old_conv_dir.exists(), "旧目录应已移除");
+        assert!(new_conv_dir.is_dir(), "新目录应已建立");
+        assert!(new_conv_dir.join("messages").join("m1.json").is_file());
+
+        // 2) 数据库工作区列已改写
+        let row = fx.row(fx.conv_a).unwrap();
+        assert_eq!(row.workspace.as_deref(), Some(new_ws));
+        // revision 递增（夹具初始 2 → 迁移后应 > 2）
+        assert!(row.revision > 2, "revision 应递增，实际 {}", row.revision);
+        let (head, updated) = fx.meta();
+        assert_eq!(head, 11, "head_revision 应 +1");
+        assert_eq!(updated, 1, "updated_by 应为 nexum");
+
+        // 3) 新索引含该会话、旧索引已移除
+        let new_index = read_json(&new_ws_dir.join("index.json")).unwrap();
+        let convs = new_index["conversations"].as_array().unwrap();
+        assert!(convs.iter().any(|c| c["id"] == fx.conv_a));
+
+        // 4) 列表按新工作区显示
+        let s = fx.session(fx.conv_a);
+        assert_eq!(s["workspace"], new_ws);
+
+        // 5) 备份目录已生成
+        assert!(!r["backup"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrate_ext_uses_md5_hash_matching_extension() {
+        // 与扩展 hashIdeMainWorkspace 对齐：md5(fsPath)
+        assert_eq!(
+            ext_workspace_hash("e:/project/KiCad-PCBpy"),
+            "bf1b269c6c26e5d770816f8aba8283f1"
+        );
+        assert_eq!(
+            ext_workspace_hash("e:\\project\\KiCad-PCBpy"),
+            "bf1b269c6c26e5d770816f8aba8283f1"
+        );
+        assert_eq!(
+            ext_workspace_hash("e:/project/blender-3Dpy/"),
+            "1065a5116074001917191cb182fca1a8"
+        );
+    }
+
+    #[test]
+    fn migrate_cli_rewrites_cwd_and_moves_file() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!(
+            "nexum-cli-migrate-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let projects = base.join("projects");
+        let old_proj = "e-project-old";
+        let sid = "sess-1";
+        let proj_dir = projects.join(old_proj);
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let file = proj_dir.join(format!("{sid}.jsonl"));
+        let lines = vec![
+            json!({"type":"session-meta","id":"m0","sessionId":sid,"cwd":"e:/project/old"}),
+            json!({"type":"message","id":"m1","role":"user","sessionId":sid,"cwd":"e:/project/old","content":"hi"}),
+        ];
+        let mut f = std::fs::File::create(&file).unwrap();
+        for l in &lines {
+            writeln!(f, "{}", serde_json::to_string(l).unwrap()).unwrap();
+        }
+        drop(f);
+
+        let env = ToolEnv {
+            ext_root: None,
+            cli_projects: projects.clone(),
+            state_path: base.join("state.json"),
+            cli_trash_root: base.join("cli-trash"),
+            backup_root: base.join("backups"),
+        };
+        let key = composite_key(SOURCE_CODEBUDDY_CLI, "", old_proj, "", sid);
+        let new_ws = "e:/project/new";
+        let r = migrate_workspace_with_env(&env, SOURCE_CODEBUDDY_CLI, &key, new_ws).unwrap();
+        assert_eq!(r["changed"], true);
+
+        let new_proj = cli_project_dir_name(new_ws);
+        assert_eq!(new_proj, "e-project-new");
+        let new_file = projects.join(&new_proj).join(format!("{sid}.jsonl"));
+        assert!(new_file.is_file(), "文件应搬到新项目目录");
+        assert!(!file.exists(), "旧文件应移除");
+
+        // 所有行的 cwd 都应改成新路径
+        let content = std::fs::read_to_string(&new_file).unwrap();
+        for line in content.lines().filter(|l| !l.trim().is_empty()) {
+            let v: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["cwd"], new_ws);
+        }
+        // 旧空项目目录应被清理
+        assert!(!proj_dir.exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }
