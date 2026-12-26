@@ -3023,34 +3023,68 @@ fn migrate_ext(
         steps.push("已备份会话正文目录".to_string());
     }
 
-    // 2) 搬会话正文目录
-    if old_conv_dir.is_dir() {
-        if old_conv_dir == new_conv_dir {
+    // 2) 搬会话正文目录并合并历史索引（源=重命名后的哈希目录，目标=用户要迁到的新目录，
+    //    两者都可能有 data，按「读→合并→清理源」进行，绝不直接报错覆盖）
+    let mut physically_moved = false;
+    if old_conv_dir.is_dir() || old_ws_dir.is_dir() {
+        if old_ws_dir == new_ws_dir {
             steps.push("正文目录位置未变，跳过搬移".to_string());
         } else {
-            if new_conv_dir.exists() {
-                return Err(format!(
-                    "目标位置已存在同名会话目录，已中止以免覆盖：{}",
-                    new_conv_dir.display()
+            physically_moved = move_ext_dir(&old_ws_dir, &new_ws_dir, &key.conv_id, &new_hash)?;
+            if physically_moved {
+                steps.push(format!("会话正文目录已搬至 / 合并到 {}", new_ws_dir.display()));
+            } else {
+                steps.push(format!(
+                    "会话正文已在目标工作区目录中，无需搬移（{}）",
+                    new_ws_dir.display()
                 ));
             }
-            move_path(&old_conv_dir, &new_conv_dir)?;
-            steps.push(format!("会话正文目录已搬至 {}", new_ws_dir.display()));
         }
     } else {
         warnings.push("未找到旧会话正文目录，仅更新索引 / 数据库".to_string());
     }
 
-    // 3) 更新两处历史索引
-    migrate_ext_index_entries(&key, &old_ws_dir, &new_ws_dir)?;
-    steps.push("已更新历史索引 index.json".to_string());
-
-    // 4) 改写数据库工作区列
+    // 3) 改写数据库工作区列
+    let mut db_updated = false;
     if db_path.is_file() {
-        update_ext_workspace_columns(&db_path, &key, new_ws)?;
-        steps.push("已改写 codebuddy.db 工作区列并递增 revision".to_string());
+        match update_ext_workspace_columns(&db_path, &key, new_ws) {
+            Ok(0) => {
+                // 会话只存在于历史索引、数据库没有对应行：这是正常的「旧版索引」会话。
+                warnings.push(
+                    "这条会话只存在于历史索引，codebuddy.db 里没有对应记录，已改好索引与目录（原平台按工作区重新扫描即可）"
+                        .to_string(),
+                );
+                steps.push("已更新历史索引与目录（数据库无对应行，跳过）".to_string());
+            }
+            Ok(_) => {
+                db_updated = true;
+                steps.push("已改写 codebuddy.db 工作区列并递增 revision".to_string());
+            }
+            Err(e) => return Err(e),
+        }
     } else {
         warnings.push("该账号没有 codebuddy.db，仅处理历史目录与索引".to_string());
+    }
+
+    // 4) 改写会话正文里内嵌的「Workspace Folder:」工作区提示（列表正是从这里兜底读工作区）。
+    //    只在源目录（旧哈希）与目标目录（新哈希）里找这条会话的正文，改完即就近覆盖旧提示。
+    let from_ws_for_hint: Option<String> = old_workspace
+        .clone()
+        .filter(|w| !w.trim().is_empty());
+    let mut hint_targets: Vec<PathBuf> = Vec::new();
+    if new_conv_dir.is_dir() {
+        hint_targets.push(new_conv_dir.clone());
+    }
+    if old_conv_dir.is_dir() && old_conv_dir != new_conv_dir {
+        hint_targets.push(old_conv_dir.clone());
+    }
+    let mut msg_files_rewritten = 0usize;
+    for dir in &hint_targets {
+        msg_files_rewritten +=
+            rewrite_conv_message_workspace(dir, from_ws_for_hint.as_deref(), new_ws);
+    }
+    if msg_files_rewritten > 0 {
+        steps.push(format!("已改写 {} 个消息文件里的工作区提示", msg_files_rewritten));
     }
 
     // 5) 本地状态里的该会话复合键若引用了旧 ns，清理旧键（如果有 stash 等）
@@ -3058,7 +3092,7 @@ fn migrate_ext(
 
     Ok(json!({
         "ok": true,
-        "changed": true,
+        "changed": physically_moved || db_updated || msg_files_rewritten > 0,
         "source": source,
         "sessionId": session_id,
         "from": old_workspace,
@@ -3071,84 +3105,297 @@ fn migrate_ext(
     }))
 }
 
-/// 把会话条目从旧 ws 索引移到新 ws 索引（去重 + 维护 `current`）。
-fn migrate_ext_index_entries(
-    key: &ExtKey,
-    old_ws_dir: &Path,
-    new_ws_dir: &Path,
-) -> Result<(), String> {
-    let old_index = old_ws_dir.join("index.json");
-    let new_index = new_ws_dir.join("index.json");
-
-    let mut entry: Option<Value> = None;
-    let mut old_doc: Option<Value> = None;
-    if let Some(mut doc) = read_json(&old_index) {
-        // 先算出是否移除、以及移除后的新 current，再统一改写，避免同时可变/不可变借用。
-        let mut removed = false;
-        let mut next_current: Option<String> = None;
-        if let Some(convs) = doc.get_mut("conversations").and_then(Value::as_array_mut) {
-            if let Some(pos) = convs
-                .iter()
-                .position(|c| c.get("id").and_then(Value::as_str) == Some(key.conv_id.as_str()))
-            {
-                entry = Some(convs.remove(pos));
-                removed = true;
-            }
-            if removed {
-                next_current = convs
-                    .first()
-                    .and_then(|c| c.get("id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-            }
-        }
-        if removed {
-            let current_was_target = doc.get("current").and_then(Value::as_str)
-                == Some(key.conv_id.as_str());
-            if current_was_target {
-                if let Some(obj) = doc.as_object_mut() {
-                    obj.insert(
-                        "current".to_string(),
-                        Value::String(next_current.unwrap_or_default()),
-                    );
+/// 把一个 ws 的 `index.json` 里的会话条目取出（`want` 为空表示全部取出）。
+///
+/// 返回 `(被取出的条目, 该条目原本是否为 current)`。只读，不改动原文件——
+/// 因为源工作区可能已经是「重命名后」的新哈希目录，不能先删再搬（否则会丢数据）。
+fn take_ext_index_entries(
+    index: &Path,
+    want: &HashSet<String>,
+) -> (Vec<Value>, bool) {
+    let Some(mut doc) = read_json(index) else {
+        return (Vec::new(), false);
+    };
+    let current = doc
+        .get("current")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut taken: Vec<Value> = Vec::new();
+    let mut current_taken = false;
+    if let Some(convs) = doc.get_mut("conversations").and_then(Value::as_array_mut) {
+        let mut keep: Vec<Value> = Vec::with_capacity(convs.len());
+        for c in convs.drain(..) {
+            let id = c.get("id").and_then(Value::as_str).unwrap_or("");
+            let hit = want.is_empty() || want.contains(id);
+            if hit {
+                if id == current {
+                    current_taken = true;
                 }
+                taken.push(c);
+            } else {
+                keep.push(c);
             }
         }
-        old_doc = Some(doc);
+        *convs = keep;
     }
+    (taken, current_taken)
+}
 
-    std::fs::create_dir_all(new_ws_dir).map_err(|e| format!("创建目标 ws 目录失败：{e}"))?;
-    let mut new_doc = read_json(&new_index)
+/// 把 `entries` 合并进目标 `index.json`（去重；必要时维护 `current`）。
+fn put_ext_index_entries(
+    index: &Path,
+    entries: &[Value],
+    set_current: Option<&str>,
+) -> Result<(), String> {
+    if let Some(parent) = index.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目标 ws 目录失败：{e}"))?;
+    }
+    let mut doc = read_json(index)
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({ "conversations": [], "current": "" }));
-    if !new_doc.get("conversations").map(Value::is_array).unwrap_or(false) {
-        new_doc["conversations"] = json!([]);
+    if !doc.get("conversations").map(Value::is_array).unwrap_or(false) {
+        doc["conversations"] = json!([]);
     }
-    if let Some(e) = entry {
-        let convs = new_doc["conversations"].as_array_mut().unwrap();
-        if !convs
-            .iter()
-            .any(|c| c.get("id").and_then(Value::as_str) == Some(key.conv_id.as_str()))
-        {
-            convs.push(e);
+    if !entries.is_empty() {
+        let convs = doc["conversations"].as_array_mut().unwrap();
+        for e in entries {
+            let id = e.get("id").and_then(Value::as_str).unwrap_or("");
+            if id.is_empty() {
+                continue;
+            }
+            if !convs.iter().any(|c| c.get("id").and_then(Value::as_str) == Some(id)) {
+                convs.push(e.clone());
+            }
         }
-        if new_doc.get("current").and_then(Value::as_str).unwrap_or("").is_empty() {
-            new_doc["current"] = Value::String(key.conv_id.clone());
+        if doc.get("current").and_then(Value::as_str).unwrap_or("").is_empty() {
+            if let Some(cur) = set_current.or_else(|| entries.first().and_then(|e| e.get("id")).and_then(Value::as_str)) {
+                doc["current"] = Value::String(cur.to_string());
+            }
         }
     }
-    write_json_atomic(&new_index, &new_doc)?;
-    if let Some(doc) = old_doc {
-        write_json_atomic(&old_index, &doc)?;
+    write_json_atomic(index, &doc)
+}
+
+/// 递归改写 JSON 字符串值里的 `Workspace Folder:` 行（其余内容原样保留）。
+///
+/// 扩展把会话的工作目录以 `Workspace Folder: <path>` 的形式嵌在消息正文的
+/// `<user_info>` 上下文块里（`message` 字段还被二次 JSON 编码成字符串），
+/// Nexum 列表正是从这里兜底读取工作区。迁移时同步改写它，才能真正让「原平台
+/// 再次打开这条会话」时看到新的工作目录。只替换该行，绝不触碰其他内容。
+fn rewrite_workspace_hint_in_json(value: &mut Value, from_norm: Option<&str>, to: &str) -> bool {
+    match value {
+        Value::String(s) => {
+            // 扩展把 message 二次编码成字符串（`"message": "{\"content\":...}"`），
+            // 先尝试把它当内嵌 JSON 递归展开，里面的 text 才会露出真实换行。
+            let trimmed = s.trim_start();
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                if let Ok(mut inner) = serde_json::from_str::<Value>(s) {
+                    if rewrite_workspace_hint_in_json(&mut inner, from_norm, to) {
+                        if let Ok(ser) = serde_json::to_string(&inner) {
+                            *s = ser;
+                            return true;
+                        }
+                    }
+                }
+            }
+            if let Some(ns) = rewrite_workspace_hint_in_str(s, from_norm, to) {
+                *s = ns;
+                return true;
+            }
+            false
+        }
+        Value::Array(arr) => {
+            let mut changed = false;
+            for v in arr.iter_mut() {
+                changed |= rewrite_workspace_hint_in_json(v, from_norm, to);
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            for (_, v) in map.iter_mut() {
+                changed |= rewrite_workspace_hint_in_json(v, from_norm, to);
+            }
+            changed
+        }
+        _ => false,
     }
-    Ok(())
+}
+
+/// 字符串级改写：把 `Workspace Folder:` 行的值换成新路径。
+/// `from_norm` 为 Some 时仅当当前值等于旧工作区才改写；None 时该行统一改为新路径。
+/// 行终止符兼容真实换行 `\n` 与字面量 `\n`（双引号转义后的两字符）。
+fn rewrite_workspace_hint_in_str(s: &str, from_norm: Option<&str>, to: &str) -> Option<String> {
+    let needle = "Workspace Folder:";
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    let mut changed = false;
+    while let Some(pos) = rest.find(needle) {
+        out.push_str(&rest[..pos + needle.len()]);
+        let after = &rest[pos + needle.len()..];
+        let spaces = after.len() - after.trim_start_matches(' ').len();
+        out.push_str(&after[..spaces]);
+        let val_rest = &after[spaces..];
+        let (val, term, consumed) = split_value_line(val_rest);
+        let matches = !val.is_empty()
+            && fs_path_norm(val) != fs_path_norm(to)
+            && from_norm
+                .map(|f| fs_path_norm(val).eq_ignore_ascii_case(f))
+                .unwrap_or(true);
+        if matches {
+            out.push_str(to);
+            changed = true;
+        } else {
+            out.push_str(val);
+        }
+        out.push_str(term);
+        rest = &val_rest[consumed..];
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+}
+
+/// 从 `Workspace Folder:` 之后切出 (值, 终止符, 已消费长度)。
+/// 终止符可为真实换行 `\n`、字面量 `\n`（反斜杠+n）或空（到结尾）。
+fn split_value_line(s: &str) -> (&str, &str, usize) {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            return (&s[..i], "\n", i + 1);
+        }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'n' {
+            return (&s[..i], &s[i..i + 2], i + 2);
+        }
+        i += 1;
+    }
+    (s, "", s.len())
+}
+
+/// 改写某条会话正文目录里所有消息文件的工作区提示（`Workspace Folder:`）。
+/// 返回改写的文件数。只处理能解析为 JSON 的 `*.json`，出错的文件跳过不阻塞迁移。
+fn rewrite_conv_message_workspace(conv_dir: &Path, from_ws: Option<&str>, to_ws: &str) -> usize {
+    if !conv_dir.is_dir() {
+        return 0;
+    }
+    let from_norm = from_ws.map(fs_path_norm);
+    let msgs_dir = conv_dir.join("messages");
+    let dir = if msgs_dir.is_dir() { msgs_dir } else { conv_dir.to_path_buf() };
+    let mut count = 0usize;
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if rewrite_workspace_hint_in_json(&mut value, from_norm.as_deref(), to_ws) {
+            let serialized = match serde_json::to_string(&value) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let tmp = path.with_extension("json.nexum-tmp");
+            if std::fs::write(&tmp, serialized).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// 把**单条会话**从源 ws 目录迁到目标 ws 目录（只搬这一条，不动同工作区的其他会话）。
+///
+/// 现实里常见「用户先把物理目录改名」的情况：源哈希目录（旧路径）可能只剩一个陈旧
+/// index.json、真正的会话正文其实已经躺在目标哈希目录里了。因此这里步步为营：
+/// - 正文目录：源有、目标无 → 搬；目标已有 → 保留（视为同一份数据，不覆盖）；
+///   源也没有 → 跳过（数据可能早已在目标）。
+/// - 索引：把该会话条目从源 index 取出并入目标 index（去重、维护 current），
+///   源 index 里的这一条被移除，其余会话原样保留。
+///
+/// 全程不删除源工作区目录、不覆盖目标已有数据，绝不因为「目标已存在」而丢数据或报错。
+/// 返回是否真的搬迁了正文目录（用于向调用方如实说明「无需搬移」）。
+fn move_ext_dir(
+    old_ws_dir: &Path,
+    new_ws_dir: &Path,
+    conv_id: &str,
+    _new_hash: &str,
+) -> Result<bool, String> {
+    if old_ws_dir == new_ws_dir {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(new_ws_dir).map_err(|e| format!("创建目标 ws 目录失败：{e}"))?;
+
+    // 1) 正文目录
+    let old_conv = old_ws_dir.join(conv_id);
+    let new_conv = new_ws_dir.join(conv_id);
+    let mut moved = false;
+    if old_conv.is_dir() && !new_conv.exists() {
+        move_path(&old_conv, &new_conv)?;
+        moved = true;
+    }
+
+    // 2) 索引条目：从源取出该会话，并入目标
+    let src_index = old_ws_dir.join("index.json");
+    let dst_index = new_ws_dir.join("index.json");
+    let want: HashSet<String> = HashSet::from([conv_id.to_string()]);
+    let (src_entry, src_current_taken) = take_ext_index_entries(&src_index, &want);
+
+    // 源 index 里这一条已被 take 移除，回写源 index（保留其余会话）；若原本是 current 则回退
+    if let Some(mut doc) = read_json(&src_index) {
+        if src_current_taken {
+            let next = doc
+                .get("conversations")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_default();
+            if let Some(obj) = doc.as_object_mut() {
+                obj.insert("current".to_string(), Value::String(next));
+            }
+        }
+        write_json_atomic(&src_index, &doc)?;
+    }
+
+    // 目标 index：登记该会话（无条目则确保文件存在）
+    let set_current = Some(conv_id);
+    put_ext_index_entries(&dst_index, &src_entry, set_current)?;
+
+    // 兜底：目标有该会话目录但索引仍没登记（例如数据早已在目标、源索引也是空的）
+    if new_conv.is_dir() {
+        let registered = read_json(&dst_index)
+            .as_ref()
+            .and_then(|v| v.get("conversations"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().any(|c| c.get("id").and_then(Value::as_str) == Some(conv_id)))
+            .unwrap_or(false);
+        if !registered {
+            let minimal = json!({ "id": conv_id, "type": "craft" });
+            let _ = put_ext_index_entries(&dst_index, &[minimal], Some(conv_id));
+        }
+    }
+    Ok(moved)
 }
 
 /// 改写 `conversations` 的工作区五列，保持乐观锁语义（head_revision +1）。
+///
+/// 返回受影响行数。`affected == 0` 表示这条会话只存在于历史索引、`codebuddy.db`
+/// 里并没有对应行（例如「旧版索引」会话）——这是正常情况，不是错误，调用方据此
+/// 给出提示即可，不应中断迁移。
 fn update_ext_workspace_columns(
     db_path: &Path,
     key: &ExtKey,
     new_ws: &str,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let conn = db::open_rw(db_path)?;
     let (wkey, wuri, wauth, wdisplay) = workspace_identity(new_ws)?;
     db::in_transaction(&conn, || {
@@ -3171,10 +3418,7 @@ fn update_ext_workspace_columns(
                 ],
             )
             .map_err(db_err)?;
-        if affected == 0 {
-            return Err("数据库中没有找到这条会话，未改写工作区".to_string());
-        }
-        Ok(())
+        Ok(affected)
     })
 }
 
@@ -4051,6 +4295,145 @@ mod tests {
 
         // 5) 备份目录已生成
         assert!(!r["backup"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrate_ext_index_only_session_succeeds_without_db_row() {
+        // 复现用户遇到的 bug：会话只存在于历史索引、codebuddy.db 没有对应行时，
+        // 迁移不应因为「数据库中没有找到这条会话」而失败，而应正常搬目录 + 改索引。
+        let fx = ExtFixture::new("migrate-indexonly");
+        // conv_legacy 只出现在 index.json 里（seed 未给它写 db 行）
+        let key = fx.key(fx.conv_legacy);
+        assert!(fx.row(fx.conv_legacy).is_none(), "夹具中 legacy 会话无 db 行");
+
+        let new_ws = "e:/project/renamed-legacy";
+        let new_hash = ext_workspace_hash(new_ws);
+        let new_ws_dir = fx.seg_dir().join(fx.ns).join("history").join(&new_hash);
+        let new_conv_dir = new_ws_dir.join(fx.conv_legacy);
+
+        let r = migrate_workspace_with_env(&fx.env, "vscode-ext", &key, new_ws).unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["changed"], true);
+
+        // 正文目录已搬到新哈希目录
+        assert!(new_conv_dir.is_dir(), "新目录应已建立");
+        assert!(new_conv_dir.join("messages").join("m1.json").is_file());
+        // 新索引含该会话
+        let idx = read_json(&new_ws_dir.join("index.json")).unwrap();
+        assert!(idx["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == fx.conv_legacy));
+        // 应有一条「仅索引、无数据库行」的提示，而不是报错
+        assert!(r["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("只存在于历史索引")));
+    }
+
+    #[test]
+    fn migrate_ext_source_already_renamed_into_hash_dir() {
+        // 复现「旧目录已被重命名」：用户先把物理目录改名，于是旧哈希目录只剩一个
+        // 空 index.json（{conversations:[],current:""}），真正的会话正文和索引已经在
+        // 目标哈希目录里。此时迁移到目标必须成功（且不覆盖、不报错）。
+        let fx = ExtFixture::new("migrate-renamed");
+        let conv = fx.conv_a;
+        let db_row = fx.row(conv).unwrap();
+        let key = fx.key(conv);
+
+        let new_ws = "E:\\project\\tencentMaps";
+        let new_hash = ext_workspace_hash(new_ws);
+        let new_ws_dir = fx.seg_dir().join(fx.ns).join("history").join(&new_hash);
+        std::fs::create_dir_all(&new_ws_dir).unwrap();
+
+        // 模拟「已重命名」：把会话正文目录从旧哈希目录搬到新哈希目录
+        let old_conv_dir = fx.ws_dir().join(conv);
+        std::fs::rename(&old_conv_dir, new_ws_dir.join(conv)).unwrap();
+        std::fs::write(
+            new_ws_dir.join("index.json"),
+            serde_json::to_string(&json!({
+                "conversations": [{ "id": conv, "name": "重命名后" }],
+                "current": conv,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // 旧哈希目录的索引被清空（与真实数据一致）
+        std::fs::write(
+            fx.ws_dir().join("index.json"),
+            "{\"conversations\":[],\"current\":\"\"}",
+        )
+        .unwrap();
+
+        // 迁移到「已经存在数据」的目标：不得报错、不得覆盖丢失
+        let r = migrate_workspace_with_env(&fx.env, "vscode-ext", &key, new_ws)
+            .expect("旧目录已重命名、目标已有数据时，迁移应成功合并而不是报错");
+        assert_eq!(r["changed"], true);
+
+        // 目标正文仍在，且索引里仍登记该会话
+        assert!(new_ws_dir.join(conv).join("messages").join("m1.json").is_file());
+        let idx = read_json(&new_ws_dir.join("index.json")).unwrap();
+        assert!(idx["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == conv));
+
+        // 数据库工作区已改写
+        let after = fx.row(conv).unwrap();
+        assert_eq!(after.workspace.as_deref(), Some(new_ws));
+        assert!(after.revision > db_row.revision, "revision 应递增");
+
+        // 旧哈希目录不再残留该会话正文（避免原平台按旧工作区又看到一份）
+        assert!(!old_conv_dir.exists(), "旧哈希目录不应残留该会话正文");
+    }
+
+    #[test]
+    fn migrate_ext_rewrites_message_workspace_hint() {
+        // 会话正文里内嵌的「Workspace Folder:」应随迁移改写为新路径（列表从这里兜底读工作区）。
+        let fx = ExtFixture::new("migrate-hint");
+        let conv = fx.conv_a;
+        let key = fx.key(conv);
+        let new_ws = "E:/project/renamed-hint";
+
+        let r = migrate_workspace_with_env(&fx.env, "vscode-ext", &key, new_ws).unwrap();
+        assert_eq!(r["changed"], true);
+
+        // 找到新哈希目录里这条会话的首个消息文件，确认 Workspace Folder 已是新路径
+        let new_hash = ext_workspace_hash(new_ws);
+        let conv_dir = fx.seg_dir().join(fx.ns).join("history").join(&new_hash).join(conv);
+        let msg = std::fs::read_to_string(conv_dir.join("messages").join("m1.json")).unwrap();
+        assert!(msg.contains(&format!("Workspace Folder: {}", new_ws)), "消息里的工作区提示应已改写: {msg}");
+        assert!(!msg.contains("Workspace Folder: e:/project/demo"), "旧工作区提示应已被替换");
+
+        // 列表按新工作区显示
+        let s = fx.session(conv);
+        assert_eq!(s["workspace"], new_ws);
+    }
+
+    #[test]
+    fn migrate_ext_hint_rewrite_without_readable_old_workspace() {
+        // 用户的实际情形：旧哈希目录已清空、拿不到旧工作区，仍应把正文里的 Workspace Folder 改成新路径。
+        let fx = ExtFixture::new("migrate-hint-noold");
+        let conv = fx.conv_a;
+        let key = fx.key(conv);
+        // 清空旧索引，模拟「目录已被重命名、旧哈希目录只剩空索引」
+        std::fs::write(fx.ws_dir().join("index.json"), "{\"conversations\":[],\"current\":\"\"}").unwrap();
+
+        let new_ws = "E:/project/tencentMaps";
+        let new_hash = ext_workspace_hash(new_ws);
+        let new_ws_dir = fx.seg_dir().join(fx.ns).join("history").join(&new_hash);
+        // 把会话正文先挪到目标哈希目录（模拟扩展已按新目录重建）
+        std::fs::rename(fx.ws_dir().join(conv), new_ws_dir.join(conv)).ok();
+        std::fs::create_dir_all(&new_ws_dir).ok();
+
+        let r = migrate_workspace_with_env(&fx.env, "vscode-ext", &key, new_ws).unwrap();
+        assert_eq!(r["changed"], true);
+
+        let msg = std::fs::read_to_string(new_ws_dir.join(conv).join("messages").join("m1.json")).unwrap();
+        assert!(msg.contains(&format!("Workspace Folder: {}", new_ws)), "即使拿不到旧工作区，也应改写提示: {msg}");
     }
 
     #[test]

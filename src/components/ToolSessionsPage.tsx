@@ -731,17 +731,11 @@ function WorkspaceMigrateDialog({
   }
 
   async function run() {
-    if (!changed) return;
     setBusy(true);
     setError(null);
     try {
       const r = await api.toolSessionMigrateWorkspace(source, session.id, next);
       setResult(r);
-      if (!r.changed) {
-        // 后端判定无需迁移（例如路径等价），直接结束。
-        onSaved("工作目录未变化，无需迁移");
-        return;
-      }
     } catch (e) {
       setError(errText(e));
     } finally {
@@ -751,19 +745,23 @@ function WorkspaceMigrateDialog({
 
   // 迁移成功后展示结果详情。
   if (result) {
+    const title = result.changed ? "迁移完成" : "无需迁移";
+    const summary = result.changed
+      ? "会话已迁移到新的工作目录，平台原始数据已同步更新。"
+      : "这条会话的正文已在目标工作区目录里，本次没有搬迁任何文件（未改写原平台数据）。";
     return (
       <Modal
         open
-        onClose={() => onSaved("会话工作目录已迁移")}
-        title="迁移完成"
-        subtitle="已改写平台原始数据"
+        onClose={() => onSaved(title)}
+        title={title}
+        subtitle={result.changed ? "已改写平台原始数据" : "未改动平台数据"}
         width={560}
         footer={
-          <Button onClick={() => onSaved("会话工作目录已迁移")}>完成</Button>
+          <Button onClick={() => onSaved(title)}>完成</Button>
         }
       >
         <div className="flex flex-col gap-3">
-          <Notice tone="ok">会话已迁移到新的工作目录，平台原始数据已同步更新。</Notice>
+          <Notice tone={result.changed ? "ok" : "info"}>{summary}</Notice>
           <div className="flex flex-col gap-1.5 text-[12px]" style={{ color: "var(--muted)" }}>
             {result.from ? (
               <div className="break-all">
@@ -779,12 +777,12 @@ function WorkspaceMigrateDialog({
               </span>
               {result.to}
             </div>
-            {result.oldDir && result.newDir ? (
+            {result.changed && result.oldDir && result.newDir ? (
               <div className="break-all">
                 <span className="font-medium" style={{ color: "var(--text)" }}>
-                  目录搬迁：
+                  目录位置：
                 </span>
-                {result.oldDir} → {result.newDir}
+                {result.newDir}
               </div>
             ) : null}
           </div>
