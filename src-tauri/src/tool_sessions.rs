@@ -41,13 +41,175 @@ pub const SOURCE_VSCODE_EXT: &str = "vscode-ext";
 pub const SOURCE_CODEBUDDY_IDE: &str = "codebuddy-ide";
 pub const SOURCE_CODEBUDDY_CLI: &str = "codebuddy-cli";
 
-fn source_label(source: &str) -> &'static str {
-    match source {
-        SOURCE_VSCODE_EXT => "VS Code CodeBuddy 插件",
-        SOURCE_CODEBUDDY_IDE => "CodeBuddy IDE",
-        SOURCE_CODEBUDDY_CLI => "CodeBuddy CLI",
-        _ => "工具会话",
+// ---------------------------------------------------------------------------
+// 工具来源适配器表
+//
+// 每个工具来源（VS Code 插件 / CodeBuddy IDE / CodeBuddy CLI）都在这里声明一行：
+// 展示标签、扩展目录段，以及 list / transcript / update / delete / restore / migrate
+// 六类操作的具体实现。新增来源 = 加一行 + 若干实现函数，上层命令与校验逻辑零改动。
+// ---------------------------------------------------------------------------
+
+struct ToolAdapter {
+    source: &'static str,
+    label: &'static str,
+    /// 扩展类来源在扩展数据根下的目录段（`VSCode` / `CodeBuddyIDE`），CLI 来源为 None。
+    segment: Option<&'static str>,
+    list: fn(&str, &ToolEnv) -> Result<Value, String>,
+    transcript: fn(&str, &str, Option<usize>, Option<usize>) -> Result<Value, String>,
+    update: fn(&ToolEnv, &str, &str, &Value) -> Result<Value, String>,
+    delete: fn(&ToolEnv, &str, &[String], bool) -> Result<Value, String>,
+    restore: fn(&ToolEnv, &str, &[String]) -> Result<Value, String>,
+    migrate: fn(&ToolEnv, &str, &str, &str) -> Result<Value, String>,
+}
+
+static ADAPTERS: &[ToolAdapter] = &[
+    ToolAdapter {
+        source: SOURCE_VSCODE_EXT,
+        label: "VS Code CodeBuddy 插件",
+        segment: Some("VSCode"),
+        list: list_ext,
+        transcript: transcript_ext_ad,
+        update: update_ext_at,
+        delete: delete_ext_ad,
+        restore: restore_ext,
+        migrate: migrate_ext,
+    },
+    ToolAdapter {
+        source: SOURCE_CODEBUDDY_IDE,
+        label: "CodeBuddy IDE",
+        segment: Some("CodeBuddyIDE"),
+        list: list_ext,
+        transcript: transcript_ext_ad,
+        update: update_ext_at,
+        delete: delete_ext_ad,
+        restore: restore_ext,
+        migrate: migrate_ext,
+    },
+    ToolAdapter {
+        source: SOURCE_CODEBUDDY_CLI,
+        label: "CodeBuddy CLI",
+        segment: None,
+        list: list_cli_ad,
+        transcript: transcript_cli_ad,
+        update: update_cli_ad,
+        delete: delete_cli_ad,
+        restore: restore_cli_ad,
+        migrate: migrate_cli_ad,
+    },
+];
+
+fn adapter_for(source: &str) -> Option<&'static ToolAdapter> {
+    let s = source.trim();
+    ADAPTERS.iter().find(|a| a.source == s)
+}
+
+// --- CLI 侧薄包装：把统一签名收敛到既有实现（CLI 实现本身不依赖 source） ---
+
+fn list_cli_ad(_source: &str, env: &ToolEnv) -> Result<Value, String> {
+    list_cli(env)
+}
+
+fn update_cli_ad(
+    env: &ToolEnv,
+    _source: &str,
+    session_key: &str,
+    patch: &Value,
+) -> Result<Value, String> {
+    update_cli_at(env, session_key, patch)
+}
+
+fn restore_cli_ad(env: &ToolEnv, _source: &str, session_keys: &[String]) -> Result<Value, String> {
+    restore_cli(env, session_keys)
+}
+
+fn migrate_cli_ad(
+    env: &ToolEnv,
+    _source: &str,
+    session_id: &str,
+    new_ws: &str,
+) -> Result<Value, String> {
+    migrate_cli(env, session_id, new_ws)
+}
+
+// --- transcript 侧适配：会话 id 已由上层校验为 5 段，这里做来源特定的定位校验 ---
+
+fn transcript_ext_ad(
+    source: &str,
+    session_key: &str,
+    before: Option<usize>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    let parts: Vec<&str> = session_key.split('|').collect();
+    let (uid, ns, ws, conv_id) = (parts[1], parts[2], parts[3], parts[4]);
+    if uid.is_empty() || ns.is_empty() || ws.is_empty() || conv_id.is_empty() {
+        return Err("会话 id 缺少定位信息".to_string());
     }
+    Ok(transcript_ext(source, uid, ns, ws, conv_id, before, limit))
+}
+
+fn transcript_cli_ad(
+    _source: &str,
+    session_key: &str,
+    before: Option<usize>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    let parts: Vec<&str> = session_key.split('|').collect();
+    let (ns, conv_id) = (parts[2], parts[4]);
+    if ns.is_empty() || conv_id.is_empty() {
+        return Err("会话 id 缺少定位信息".to_string());
+    }
+    let env = ToolEnv::real();
+    Ok(transcript_cli_at(&env.cli_projects, ns, conv_id, before, limit))
+}
+
+// --- delete 侧适配：解析 / 去重 + 软删或硬删（备份标签来源不同） ---
+
+fn delete_ext_ad(
+    env: &ToolEnv,
+    source: &str,
+    session_keys: &[String],
+    hard: bool,
+) -> Result<Value, String> {
+    let mut keys: Vec<ExtKey> = Vec::with_capacity(session_keys.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in session_keys {
+        let key = parse_ext_key(source, raw)?;
+        if seen.insert(format!("{}|{}|{}|{}", key.uid, key.ns, key.ws, key.conv_id)) {
+            keys.push(key);
+        }
+    }
+    if hard {
+        let backup_dir = env.new_backup_dir("ext-delete");
+        hard_delete_ext(env, source, &keys, &backup_dir)
+    } else {
+        soft_delete_ext(env, source, &keys)
+    }
+}
+
+fn delete_cli_ad(
+    env: &ToolEnv,
+    _source: &str,
+    session_keys: &[String],
+    hard: bool,
+) -> Result<Value, String> {
+    let mut keys: Vec<CliKey> = Vec::with_capacity(session_keys.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in session_keys {
+        let key = parse_cli_key(raw)?;
+        if seen.insert(format!("{}|{}", key.proj, key.sid)) {
+            keys.push(key);
+        }
+    }
+    if hard {
+        let backup_dir = env.new_backup_dir("cli-delete");
+        hard_delete_cli(env, &keys, &backup_dir)
+    } else {
+        soft_delete_cli(env, &keys)
+    }
+}
+
+fn source_label(source: &str) -> &'static str {
+    adapter_for(source).map(|a| a.label).unwrap_or("工具会话")
 }
 
 /// 扩展数据根：Windows `%LOCALAPPDATA%\CodeBuddyExtension\Data`，
@@ -152,11 +314,7 @@ fn state_remove(state: &mut Value, section: &str, key: &str) -> bool {
 }
 
 fn ext_segment(source: &str) -> Option<&'static str> {
-    match source {
-        SOURCE_VSCODE_EXT => Some("VSCode"),
-        SOURCE_CODEBUDDY_IDE => Some("CodeBuddyIDE"),
-        _ => None,
-    }
+    adapter_for(source).and_then(|a| a.segment)
 }
 
 fn read_json(path: &Path) -> Option<Value> {
@@ -1050,10 +1208,10 @@ fn list_cli(env: &ToolEnv) -> Result<Value, String> {
 /// 列出某个工具平台的本地会话（按置顶优先、最近消息时间倒序）。
 pub fn list(source: &str) -> Result<Value, String> {
     let env = ToolEnv::real();
-    match source.trim() {
-        SOURCE_VSCODE_EXT | SOURCE_CODEBUDDY_IDE => list_ext(source.trim(), &env),
-        SOURCE_CODEBUDDY_CLI => list_cli(&env),
-        other => Err(format!("不支持的会话来源: {other}")),
+    let src = source.trim();
+    match adapter_for(src) {
+        Some(ad) => (ad.list)(src, &env),
+        None => Err(format!("不支持的会话来源: {src}")),
     }
 }
 
@@ -1204,31 +1362,13 @@ pub fn transcript(
     if parts.len() != 5 {
         return Err("会话 id 格式无效".to_string());
     }
-    let (key_source, uid, ns, ws, conv_id) = (parts[0], parts[1], parts[2], parts[3], parts[4]);
+    let (key_source, _uid, _ns, _ws, _conv_id) = (parts[0], parts[1], parts[2], parts[3], parts[4]);
     if !key_source.is_empty() && key_source != source {
         return Err("会话来源与 id 不匹配".to_string());
     }
-    match source {
-        SOURCE_VSCODE_EXT | SOURCE_CODEBUDDY_IDE => {
-            if uid.is_empty() || ns.is_empty() || ws.is_empty() || conv_id.is_empty() {
-                return Err("会话 id 缺少定位信息".to_string());
-            }
-            Ok(transcript_ext(source, uid, ns, ws, conv_id, before, limit))
-        }
-        SOURCE_CODEBUDDY_CLI => {
-            if ns.is_empty() || conv_id.is_empty() {
-                return Err("会话 id 缺少定位信息".to_string());
-            }
-            let env = ToolEnv::real();
-            Ok(transcript_cli_at(
-                &env.cli_projects,
-                ns,
-                conv_id,
-                before,
-                limit,
-            ))
-        }
-        other => Err(format!("不支持的会话来源: {other}")),
+    match adapter_for(source) {
+        Some(ad) => (ad.transcript)(source, key, before, limit),
+        None => Err(format!("不支持的会话来源: {source}")),
     }
 }
 
@@ -1835,10 +1975,9 @@ fn update_with_env(
     session_key: &str,
     patch: &Value,
 ) -> Result<Value, String> {
-    match source {
-        SOURCE_VSCODE_EXT | SOURCE_CODEBUDDY_IDE => update_ext_at(env, source, session_key, patch),
-        SOURCE_CODEBUDDY_CLI => update_cli_at(env, session_key, patch),
-        other => Err(unsupported_source_error(other)),
+    match adapter_for(source) {
+        Some(ad) => (ad.update)(env, source, session_key, patch),
+        None => Err(unsupported_source_error(source)),
     }
 }
 
@@ -1988,40 +2127,9 @@ fn delete_with_env(
     if session_keys.is_empty() {
         return Err("没有选中会话".to_string());
     }
-    match source {
-        SOURCE_VSCODE_EXT | SOURCE_CODEBUDDY_IDE => {
-            let mut keys: Vec<ExtKey> = Vec::with_capacity(session_keys.len());
-            let mut seen: HashSet<String> = HashSet::new();
-            for raw in session_keys {
-                let key = parse_ext_key(source, raw)?;
-                if seen.insert(format!("{}|{}|{}|{}", key.uid, key.ns, key.ws, key.conv_id)) {
-                    keys.push(key);
-                }
-            }
-            if hard {
-                let backup_dir = env.new_backup_dir("ext-delete");
-                hard_delete_ext(env, source, &keys, &backup_dir)
-            } else {
-                soft_delete_ext(env, source, &keys)
-            }
-        }
-        SOURCE_CODEBUDDY_CLI => {
-            let mut keys: Vec<CliKey> = Vec::with_capacity(session_keys.len());
-            let mut seen: HashSet<String> = HashSet::new();
-            for raw in session_keys {
-                let key = parse_cli_key(raw)?;
-                if seen.insert(format!("{}|{}", key.proj, key.sid)) {
-                    keys.push(key);
-                }
-            }
-            if hard {
-                let backup_dir = env.new_backup_dir("cli-delete");
-                hard_delete_cli(env, &keys, &backup_dir)
-            } else {
-                soft_delete_cli(env, &keys)
-            }
-        }
-        other => Err(unsupported_source_error(other)),
+    match adapter_for(source) {
+        Some(ad) => (ad.delete)(env, source, session_keys, hard),
+        None => Err(unsupported_source_error(source)),
     }
 }
 
@@ -2319,10 +2427,9 @@ fn restore_with_env(
     if session_keys.is_empty() {
         return Err("没有选中会话".to_string());
     }
-    match source {
-        SOURCE_VSCODE_EXT | SOURCE_CODEBUDDY_IDE => restore_ext(env, source, session_keys),
-        SOURCE_CODEBUDDY_CLI => restore_cli(env, session_keys),
-        other => Err(unsupported_source_error(other)),
+    match adapter_for(source) {
+        Some(ad) => (ad.restore)(env, source, session_keys),
+        None => Err(unsupported_source_error(source)),
     }
 }
 
@@ -2949,12 +3056,9 @@ fn migrate_workspace_with_env(
     if new_workspace.is_empty() {
         return Err("新的工作目录不能为空".to_string());
     }
-    match source {
-        SOURCE_VSCODE_EXT | SOURCE_CODEBUDDY_IDE => {
-            migrate_ext(env, source, session_id, new_workspace)
-        }
-        SOURCE_CODEBUDDY_CLI => migrate_cli(env, session_id, new_workspace),
-        other => Err(format!("暂不支持迁移该来源的会话：{other}")),
+    match adapter_for(source) {
+        Some(ad) => (ad.migrate)(env, source, session_id, new_workspace),
+        None => Err(format!("暂不支持迁移该来源的会话：{source}")),
     }
 }
 

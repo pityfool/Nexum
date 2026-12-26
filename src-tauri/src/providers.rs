@@ -29,6 +29,12 @@ struct PlatformDef {
     accounts: bool,
     /// 是否支持在本工具内管理会话（对应应用页下的「会话管理」）。
     sessions: bool,
+    /// 会话数据来源标识（`tool_sessions` / `agent_sessions` 的 `source`）。
+    /// 平台 id 与来源通常同名；少数不同名（如 `vscode-codebuddy` → `vscode-ext`）。
+    /// 这是「平台 id → 会话来源」的**唯一**映射来源，替代散落在各处的常量。
+    session_source: &'static str,
+    /// 是否属于 16 个 AI 工具会话资产（走 `agent_sessions` 引擎）。
+    agent_tool: bool,
     /// 该平台内的档位/变体（如 WorkBuddy 的国内版/国际版）。
     variants: Vec<(&'static str, &'static str)>,
     /// 能力矩阵：(能力名, 是否已实现)。
@@ -46,6 +52,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: SUPPORTED,
             accounts: true,
             sessions: true,
+            session_source: "workbuddy",
+            agent_tool: false,
             variants: vec![("cn", "国内版"), ("ai", "国际版")],
             capabilities: vec![
                 ("账号库（含凭据）", true),
@@ -67,6 +75,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: SUPPORTED,
             accounts: true,
             sessions: true,
+            session_source: "codebuddy-ide",
+            agent_tool: false,
             variants: vec![("cn", "国内版"), ("ai", "国际版")],
             capabilities: vec![
                 ("检测安装与运行状态", true),
@@ -88,6 +98,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: SUPPORTED,
             accounts: true,
             sessions: true,
+            session_source: "codebuddy-cli",
+            agent_tool: false,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("检测配置与运行状态", true),
@@ -110,6 +122,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: SUPPORTED,
             accounts: true,
             sessions: true,
+            session_source: "vscode-ext",
+            agent_tool: false,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("检测插件与运行状态", true),
@@ -131,6 +145,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: SUPPORTED,
             accounts: true,
             sessions: true,
+            session_source: "claude-code",
+            agent_tool: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站）", true),
@@ -150,6 +166,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: SUPPORTED,
             accounts: true,
             sessions: true,
+            session_source: "codex",
+            agent_tool: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站）", true),
@@ -170,6 +188,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: SUPPORTED,
             accounts: true,
             sessions: true,
+            session_source: "gemini-cli",
+            agent_tool: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站）", true),
@@ -189,6 +209,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: SUPPORTED,
             accounts: true,
             sessions: true,
+            session_source: "copilot-cli",
+            agent_tool: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站）", true),
@@ -208,6 +230,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: SUPPORTED,
             accounts: true,
             sessions: true,
+            session_source: "qoder-cli",
+            agent_tool: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站）", true),
@@ -227,6 +251,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: SUPPORTED,
             accounts: true,
             sessions: true,
+            session_source: "opencode",
+            agent_tool: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
@@ -246,6 +272,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: SUPPORTED,
             accounts: true,
             sessions: true,
+            session_source: "openclaw",
+            agent_tool: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
@@ -265,6 +293,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: SUPPORTED,
             accounts: true,
             sessions: true,
+            session_source: "hermes",
+            agent_tool: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
@@ -284,6 +314,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: SUPPORTED,
             accounts: true,
             sessions: true,
+            session_source: "pi",
+            agent_tool: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
@@ -303,6 +335,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: SUPPORTED,
             accounts: true,
             sessions: true,
+            session_source: "omp",
+            agent_tool: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
@@ -322,6 +356,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: SUPPORTED,
             accounts: true,
             sessions: true,
+            session_source: "mcode",
+            agent_tool: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
@@ -341,6 +377,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: SUPPORTED,
             accounts: true,
             sessions: true,
+            session_source: "kimi",
+            agent_tool: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
@@ -360,6 +398,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: SUPPORTED,
             accounts: true,
             sessions: true,
+            session_source: "dsh",
+            agent_tool: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
@@ -379,6 +419,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: SUPPORTED,
             accounts: true,
             sessions: true,
+            session_source: "agy",
+            agent_tool: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
@@ -398,6 +440,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: SUPPORTED,
             accounts: true,
             sessions: true,
+            session_source: "grokbuild",
+            agent_tool: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
@@ -417,6 +461,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: SUPPORTED,
             accounts: true,
             sessions: true,
+            session_source: "zcode",
+            agent_tool: true,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
@@ -436,6 +482,8 @@ fn all_platforms() -> Vec<PlatformDef> {
             status: PLANNED,
             accounts: false,
             sessions: false,
+            session_source: "cursor",
+            agent_tool: false,
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("账号/凭据管理", false),
@@ -460,6 +508,8 @@ pub fn platforms_payload() -> Value {
                 "supported": p.status == SUPPORTED,
                 "accounts": p.accounts,
                 "sessions": p.sessions,
+                "sessionSource": p.session_source,
+                "agentTool": p.agent_tool,
                 "variants": p.variants.iter().map(|(id, label)| json!({
                     "id": id, "label": label,
                 })).collect::<Vec<Value>>(),
@@ -473,6 +523,26 @@ pub fn platforms_payload() -> Value {
         })
         .collect();
     json!({ "platforms": platforms })
+}
+
+// ---------------------------------------------------------------------------
+// 平台清单访问器（供会话 / 空间模块查询映射，避免各处硬编码）
+// ---------------------------------------------------------------------------
+
+/// 平台 id → 会话数据来源（未知平台原样返回，保证向后兼容）。
+pub fn session_source_of(platform_id: &str) -> String {
+    all_platforms()
+        .into_iter()
+        .find(|p| p.id == platform_id)
+        .map(|p| p.session_source.to_string())
+        .unwrap_or_else(|| platform_id.to_string())
+}
+
+/// 该平台是否属于 16 个 AI 工具会话资产（走 `agent_sessions` 引擎）。
+pub fn is_agent_tool_platform(platform_id: &str) -> bool {
+    all_platforms()
+        .into_iter()
+        .any(|p| p.id == platform_id && p.agent_tool)
 }
 
 #[cfg(test)]
@@ -513,5 +583,31 @@ mod tests {
         let cursor = find("cursor");
         assert_eq!(cursor["supported"], false);
         assert_eq!(cursor["sessions"], false);
+    }
+
+    #[test]
+    fn platform_manifest_maps_session_source_and_agent_tool() {
+        // 平台 id 与会话来源不同名的少数情况：vscode-codebuddy → vscode-ext
+        assert_eq!(session_source_of("vscode-codebuddy"), "vscode-ext");
+        assert_eq!(session_source_of("codebuddy-cli"), "codebuddy-cli");
+        assert_eq!(session_source_of("unknown-x"), "unknown-x");
+
+        // agent_tool 标记：16 个 AI 工具为 true，CodeBuddy 系列与 WorkBuddy 为 false
+        assert!(is_agent_tool_platform("claude-code"));
+        assert!(is_agent_tool_platform("zcode"));
+        assert!(!is_agent_tool_platform("vscode-codebuddy"));
+        assert!(!is_agent_tool_platform("workbuddy"));
+        assert!(!is_agent_tool_platform("cursor"));
+
+        // 与 agent_sessions 的 16 个来源完全对齐
+        let ids: Vec<&str> = all_platforms()
+            .into_iter()
+            .filter(|p| p.agent_tool)
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids.len(), 16);
+        for expected in super::super::agent_sessions::TOOLS.iter().map(|t| t.id) {
+            assert!(ids.contains(&expected), "清单缺少 AI 工具 {expected}");
+        }
     }
 }

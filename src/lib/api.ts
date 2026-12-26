@@ -145,6 +145,10 @@ export interface PlatformInfo {
   accounts: boolean;
   /** 是否支持在本工具内管理会话（应用页下的「会话管理」）。 */
   sessions: boolean;
+  /** 会话数据来源标识（`tool_sessions` / `agent_sessions` 的 `source`）。 */
+  sessionSource: string;
+  /** 是否属于 16 个 AI 工具会话资产（走 agent_sessions 引擎）。 */
+  agentTool: boolean;
   variants: { id: string; label: string }[];
   capabilities: PlatformCapability[];
   locations: { label: string; path: string }[];

@@ -21,7 +21,10 @@ import { ToolSessionsPage } from "@/components/ToolSessionsPage";
 import { ToolSpacesPage } from "@/components/ToolSpacesPage";
 import { UpdatesPage } from "@/components/UpdatesPage";
 import { prefetchToolStatuses } from "@/lib/toolStatus";
-import { isAgentToolPlatform as isAgentPlatformId } from "@/lib/platformSource";
+import {
+  isAgentToolPlatform as isAgentPlatformId,
+  isToolPlatform as isToolPlatformId,
+} from "@/lib/platformManifest";
 import { Badge, Notice } from "@/components/ui";
 import { LogoMark, PlatformGlyph } from "@/components/brand";
 import {
@@ -48,10 +51,8 @@ type Page =
   | "updates";
 
 /** 账号切换 + 会话管理的工具平台（不提供 WorkBuddy 的空间 / 任务管理）。 */
-const TOOL_PLATFORM_IDS = ["codebuddy-ide", "codebuddy-cli", "vscode-codebuddy"];
-
-/** 仅提供「会话管理」的 AI 工具应用（与 cc-switch 已支持平台对齐的 16 个会话来源）。 */
-// 列表与判定逻辑统一放在 @/lib/platformSource，避免与空间管理页各写一份导致不一致。
+// 三个 CodeBuddy 平台的 id、会话来源、agent 标记统一由 @/lib/platformManifest 提供，
+// 这里不再单独维护一份列表，避免与后端平台清单不一致。
 
 const PAGE_META: Record<Page, { title: string; desc: string }> = {
   accounts: { title: "账号管理", desc: "管理你的账号：OAuth 扫码添加、导入导出，或一键切换登录" },
@@ -149,7 +150,7 @@ export default function App() {
   }
 
   const active = useMemo(() => platforms.find((p) => p.id === activeId) || null, [platforms, activeId]);
-  const isToolPlatform = !!active && TOOL_PLATFORM_IDS.includes(active.id);
+  const isToolPlatform = !!active && isToolPlatformId(active.id);
   const isAgentToolPlatform = !!active && isAgentPlatformId(active.id);
 
   function selectPlatform(p: PlatformInfo) {

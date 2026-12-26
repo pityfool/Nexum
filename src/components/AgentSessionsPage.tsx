@@ -5,6 +5,7 @@ import {
   type AgentSessionsPayload,
 } from "@/lib/api";
 import { formatTime } from "@/lib/format";
+import { platformMeta } from "@/lib/platformManifest";
 import { Badge, Button, Card, Field, Modal, Notice, Spinner, Switch, TextButton, inputStyle } from "./ui";
 import { TranscriptViewer } from "./TranscriptViewer";
 
@@ -24,29 +25,15 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-/** 各应用的展示名与数据位置（与后端 agent_sessions::TOOLS 对齐）。 */
-const TOOL_META: Record<string, { name: string; path: string }> = {
-  "claude-code": { name: "Claude Code", path: "~/.claude/projects/…" },
-  codex: { name: "Codex", path: "~/.codex/sessions/…" },
-  "gemini-cli": { name: "Gemini CLI", path: "~/.gemini/tmp/…" },
-  "copilot-cli": { name: "GitHub Copilot CLI", path: "~/.copilot/session-state/…" },
-  "qoder-cli": { name: "Qoder CLI", path: "~/.qoder/projects/…、~/.qoder-cn/projects/…" },
-  opencode: { name: "OpenCode", path: "~/.local/share/opencode/opencode.db、storage/session/…" },
-  openclaw: { name: "OpenClaw", path: "~/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite" },
-  hermes: { name: "Hermes", path: "%LOCALAPPDATA%\\hermes\\state.db、~/.hermes/sessions/…" },
-  pi: { name: "Pi", path: "~/.pi/agent/sessions/…" },
-  omp: { name: "Oh My Pi", path: "~/.omp/agent/sessions/…" },
-  mcode: { name: "MiniMax Code", path: "~/.minimax/v2/sqlite/runtime-state.sqlite" },
-  kimi: { name: "Kimi Code", path: "~/.kimi-code/sessions/…" },
-  dsh: { name: "DeepSeek Harness", path: "~/.dsh/sessions/…/session[.vN].jsonl[.zstd]" },
-  agy: { name: "Antigravity", path: "~/.gemini/antigravity*/brain/…" },
-  grokbuild: { name: "Grok Build", path: "~/.grok/sessions/…、~/.grok/archived_sessions/…" },
-  zcode: { name: "ZCode", path: "~/.zcode/cli/db/db.sqlite" },
-};
+/** 各应用的展示名与数据位置统一由 @/lib/platformManifest 提供（与后端注册表对齐）。 */
 
 /** 某个 AI 工具应用的「会话管理」：查看正文、重命名、置顶、回收站、恢复、彻底删除与复制恢复命令。 */
 export function AgentSessionsPage({ platformId }: { platformId: string }) {
-  const fallbackMeta = TOOL_META[platformId] ?? { name: platformId, path: "本机会话目录" };
+  const meta = platformMeta(platformId);
+  const fallbackMeta = {
+    name: meta?.name ?? platformId,
+    path: meta?.dataPath ?? "本机会话目录",
+  };
   const [data, setData] = useState<AgentSessionsPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);

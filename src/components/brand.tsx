@@ -1,4 +1,5 @@
 import type React from "react";
+import { platformMonogram } from "@/lib/platformManifest";
 import workbuddyIcon from "@/assets/platforms/workbuddy.png";
 import codebuddyIdeIcon from "@/assets/platforms/codebuddy-ide.png";
 import codebuddyCliIcon from "@/assets/platforms/codebuddy-cli.png";
@@ -72,30 +73,8 @@ export function Logo({ size = 28 }: { size?: number }) {
   );
 }
 
-/** 平台缩略标记：未收录官方 logo 的平台回退为易区分的双字母缩写，避免多个 C 撞脸。 */
-const PLATFORM_MONOGRAM: Record<string, string> = {
-  workbuddy: "W",
-  "codebuddy-ide": "CB",
-  "codebuddy-cli": "CC",
-  "vscode-codebuddy": "VS",
-  "claude-code": "CL",
-  codex: "CX",
-  "gemini-cli": "GE",
-  "copilot-cli": "GH",
-  "qoder-cli": "QD",
-  cursor: "CU",
-  opencode: "OC",
-  openclaw: "OW",
-  hermes: "HM",
-  pi: "PI",
-  omp: "OM",
-  mcode: "MC",
-  kimi: "KM",
-  dsh: "DS",
-  agy: "AG",
-  grokbuild: "GX",
-  zcode: "ZC",
-};
+// 平台缩略标记（未收录官方 logo 时的双字母回退）统一由 @/lib/platformManifest 提供，
+// 避免在此处再维护一份与后端平台清单可能不一致的映射表。
 
 /** 各接入平台的官方图标（本地资源，与 WorkBuddy 桌面端/官网一致）。 */
 const PLATFORM_LOGO: Record<
@@ -288,7 +267,7 @@ export function PlatformGlyph({
     );
   }
 
-  const mono = ((id && PLATFORM_MONOGRAM[id]) || name.trim().charAt(0)).toUpperCase();
+  const mono = platformMonogram(id ?? "", name);
   const twoChars = mono.length > 1;
   return (
     <div

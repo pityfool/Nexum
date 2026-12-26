@@ -4,6 +4,7 @@ import {
   type CodebuddyIdeStatus,
   type VscodeExtStatus,
 } from "./api";
+import { TOOL_PLATFORM_KEYS as MANIFEST_TOOL_KEYS } from "./platformManifest";
 
 /**
  * 工具平台（CodeBuddy IDE / CodeBuddy CLI / VS Code CodeBuddy 插件）状态的前端缓存。
@@ -21,11 +22,9 @@ export interface ToolStatusMap {
   "vscode-codebuddy": VscodeExtStatus;
 }
 
-export const TOOL_PLATFORM_KEYS: ToolPlatformKey[] = [
-  "codebuddy-ide",
-  "codebuddy-cli",
-  "vscode-codebuddy",
-];
+// 三个 CodeBuddy 平台 id 由平台清单统一提供（与后端注册表对齐）。
+export const TOOL_PLATFORM_KEYS: ToolPlatformKey[] =
+  MANIFEST_TOOL_KEYS as ToolPlatformKey[];
 
 const data: Partial<ToolStatusMap> = {};
 const pending: Partial<Record<ToolPlatformKey, boolean>> = {};

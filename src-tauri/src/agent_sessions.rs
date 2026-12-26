@@ -91,7 +91,7 @@ fn tool_name(id: &str) -> Option<&'static str> {
 /// 判断某个平台 id 是否属于「AI 工具会话来源」（Claude Code / Codex 等 16 个）。
 /// 供空间管理等模块区分「agent 会话」与「tool 扩展会话」的数据来源。
 pub fn is_agent_tool(id: &str) -> bool {
-    TOOLS.iter().any(|t| t.id == id)
+    crate::providers::is_agent_tool_platform(id)
 }
 
 /// 数据根目录集合（生产走真实用户目录，测试可指向临时目录）。
@@ -3280,88 +3280,141 @@ fn load_zcode_messages(sid: &str, path: &Path) -> Result<Vec<Value>, String> {
 // SQLite 型来源的彻底删除（尽力删除库内记录；调用方已先备份并会保留隐藏标记）
 // ---------------------------------------------------------------------------
 
-fn delete_native_rows(tool: &str, sid: &str, path: &Path) -> Result<(), String> {
+// ---------------------------------------------------------------------------
+// 平台适配器表：每个会话工具的「差异」集中声明在这一处
+// ---------------------------------------------------------------------------
+//
+// 引擎层（scan_all / transcript_with_env / delete_with_env / restore / list）只按
+// id 查表取适配器，不再散落 `match tool { ... }`。新增一个工具 = 加一行 + 一个 scan fn，
+// 引擎代码零改动。
+
+/// 一个会话工具的适配能力。
+struct AgentAdapter {
+    /// 工具 id（与会话来源一致）。
+    id: &'static str,
+    /// 扫描该工具的全部会话。
+    scan: fn(&AgentEnv, &mut Vec<Scanned>),
+    /// 读取单条会话正文（全量有效消息）。
+    load: fn(&str, &Path) -> Result<Vec<Value>, String>,
+    /// 清理 SQLite 型来源在第三方库内的记录（文件型工具为空实现）。
+    delete_native: fn(&str, &Path) -> Result<(), String>,
+}
+
+// ---- 扫描包装（统一成 fn(&AgentEnv, &mut Vec<Scanned>)）----
+fn scan_claude_code(env: &AgentEnv, out: &mut Vec<Scanned>) {
+    scan_claude_projects(&env.claude.join("projects"), "claude-code", "claude", out);
+}
+fn scan_qoder(env: &AgentEnv, out: &mut Vec<Scanned>) {
+    scan_claude_projects(&env.qoder.join("projects"), "qoder-cli", "qodercli", out);
+    scan_claude_projects(&env.qoder_cn.join("projects"), "qoder-cli", "qoderclicn", out);
+}
+fn scan_pi_default(env: &AgentEnv, out: &mut Vec<Scanned>) {
+    scan_pi_dir(&env.pi.join("sessions"), "pi", false, out);
+}
+fn scan_omp_default(env: &AgentEnv, out: &mut Vec<Scanned>) {
+    scan_pi_dir(&env.omp.join("sessions"), "omp", true, out);
+}
+
+// ---- 正文读取包装（统一成 fn(&str, &Path)）----
+fn load_claude(_: &str, p: &Path) -> Result<Vec<Value>, String> { load_claude_messages(p) }
+fn load_codex_ad(_: &str, p: &Path) -> Result<Vec<Value>, String> { load_codex_messages(p) }
+fn load_gemini_ad(_: &str, p: &Path) -> Result<Vec<Value>, String> { load_gemini_messages(p) }
+fn load_copilot_ad(_: &str, p: &Path) -> Result<Vec<Value>, String> { load_copilot_messages(p) }
+fn load_pi_ad(_: &str, p: &Path) -> Result<Vec<Value>, String> { load_pi_messages(p, false) }
+fn load_omp_ad(_: &str, p: &Path) -> Result<Vec<Value>, String> { load_pi_messages(p, true) }
+fn load_kimi_ad(_: &str, p: &Path) -> Result<Vec<Value>, String> { load_kimi_messages(p) }
+fn load_dsh_ad(_: &str, p: &Path) -> Result<Vec<Value>, String> { load_dsh_messages(p) }
+fn load_agy_ad(_: &str, p: &Path) -> Result<Vec<Value>, String> { load_agy_messages(p) }
+fn load_grok_ad(_: &str, p: &Path) -> Result<Vec<Value>, String> { load_grok_messages(p) }
+fn load_opencode_ad(sid: &str, p: &Path) -> Result<Vec<Value>, String> { load_opencode_messages(sid, p) }
+fn load_openclaw_ad(sid: &str, p: &Path) -> Result<Vec<Value>, String> { load_openclaw_messages(sid, p) }
+fn load_hermes_ad(sid: &str, p: &Path) -> Result<Vec<Value>, String> { load_hermes_messages(sid, p) }
+fn load_mcode_ad(sid: &str, p: &Path) -> Result<Vec<Value>, String> { load_mcode_messages(sid, p) }
+fn load_zcode_ad(sid: &str, p: &Path) -> Result<Vec<Value>, String> { load_zcode_messages(sid, p) }
+
+// ---- 库内记录删除（SQLite 型来源）----
+/// 对 `specs` 里每条 (SQL, table) 执行 `DELETE ... WHERE <col> = ?1`（sid），表不存在则跳过。
+fn delete_rows_where_session(path: &Path, sid: &str, specs: &[(&str, &str)]) -> Result<(), String> {
     if !path.is_file() {
         return Ok(());
     }
     let conn = Connection::open(path).map_err(|e| format!("打开数据库失败：{e}"))?;
-    let run = |sql: &str, table: &str| {
+    for (sql, table) in specs {
         if sqlite_has_table(&conn, table) {
             let _ = conn.execute(sql, [sid]);
         }
-    };
-    match tool {
-        "zcode" => {
-            for (sql, table) in [
-                ("DELETE FROM part WHERE session_id = ?1", "part"),
-                ("DELETE FROM message WHERE session_id = ?1", "message"),
-                ("DELETE FROM session WHERE id = ?1", "session"),
-            ] {
-                run(sql, table);
-            }
-        }
-        "mcode" => {
-            for (sql, table) in [
-                (
-                    "DELETE FROM local_runtime_message_rows WHERE session_id = ?1",
-                    "local_runtime_message_rows",
-                ),
-                (
-                    "DELETE FROM local_runtime_messages WHERE session_id = ?1",
-                    "local_runtime_messages",
-                ),
-                (
-                    "DELETE FROM local_runtime_message_row_migrations WHERE session_id = ?1",
-                    "local_runtime_message_row_migrations",
-                ),
-                (
-                    "DELETE FROM local_runtime_sessions WHERE session_id = ?1",
-                    "local_runtime_sessions",
-                ),
-            ] {
-                run(sql, table);
-            }
-        }
-        "opencode" => {
-            for (sql, table) in [
-                ("DELETE FROM part WHERE session_id = ?1", "part"),
-                ("DELETE FROM message WHERE session_id = ?1", "message"),
-                ("DELETE FROM session WHERE id = ?1", "session"),
-                ("DELETE FROM session_part WHERE session_id = ?1", "session_part"),
-                (
-                    "DELETE FROM session_message WHERE session_id = ?1",
-                    "session_message",
-                ),
-                ("DELETE FROM session_v2 WHERE id = ?1", "session_v2"),
-            ] {
-                run(sql, table);
-            }
-        }
-        "openclaw" => {
-            for (sql, table) in [
-                (
-                    "DELETE FROM transcript_events WHERE session_id = ?1",
-                    "transcript_events",
-                ),
-                (
-                    "DELETE FROM session_windows WHERE session_id = ?1",
-                    "session_windows",
-                ),
-            ] {
-                run(sql, table);
-            }
-        }
-        "hermes" => {
-            for (sql, table) in [
-                ("DELETE FROM messages WHERE session_id = ?1", "messages"),
-                ("DELETE FROM sessions WHERE id = ?1", "sessions"),
-            ] {
-                run(sql, table);
-            }
-        }
-        _ => {}
     }
     Ok(())
+}
+
+fn del_none(_sid: &str, _path: &Path) -> Result<(), String> { Ok(()) }
+fn del_zcode(sid: &str, path: &Path) -> Result<(), String> {
+    delete_rows_where_session(path, sid, &[
+        ("DELETE FROM part WHERE session_id = ?1", "part"),
+        ("DELETE FROM message WHERE session_id = ?1", "message"),
+        ("DELETE FROM session WHERE id = ?1", "session"),
+    ])
+}
+fn del_mcode(sid: &str, path: &Path) -> Result<(), String> {
+    delete_rows_where_session(path, sid, &[
+        ("DELETE FROM local_runtime_message_rows WHERE session_id = ?1", "local_runtime_message_rows"),
+        ("DELETE FROM local_runtime_messages WHERE session_id = ?1", "local_runtime_messages"),
+        ("DELETE FROM local_runtime_message_row_migrations WHERE session_id = ?1", "local_runtime_message_row_migrations"),
+        ("DELETE FROM local_runtime_sessions WHERE session_id = ?1", "local_runtime_sessions"),
+    ])
+}
+fn del_opencode(sid: &str, path: &Path) -> Result<(), String> {
+    delete_rows_where_session(path, sid, &[
+        ("DELETE FROM part WHERE session_id = ?1", "part"),
+        ("DELETE FROM message WHERE session_id = ?1", "message"),
+        ("DELETE FROM session WHERE id = ?1", "session"),
+        ("DELETE FROM session_part WHERE session_id = ?1", "session_part"),
+        ("DELETE FROM session_message WHERE session_id = ?1", "session_message"),
+        ("DELETE FROM session_v2 WHERE id = ?1", "session_v2"),
+    ])
+}
+fn del_openclaw(sid: &str, path: &Path) -> Result<(), String> {
+    delete_rows_where_session(path, sid, &[
+        ("DELETE FROM transcript_events WHERE session_id = ?1", "transcript_events"),
+        ("DELETE FROM session_windows WHERE session_id = ?1", "session_windows"),
+    ])
+}
+fn del_hermes(sid: &str, path: &Path) -> Result<(), String> {
+    delete_rows_where_session(path, sid, &[
+        ("DELETE FROM messages WHERE session_id = ?1", "messages"),
+        ("DELETE FROM sessions WHERE id = ?1", "sessions"),
+    ])
+}
+
+/// 16 个工具的适配器表——新增工具只需在此加一行。
+static ADAPTERS: &[AgentAdapter] = &[
+    AgentAdapter { id: "claude-code", scan: scan_claude_code, load: load_claude, delete_native: del_none },
+    AgentAdapter { id: "codex", scan: scan_codex, load: load_codex_ad, delete_native: del_none },
+    AgentAdapter { id: "gemini-cli", scan: scan_gemini, load: load_gemini_ad, delete_native: del_none },
+    AgentAdapter { id: "copilot-cli", scan: scan_copilot, load: load_copilot_ad, delete_native: del_none },
+    AgentAdapter { id: "qoder-cli", scan: scan_qoder, load: load_claude, delete_native: del_none },
+    AgentAdapter { id: "opencode", scan: scan_opencode, load: load_opencode_ad, delete_native: del_opencode },
+    AgentAdapter { id: "openclaw", scan: scan_openclaw, load: load_openclaw_ad, delete_native: del_openclaw },
+    AgentAdapter { id: "hermes", scan: scan_hermes, load: load_hermes_ad, delete_native: del_hermes },
+    AgentAdapter { id: "pi", scan: scan_pi_default, load: load_pi_ad, delete_native: del_none },
+    AgentAdapter { id: "omp", scan: scan_omp_default, load: load_omp_ad, delete_native: del_none },
+    AgentAdapter { id: "mcode", scan: scan_mcode, load: load_mcode_ad, delete_native: del_mcode },
+    AgentAdapter { id: "kimi", scan: scan_kimi, load: load_kimi_ad, delete_native: del_none },
+    AgentAdapter { id: "dsh", scan: scan_dsh, load: load_dsh_ad, delete_native: del_none },
+    AgentAdapter { id: "agy", scan: scan_agy, load: load_agy_ad, delete_native: del_none },
+    AgentAdapter { id: "grokbuild", scan: scan_grok, load: load_grok_ad, delete_native: del_none },
+    AgentAdapter { id: "zcode", scan: scan_zcode, load: load_zcode_ad, delete_native: del_zcode },
+];
+
+fn adapter_for(tool: &str) -> Option<&'static AgentAdapter> {
+    ADAPTERS.iter().find(|a| a.id == tool)
+}
+
+fn delete_native_rows(tool: &str, sid: &str, path: &Path) -> Result<(), String> {
+    match adapter_for(tool) {
+        Some(a) => (a.delete_native)(sid, path),
+        None => Ok(()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3370,32 +3423,8 @@ fn delete_native_rows(tool: &str, sid: &str, path: &Path) -> Result<(), String> 
 
 fn scan_tool(env: &AgentEnv, tool: &str) -> Vec<Scanned> {
     let mut out = Vec::new();
-    match tool {
-        "claude-code" => scan_claude_projects(&env.claude.join("projects"), "claude-code", "claude", &mut out),
-        "qoder-cli" => {
-            scan_claude_projects(&env.qoder.join("projects"), "qoder-cli", "qodercli", &mut out);
-            scan_claude_projects(
-                &env.qoder_cn.join("projects"),
-                "qoder-cli",
-                "qoderclicn",
-                &mut out,
-            );
-        }
-        "codex" => scan_codex(env, &mut out),
-        "gemini-cli" => scan_gemini(env, &mut out),
-        "copilot-cli" => scan_copilot(env, &mut out),
-        "opencode" => scan_opencode(env, &mut out),
-        "openclaw" => scan_openclaw(env, &mut out),
-        "hermes" => scan_hermes(env, &mut out),
-        "pi" => scan_pi_dir(&env.pi.join("sessions"), "pi", false, &mut out),
-        "omp" => scan_pi_dir(&env.omp.join("sessions"), "omp", true, &mut out),
-        "mcode" => scan_mcode(env, &mut out),
-        "kimi" => scan_kimi(env, &mut out),
-        "dsh" => scan_dsh(env, &mut out),
-        "agy" => scan_agy(env, &mut out),
-        "grokbuild" => scan_grok(env, &mut out),
-        "zcode" => scan_zcode(env, &mut out),
-        _ => {}
+    if let Some(a) = adapter_for(tool) {
+        (a.scan)(env, &mut out);
     }
     out
 }
@@ -4214,23 +4243,9 @@ fn load_copilot_messages(path: &Path) -> Result<Vec<Value>, String> {
 }
 
 fn load_messages(tool: &str, sid: &str, path: &Path) -> Result<Vec<Value>, String> {
-    match tool {
-        "claude-code" | "qoder-cli" => load_claude_messages(path),
-        "codex" => load_codex_messages(path),
-        "gemini-cli" => load_gemini_messages(path),
-        "copilot-cli" => load_copilot_messages(path),
-        "opencode" => load_opencode_messages(sid, path),
-        "openclaw" => load_openclaw_messages(sid, path),
-        "hermes" => load_hermes_messages(sid, path),
-        "pi" => load_pi_messages(path, false),
-        "omp" => load_pi_messages(path, true),
-        "mcode" => load_mcode_messages(sid, path),
-        "kimi" => load_kimi_messages(path),
-        "dsh" => load_dsh_messages(path),
-        "agy" => load_agy_messages(path),
-        "grokbuild" => load_grok_messages(path),
-        "zcode" => load_zcode_messages(sid, path),
-        _ => Err(format!("不支持的会话来源：{tool}")),
+    match adapter_for(tool) {
+        Some(a) => (a.load)(sid, path),
+        None => Err(format!("不支持的会话来源：{tool}")),
     }
 }
 

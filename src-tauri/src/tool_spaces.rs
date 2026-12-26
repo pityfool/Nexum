@@ -135,11 +135,8 @@ fn session_dir(v: &Value) -> Option<String> {
 
 /// 平台 id → tool_sessions 数据来源（与前端 ToolSessionsPage 的 PLATFORM_SOURCE 保持一致）。
 /// 注意：平台 id 是 `vscode-codebuddy`，而会话来源是 `vscode-ext`，两者不同名。
-fn tool_source_of(platform_id: &str) -> &str {
-    match platform_id {
-        "vscode-codebuddy" => "vscode-ext",
-        other => other,
-    }
+fn tool_source_of(platform_id: &str) -> String {
+    crate::providers::session_source_of(platform_id)
 }
 
 /// 读取某平台的会话列表（正常 + 回收站），返回目录 → 会话数 的聚合。
@@ -152,7 +149,7 @@ fn scan_platform_dirs(platform_id: &str) -> Result<HashMap<String, DirStat>, Str
             .cloned()
             .unwrap_or_default()
     } else {
-        let payload = tool_sessions::list(tool_source_of(platform_id))?;
+        let payload = tool_sessions::list(&tool_source_of(platform_id))?;
         payload
             .get("sessions")
             .and_then(Value::as_array)
@@ -530,6 +527,8 @@ mod tests {
         assert_eq!(tool_source_of("vscode-codebuddy"), "vscode-ext");
         assert_eq!(tool_source_of("codebuddy-cli"), "codebuddy-cli");
         assert_eq!(tool_source_of("codebuddy-ide"), "codebuddy-ide");
+        // 清单里未登记的未知平台原样返回。
+        assert_eq!(tool_source_of("unknown-x"), "unknown-x");
     }
 
     #[test]

@@ -8,7 +8,7 @@ import {
   type ToolSpaceListPayload,
 } from "@/lib/api";
 import { formatTime } from "@/lib/format";
-import { folderKey, isAgentToolPlatform, toolSourceOf } from "@/lib/platformSource";
+import { folderKey, isAgentToolPlatform, toolSourceOf } from "@/lib/platformManifest";
 import { Badge, Button, Card, Field, Modal, Notice, Spinner, TextButton, inputStyle } from "./ui";
 import { TranscriptViewer } from "./TranscriptViewer";
 import { FolderIcon, MergeIcon, PinIcon, PlusIcon } from "./icons";
