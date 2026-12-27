@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type AccountsPayload, type Variant } from "@/lib/api";
+import { errText } from "@/lib/format";
 import { Badge, Button, Field, Modal, Notice, Spinner, inputStyle } from "./ui";
 import { CaptureIcon, ChevronDownIcon, ChevronRightIcon, GlobeIcon, ScanIcon } from "./icons";
 import { OAuthLoginDialog } from "./OAuthLoginDialog";
@@ -49,7 +50,7 @@ export function AddAccountDialog({
       onNotify("ok", `已捕获当前登录的${label}账号（含凭据，可一键切换）`);
       onClose();
     } catch (e) {
-      setError(typeof e === "string" ? e : String(e));
+      setError(errText(e));
     } finally {
       setBusy(false);
     }
@@ -68,7 +69,7 @@ export function AddAccountDialog({
       onNotify("ok", "账号已加入（不含凭据，仅作迁移目标）");
       onClose();
     } catch (e) {
-      setError(typeof e === "string" ? e : String(e));
+      setError(errText(e));
     } finally {
       setBusy(false);
     }

@@ -4,6 +4,26 @@
 
 ## [未发布]
 
+### 重构
+
+- **前端页面复用层（视图 + 平台适配器）**：账号 / 会话 / 空间三类管理页从「每个平台各写一套 JSX」收敛为
+  「公共视图 + 平台适配器」，行为与后端接口保持不变：
+  - 公共视图：`src/components/SessionsView.tsx`（工具平台 / AI 工具应用 / WorkBuddy 会话页共用）、
+    `SpacesView.tsx`（工具平台 / WorkBuddy 空间页共用）、`AccountsView.tsx`（WorkBuddy 账号页与 16 个 AI 工具的账号页共用）。
+    视图只负责布局、加载态 / 空态、搜索防抖、多选与确认弹窗骨架，不直接调用 `api`，也不写平台分支判断。
+  - 平台适配器：`src/lib/adapters/*Adapter.ts` 封装各平台的数据映射、增删改查调用与全部提示 / 确认 / 空态文案；
+    纯映射函数集中在 `src/lib/adapters/mappers.ts`。新增平台时只需新增一个适配器并复用同一套视图。
+  - 公共层补充：`src/lib/format.ts`（`errText` / `formatTime` / `bytesText` / `shortPath` 等）、`src/lib/hooks.ts`
+    （`useFeedback` / `useSelection`）、`ConfirmDialog.tsx`、`SessionEditDialog.tsx`，以及 `ui.tsx` 中的
+    `TabButtons` / `BadgeList` / `smallSelect`；各页面内重复的本地 helper 已移除。
+  - 账号管理：`AccountsPanel.tsx` 与 `AgentAccountsPanel.tsx` 改用同一套账号卡布局、空态与提示区
+    （`ToolPlatformPanel.tsx` 保持独立，仅复用基础 UI 组件）。
+  - 细节修正：会话 / 空间视图在切换平台或首次加载失败时不再闪现上一平台数据或空白虚线框；
+    `SessionsView` / `SpacesView` 的 `BadgeList` 支持状态圆点徽章。
+- **前端单元测试（Vitest）**：`npm test` 运行 `tests/` 下 4 个测试文件（55 项）：`format.ts`、
+  `platformManifest.ts`（`folderKey` / `toolSourceOf` / 平台清单）、`adapters/mappers.ts` 行映射与 `cascadeHint`、
+  账号与会话 / 空间适配器的筛选、排序、自动回退与确认文案；`vitest.config.ts` 同步 `@` 路径别名。
+
 ### 构建与发布
 
 - **适配 GitHub Release 多平台发布**：发布流程从仅 Windows 扩展为多平台矩阵，在各自原生 runner 上编译并

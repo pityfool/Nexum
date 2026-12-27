@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import type { SettingsPayload, UpdateInfo } from "@/lib/api";
 import { api } from "@/lib/api";
+import { errText } from "@/lib/format";
 import { Badge, Button, Card, Notice, Spinner, Switch } from "./ui";
 import { CheckCircleIcon, DownloadIcon, ExternalIcon, RefreshIcon } from "./icons";
 
@@ -45,7 +46,7 @@ export function UpdatesPage({
     try {
       await api.openUrl(url);
     } catch (e) {
-      setOpenError(typeof e === "string" ? e : String(e));
+      setOpenError(errText(e));
     }
   }
 

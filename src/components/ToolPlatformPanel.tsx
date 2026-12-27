@@ -14,11 +14,8 @@ import {
   toolStatusVersion,
   type ToolPlatformKey,
 } from "@/lib/toolStatus";
+import { errText } from "@/lib/format";
 import { Avatar, Badge, Button, Card, Mono, Notice, Spinner, Switch } from "./ui";
-
-function errText(e: unknown): string {
-  return typeof e === "string" ? e : String(e);
-}
 
 const TOOL_DESC: Record<string, string> = {
   "codebuddy-ide": "按账号档位写入对应客户端：国内版账号 → CodeBuddy CN，国际版账号 → CodeBuddy。",

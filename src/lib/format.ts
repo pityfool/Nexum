@@ -17,3 +17,26 @@ export function formatTime(ms?: number | null): string {
     ? `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
     : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
+
+/** 把 unknown 错误统一转成可展示文本（Tauri 命令通常抛字符串）。 */
+export function errText(e: unknown): string {
+  return typeof e === "string" ? e : String(e);
+}
+
+/** 复合会话 / 工作区哈希的短展示：过长时截断为前 8 位加省略号。 */
+export function shortHash(hash: string): string {
+  return hash.length > 10 ? `${hash.slice(0, 8)}…` : hash;
+}
+
+/** 文件大小展示（账号快照文件列表用）。 */
+export function bytesText(n: number): string {
+  if (!n) return "0 B";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+/** 本机路径脱敏：Windows 用户目录折叠为 `<盘符>/…`。 */
+export function shortPath(path: string): string {
+  return path.replace(/^([A-Za-z]:)[\\/]Users[\\/][^\\/]+/, "$1/…");
+}

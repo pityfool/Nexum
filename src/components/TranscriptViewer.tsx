@@ -1,11 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { TranscriptMessage, TranscriptPage, TranscriptQuestion } from "@/lib/api";
-import { formatTime } from "@/lib/format";
+import { errText, formatTime } from "@/lib/format";
 import { Badge, Notice, Spinner } from "./ui";
-
-function errText(e: unknown): string {
-  return typeof e === "string" ? e : String(e);
-}
 
 /**
  * 会话正文懒加载视图：首屏只展示最新一页，向上滚动到顶时按游标加载更早一页。

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type AccountsPayload, type Variant } from "@/lib/api";
+import { errText } from "@/lib/format";
 import { Button, Modal, Notice, Spinner } from "./ui";
 import { CheckCircleIcon, CopyIcon, ExternalIcon, GlobeIcon, ScanIcon } from "./icons";
 
@@ -75,7 +76,7 @@ export function OAuthLoginDialog({
         timer = window.setTimeout(poll, 1500);
       } catch (e) {
         if (!cancelled) {
-          setError(typeof e === "string" ? e : String(e));
+          setError(errText(e));
           setPhase("error");
         }
       }
@@ -105,7 +106,7 @@ export function OAuthLoginDialog({
         }
       }
     } catch (e) {
-      setError(typeof e === "string" ? e : String(e));
+      setError(errText(e));
       setPhase("error");
     } finally {
       setBusy(false);
@@ -126,7 +127,7 @@ export function OAuthLoginDialog({
     try {
       await api.openUrl(uri);
     } catch (e) {
-      setError(typeof e === "string" ? e : String(e));
+      setError(errText(e));
     }
   }
 

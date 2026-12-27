@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type AccountItem, type AccountsPayload } from "@/lib/api";
+import { errText } from "@/lib/format";
 import { Avatar, Badge, Button, Field, Modal, Notice, Spinner, inputStyle } from "./ui";
 import { CopyIcon, ChevronDownIcon } from "./icons";
 
@@ -54,7 +55,7 @@ export function AccountDetailDialog({
       onChanged(next);
       onNotify("ok", "账号信息已保存");
     } catch (e) {
-      setError(typeof e === "string" ? e : String(e));
+      setError(errText(e));
     } finally {
       setBusy(false);
     }
@@ -70,7 +71,7 @@ export function AccountDetailDialog({
       onNotify("ok", `已从账号库移除「${account.name}」`);
       onClose();
     } catch (e) {
-      setError(typeof e === "string" ? e : String(e));
+      setError(errText(e));
     } finally {
       setBusy(false);
     }

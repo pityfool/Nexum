@@ -8,7 +8,7 @@ import {
   type TaskGroupMember,
   type Variant,
 } from "@/lib/api";
-import { formatTime } from "@/lib/format";
+import { errText, formatTime } from "@/lib/format";
 import { Badge, Button, Card, Field, Modal, Notice, Spinner, TextButton, inputStyle } from "./ui";
 import { ScopeBar, useAccountScope } from "./AccountScope";
 import { ChecklistIcon, PlusIcon } from "./icons";
@@ -46,7 +46,7 @@ export function TasksPage({ payload }: { payload: AccountsPayload }) {
       setSessions(list.sessions.filter((s) => !s.deleted));
       setError(null);
     } catch (e) {
-      setError(typeof e === "string" ? e : String(e));
+      setError(errText(e));
       setData(null);
     } finally {
       setLoading(false);
@@ -62,7 +62,7 @@ export function TasksPage({ payload }: { payload: AccountsPayload }) {
     setError(null);
   }
   function fail(e: unknown) {
-    setError(typeof e === "string" ? e : String(e));
+    setError(errText(e));
     setHint(null);
   }
 

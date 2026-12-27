@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type SettingsPayload, type Theme } from "@/lib/api";
+import { errText } from "@/lib/format";
 import { Badge, Button, Card, Notice, Segmented, Spinner, Switch, inputStyle } from "./ui";
 import { LogoMark } from "./brand";
 import {
@@ -59,7 +60,7 @@ export function SettingsPage({
     try {
       await api.openAppDir(target);
     } catch (e) {
-      setError(typeof e === "string" ? e : String(e));
+      setError(errText(e));
     }
   }
 
@@ -67,7 +68,7 @@ export function SettingsPage({
     try {
       await api.openUrl(settings.repoUrl);
     } catch (e) {
-      setError(typeof e === "string" ? e : String(e));
+      setError(errText(e));
     }
   }
 

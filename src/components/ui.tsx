@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { cn } from "@/lib/utils";
-import { CloseIcon, SpinnerIcon } from "./icons";
+import type { BadgeSpec } from "@/lib/adapters/types";
+import { CloseIcon, PinIcon, SpinnerIcon } from "./icons";
 
 /* ============ 图标（极简内联 SVG，避免引入图标库） ============ */
 
@@ -228,6 +229,20 @@ export function Badge({
   );
 }
 
+/** 渲染适配器产出的徽章列表（会话行 / 空间行共用，可带小图钉图标）。 */
+export function BadgeList({ badges }: { badges: BadgeSpec[] }) {
+  return (
+    <>
+      {badges.map((b, i) => (
+        <Badge key={`${b.label}-${i}`} tone={b.tone ?? "neutral"} dot={b.dot}>
+          {b.icon === "pin" ? <PinIcon size={11} /> : null}
+          {b.label}
+        </Badge>
+      ))}
+    </>
+  );
+}
+
 export function Field({
   label,
   hint,
@@ -260,6 +275,59 @@ export const inputStyle: React.CSSProperties = {
   outline: "none",
   width: "100%",
 };
+
+/** 筛选栏里的小号下拉框（账号 / 空间 / 任务分组筛选等）。 */
+export const smallSelect: React.CSSProperties = {
+  ...inputStyle,
+  width: "auto",
+  padding: "6px 9px",
+  fontSize: 12,
+};
+
+/**
+ * 页签切换按钮组（正常 / 回收站、全部 / 本地 / 云端等）：
+ * 统一的圆角分段样式，可带计数或自定义节点标签。
+ */
+export function TabButtons<T extends string>({
+  value,
+  options,
+  onChange,
+  ariaLabel,
+}: {
+  value: T;
+  options: { value: T; label: React.ReactNode }[];
+  onChange: (next: T) => void;
+  ariaLabel?: string;
+}) {
+  return (
+    <div
+      className="inline-flex items-center gap-0.5 rounded-xl p-0.5"
+      style={{ background: "var(--panel-2)", border: "1px solid var(--border)" }}
+      role="group"
+      aria-label={ariaLabel}
+    >
+      {options.map((o) => {
+        const on = o.value === value;
+        return (
+          <button
+            key={o.value}
+            type="button"
+            aria-pressed={on}
+            onClick={() => onChange(o.value)}
+            className="rounded-lg px-2.5 py-1 text-[12px] font-medium transition-all"
+            style={
+              on
+                ? { background: "var(--panel)", color: "var(--text)", boxShadow: "var(--shadow-sm)" }
+                : { color: "var(--muted)" }
+            }
+          >
+            {o.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 /** 开关。 */
 export function Switch({

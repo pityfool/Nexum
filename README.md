@@ -254,6 +254,7 @@ A：每次合并、迁移和彻底删除之前 Nexum 都会自动备份数据库
 npm install
 npm run tauri dev       # 本地开发运行
 npm run tauri build     # 打包当前平台安装包（src-tauri/target/release/bundle/）
+npm test                # 前端单元测试（Vitest）
 cd src-tauri && cargo test
 ```
 

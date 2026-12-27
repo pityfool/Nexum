@@ -11,6 +11,7 @@ Nexum 是 Tauri v2 桌面应用（Rust 后端 `src-tauri/` + React/TS 前端 `sr
 ```bash
 cd src-tauri && cargo test --lib          # 后端单测（当前基线 ≥ 155 passed）
 cd src-tauri && cargo check --all-targets # 后端全目标编译告警检查
+npm test                                  # 前端单测（Vitest：tests/*.test.ts，当前基线 55 passed）
 npx tsc --noEmit                          # 前端类型检查
 npm run build                             # 前端构建
 ```
@@ -58,6 +59,23 @@ npm run build                             # 前端构建
 - 前端平台清单镜像：`src/lib/platformManifest.ts`（`isAgentToolPlatform`、`toolSourceOf`、`folderKey`），
   后端 `providers.rs` 增删平台时需同步。
 - 后端命令在 `src-tauri/src/commands.rs` 注册，前端封装在 `src/lib/api.ts`，返回类型要与后端 JSON 字段同步。
+
+## 前端页面复用层（视图 + 适配器）
+
+账号 / 会话 / 空间三类管理页采用「公共视图 + 平台适配器」，所有平台共用同一套布局与交互：
+
+- 公共视图：`src/components/SessionsView.tsx`、`SpacesView.tsx`、`AccountsView.tsx`。视图只负责布局、
+  加载态 / 空态、搜索防抖、多选与确认弹窗骨架；**不直接调用 `api`，不写 `if (platform === …)` 之类的平台分支**。
+- 平台适配器：`src/lib/adapters/*Adapter.ts` 封装各平台的数据映射、增删改查调用与全部提示 / 确认 / 空态文案；
+  纯映射函数放 `src/lib/adapters/mappers.ts`，统一行模型见 `src/lib/adapters/types.ts`。
+  新增平台时写一个新适配器并复用对应视图，不要在页面里重新拼一套列表。
+- 页面（`*Page.tsx` / `*Panel.tsx`）只保留平台特有的状态与插槽（如批量分配、去重弹窗、迁移弹窗、账号详情 / 切换弹窗），
+  通用操作句柄通过视图的 `helpers` / `feedback` 传入。
+- 公共基础设施：`src/lib/format.ts`（`errText` / `formatTime` / `bytesText` / `shortPath` / `shortHash`）、
+  `src/lib/hooks.ts`（`useFeedback` / `useSelection`）、`ConfirmDialog.tsx`、`SessionEditDialog.tsx`，
+  `ui.tsx` 的 `TabButtons` / `BadgeList` / `smallSelect`；不要在各页面重复定义 `errText` / `folderKey` 等 helper。
+- 前端单测用 Vitest（`npm test`），测试放 `tests/*.test.ts`，覆盖纯函数（`format.ts`、`platformManifest.ts`、
+  `adapters/mappers.ts`）与适配器的筛选 / 排序 / 回退 / 确认文案；改动适配器逻辑时同步补测试。
 
 ## 文档与记录
 
