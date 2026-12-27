@@ -30,6 +30,7 @@ export function SessionEditDialog<E>({
   onSave,
   onClose,
   onSaved,
+  savedMessage,
 }: {
   /** 会话默认标题（输入框留空时的回退标题）。 */
   rawTitle: string;
@@ -50,6 +51,8 @@ export function SessionEditDialog<E>({
   onSave: (next: SessionEditPayload<E>) => Promise<void>;
   onClose: () => void;
   onSaved: (msg: string) => void;
+  /** 保存成功后的提示文案；不传时使用默认的「会话已更新」。 */
+  savedMessage?: (next: SessionEditPayload<E>) => string;
 }) {
   const [title, setTitle] = useState(customTitle ?? "");
   const [pin, setPin] = useState(pinned);
@@ -69,8 +72,9 @@ export function SessionEditDialog<E>({
     setBusy(true);
     setError(null);
     try {
-      await onSave({ title: nextTitle, pin, extra, titleChanged, pinChanged });
-      onSaved("会话已更新");
+      const next: SessionEditPayload<E> = { title: nextTitle, pin, extra, titleChanged, pinChanged };
+      await onSave(next);
+      onSaved(savedMessage ? savedMessage(next) : "会话已更新");
     } catch (e) {
       setError(errText(e));
       setBusy(false);

@@ -12,7 +12,7 @@ import { createWorkbuddySpaceAdapter } from "@/lib/adapters/workbuddySpaceAdapte
 import { errText, formatTime } from "@/lib/format";
 import { useFeedback } from "@/lib/hooks";
 import { folderKey } from "@/lib/platformManifest";
-import { Badge, Button, Field, Modal, Notice, Spinner, TextButton, inputStyle } from "./ui";
+import { Badge, Button, Field, Modal, Notice, Spinner, Switch, TextButton, inputStyle } from "./ui";
 import { ScopeBar, useAccountScope } from "./AccountScope";
 import { SessionViewer } from "./SessionViewer";
 import { SpacesView } from "./SpacesView";
@@ -39,9 +39,8 @@ export function SpacesPage({ payload }: { payload: AccountsPayload }) {
         title="空间管理"
         description="空间就是侧栏里的项目分组：按目录把会话归到同一组。点击空间可查看其中的目录与会话；可以新建、改名、调整目录，也可以合并重复的分组。"
         loadingLabel="正在读取空间…"
+        searchPlaceholder="搜索空间名 / 目录…"
         blockedNotice={scope.uid ? null : "该档位下还没有可管理的账号。请先在「账号管理」中添加或捕获账号。"}
-        iconVariant="outline"
-        pinAction={false}
         feedback={fb}
         detailTitle="点击查看空间详情与其中的会话"
         renderScopeBar={({ busy, loading, reload, openCreate }) => (
@@ -280,6 +279,7 @@ function SpaceEditDialog({
 }) {
   const [name, setName] = useState(space?.name ?? "");
   const [folders, setFolders] = useState<string[]>(space?.folders ?? []);
+  const [pinned, setPinned] = useState(space?.pinned ?? false);
   const [busy, setBusy] = useState(false);
   const [picking, setPicking] = useState(false);
   /** 正在探测 / 移除目录（防止重复点击）。 */
@@ -411,7 +411,7 @@ function SpaceEditDialog({
     setBusy(true);
     try {
       if (space) {
-        await api.spaceUpdate(variant, space.id, { name: trimmed, folders });
+        await api.spaceUpdate(variant, space.id, { name: trimmed, folders, pinned });
         onSaved(`已更新空间「${trimmed}」`);
       } else {
         await api.spaceCreate(variant, uid, trimmed, folders);
@@ -542,6 +542,19 @@ function SpaceEditDialog({
             ) : null}
           </div>
         </Field>
+
+        <div
+          className="flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5"
+          style={{ borderColor: "var(--border)", background: "var(--panel-2)" }}
+        >
+          <div>
+            <div className="text-[12.5px] font-medium">置顶空间</div>
+            <div className="text-[11.5px]" style={{ color: "var(--muted)" }}>
+              置顶后会排在空间列表最前面
+            </div>
+          </div>
+          <Switch checked={pinned} onChange={setPinned} disabled={busy} />
+        </div>
 
         {folderHint(notice)}
         {error ? <Notice tone="danger">{error}</Notice> : null}

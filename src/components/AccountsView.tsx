@@ -264,7 +264,13 @@ export function AccountsView<T>({
 
                 <div className="flex shrink-0 items-center gap-1">
                   {!row.isCurrent && row.canSwitch ? (
-                    <Button size="sm" variant="soft" onClick={() => onSwitch?.(row, helpers)} disabled={busy}>
+                    <Button
+                      size="sm"
+                      variant="soft"
+                      onClick={() => onSwitch?.(row, helpers)}
+                      disabled={busy || !!row.switchDisabledReason}
+                      title={row.switchDisabledReason ?? undefined}
+                    >
                       切换
                     </Button>
                   ) : null}

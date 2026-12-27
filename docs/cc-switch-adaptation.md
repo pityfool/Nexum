@@ -27,13 +27,14 @@ cc-switch 的会话管理器只做「看 + 恢复 + 删」，Nexum 把它补成�
 
 | cc-switch 能力 | Nexum 适配策略 | 状态 |
 |---|---|---|
-| 18 个应用的会话发现与列表 | 按应用分页的「会话管理」：各应用页内搜索 + 正常/回收站 + 复制恢复命令 | ✅ 已接 16 个会话来源（WorkBuddy、CodeBuddy CLI、VS Code 扩展、CodeBuddy IDE + 11 个独立工具应用页：Claude Code、Codex、Gemini CLI、Copilot CLI、Qoder CLI、OpenCode、OpenClaw、Hermes、Pi、Oh My Pi、MiniMax Code、Kimi Code、DeepSeek Harness、Antigravity、Grok Build、ZCode） |
+| 18 个应用的会话发现与列表 | 按应用分页的「会话管理」：各应用页内搜索 + 正常/回收站 + 复制恢复命令 | ✅ 已接 20 个会话来源（WorkBuddy、CodeBuddy IDE / CLI、VS Code 扩展 + 16 个独立 AI 工具应用页：Claude Code、Codex、Gemini CLI、Copilot CLI、Qoder CLI、OpenCode、OpenClaw、Hermes、Pi、Oh My Pi、MiniMax Code、Kimi Code、DeepSeek Harness、Antigravity、Grok Build、ZCode）；19 个工具 / agent 平台另有「空间管理」 |
 | 会话阅读页（正文、工具调用、思考分开） | 正文分页懒加载（最新优先、上滚加载更早、不截断）；后续加结构化执行过程与对话目录 | 🟡 分页懒加载已上线；结构化阅读在 P1 |
 | 会话内搜索 / 全文索引 | 先标题、目录、ID 搜索；后续引入本地全文索引 | ⬜ P1 |
-| 复制恢复命令 / 终端恢复 | 每条会话提供恢复命令复制（`claude --resume`、`codex resume`、`gemini --resume`、`copilot --resume=`、`qodercli --resume`、`opencode -s`、`pi --session`、`omp --resume`、`mcode --session`、`kimi --session`、`agy --conversation=`、`grok --resume`） | ✅ 已做「复制恢复命令」，终端启动在 P1 |
+| 复制恢复命令 / 终端恢复 | 每条会话提供恢复命令复制（`claude --resume`、`codex resume`、`gemini --resume`、`copilot --resume=`、`qodercli` / `qoderclicn --resume`、`opencode -s`、`pi --session`、`omp --resume`、`mcode --session`、`kimi --session`、`agy --conversation=`（仅 CLI 根）、`grok --resume`；OpenClaw / Hermes / DeepSeek Harness / ZCode 当前无可用恢复命令，不显示复制按钮） | ✅ 已做「复制恢复命令」，终端启动在 P1 |
 | 导出 Markdown / 复制整段对话 | 复用正文加载结果导出 | ⬜ P1 |
 | 永久删除（直接删文件） | **升级**：先移入回收站（可恢复）；彻底删除前自动备份到 `~/.nexum/backups/agent-sessions/` | ✅ 本轮已做 |
 | 重命名 / 置顶 / 分组 | Nexum 独有：自定义标题、置顶、回收站、恢复 | ✅ 本轮已做（sidecar 状态，不改其他工具原文件） |
+| 工作目录 / 所属空间 | 按会话工作目录归属空间并级联 CRUD；编辑会话修改所属空间 / 工作目录真正写回各工具原始存储（Claude / Qoder / Gemini 还会搬桶或搬文件） | ✅ 本轮已做（19 个工具 / agent 平台；Antigravity 会话不含工作目录） |
 
 ### 2.2 工具矩阵与配置/账号
 
@@ -154,7 +155,7 @@ cc-switch 的会话管理器只做「看 + 恢复 + 删」，Nexum 把它补成�
 2. 结构化阅读页：把工具调用、执行结果、思考过程折叠为「执行过程 · N 步」，失败标红；对话目录、会话内查找。
 3. 会话内全文搜索（本地索引，可随时关闭/删除）。
 4. 导出 Markdown（整段 / 单轮）；「在终端恢复」（需处理端口/进程拉起策略，可先支持复制命令 + 打开终端）。
-5. 各应用的会话支持空间 / 任务分组（与 WorkBuddy 资产模型打通）。
+5. ~~各应用的会话支持空间 / 任务分组~~（已完成空间部分：19 个非 WorkBuddy 平台统一「空间管理」，按工作目录归属并级联会话，编辑会话修改工作目录会写回原始存储；任务分组待补）。
 
 ### P2 — 多工具配置与账号（cc-switch 的主场）
 1. 工具检测页：安装状态、版本、数据目录、是否在运行。

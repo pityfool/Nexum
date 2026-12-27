@@ -3,18 +3,18 @@
  * 级联语义由后端处理（删除空间后会话变为未分组）。
  */
 import { api, type SpaceItem, type Variant } from "@/lib/api";
-import { workbuddySpaceRow } from "./mappers";
+import { matchesQuery, workbuddySpaceRow } from "./mappers";
 import type { BadgeSpec, SpaceAdapter, SpaceListResult } from "./types";
 
 export function createWorkbuddySpaceAdapter(variant: Variant, uid: string): SpaceAdapter<SpaceItem> {
   return {
-    async list({ tab }) {
+    async list({ tab, query }) {
       const data = await api.spacesList(variant, uid);
       const canonicalName = (id: string | null) =>
         id ? data.spaces.find((s) => s.id === id)?.name ?? null : null;
-      const rows = (tab === "trash" ? data.spaces.filter((s) => s.deleted) : data.spaces.filter((s) => s.active)).map(
-        (s) => workbuddySpaceRow(s, s.duplicateOf ? canonicalName(s.duplicateOf) : null)
-      );
+      const rows = (tab === "trash" ? data.spaces.filter((s) => s.deleted) : data.spaces.filter((s) => s.active))
+        .filter((s) => matchesQuery([s.name, ...s.folders], query))
+        .map((s) => workbuddySpaceRow(s, s.duplicateOf ? canonicalName(s.duplicateOf) : null));
 
       const totals = data.totals;
       const headerBadges: BadgeSpec[] = [{ label: `${totals.active} 个空间`, tone: "neutral" }];
@@ -24,6 +24,7 @@ export function createWorkbuddySpaceAdapter(variant: Variant, uid: string): Spac
       const result: SpaceListResult<SpaceItem> = {
         rows,
         headerBadges,
+        tabCounts: { active: totals.active, deleted: totals.deleted },
         duplicateNotice:
           totals.duplicates > 0
             ? {
@@ -41,7 +42,7 @@ export function createWorkbuddySpaceAdapter(variant: Variant, uid: string): Spac
               },
         emptyActionLabel: tab === "active" ? "新建空间" : undefined,
         footerNote:
-          "点击空间可查看其中的会话与目录，点击会话可查看对话内容。删除空间只会把它移入回收站，里面的会话会变成「未分组」，不会删除会话；彻底删除空间前会自动备份数据库。",
+          "点击空间可查看其中的会话与目录，点击会话可查看对话内容。删除空间只会把它移入回收站，里面的会话会变成「未分组」，不会删除会话；恢复空间时这些会话会自动回到该空间。彻底删除空间前会自动备份数据库，并连带彻底删除其归属会话（含已在回收站的会话）。",
         duplicates: totals.duplicates,
       };
       return result;
@@ -49,17 +50,23 @@ export function createWorkbuddySpaceAdapter(variant: Variant, uid: string): Spac
 
     async remove(row) {
       const r = await api.spaceDelete(variant, row.id);
-      return `已删除空间「${row.name}」` + (r.clearedSessions > 0 ? `，${r.clearedSessions} 条会话已变为未分组` : "");
+      const n = r.cascade?.sessions ?? r.clearedSessions;
+      return `已删除空间「${row.name}」` + (n > 0 ? `，${n} 条会话已变为未分组` : "");
     },
 
     async purge(row) {
-      await api.spacePurge(variant, row.id);
-      return `已彻底删除空间「${row.name}」，操作前已自动备份数据库`;
+      const r = await api.spacePurge(variant, row.id);
+      const n = r.cascade?.sessions ?? r.deletedSessions ?? 0;
+      return (
+        `已彻底删除空间「${row.name}」${n > 0 ? `及其 ${n} 条会话` : ""}，操作前已自动备份数据库` +
+        (r.backup ? `（${r.backup}）` : "")
+      );
     },
 
     async restore(row) {
-      await api.spaceRestore(variant, row.id);
-      return `已恢复空间「${row.name}」`;
+      const r = await api.spaceRestore(variant, row.id);
+      const n = r.cascade?.sessions ?? r.restoredSessions ?? 0;
+      return n > 0 ? `已恢复空间「${row.name}」，${n} 条会话已回到该空间` : `已恢复空间「${row.name}」`;
     },
 
     async merge() {
@@ -80,12 +87,12 @@ export function createWorkbuddySpaceAdapter(variant: Variant, uid: string): Spac
       body: `将把空间「${row.name}」移入回收站${
         row.raw.sessionCount > 0 ? `，其中的 ${row.raw.sessionCount} 条会话会变为「未分组」` : ""
       }。`,
-      secondary: "会话本身不会被删除，之后可以在回收站恢复这个空间。",
+      secondary: "会话本身不会被删除；之后在回收站恢复这个空间时，这批会话会自动回到该空间。",
       tone: "plain",
     }),
 
     confirmPurge: (row) => ({
-      body: `将彻底删除空间「${row.name}」，无法恢复：空间记录与目录设置会被永久移除，其下会话变为未分组。删除前会自动备份当前数据库。`,
+      body: `将彻底删除空间「${row.name}」，无法恢复：空间记录与目录设置会被永久移除，其下归属会话（含已在回收站的会话）也会被永久删除。删除前会自动备份当前数据库。`,
       tone: "danger",
     }),
 

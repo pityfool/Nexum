@@ -8,8 +8,11 @@
 //! - 一个空间 = 名称 + 一组工作目录（`folders`）+ 置顶 / 排序 / 回收站状态；
 //! - 会话按其所在目录归入对应空间，`folders` 里没有任何会话目录匹配的空间为空空间
 //!   （用户可先建空空间再逐步挂目录，与 WorkBuddy 的交互一致）；
-//! - 未绑定到任何空间的目录，实时聚合为「自动」分组（只读展示、不落盘）；
-//! - 同名且目录重叠 / 相同的空间可合并；软删除可恢复，彻底删除前先备份。
+//! - 未绑定到任何活跃空间的会话目录会自动登记成一个真实空间（名称取目录名，持久化到
+//!   `tool-spaces.json`），与手动新建的空间完全同权：可编辑 / 置顶 / 删除 / 恢复，
+//!   也会出现在「会话管理 → 编辑会话 → 所属空间」的下拉里——用户看到的空间模型与
+//!   WorkBuddy 一致（没有只读的「自动」分组）；
+//! - 同名且目录重叠 / 绑定同一目录的空间可合并；软删除可恢复，彻底删除前先备份。
 //!
 //! ## 空间级 CRUD 约定（见 docs/SPACE_CRUD.md / AGENTS.md）
 //!
@@ -23,16 +26,20 @@
 //!   才删除空间定义；有会话删不掉时保留空间便于重试；
 //! - 合并重复空间：冗余空间的目录并入保留空间，其会话按目录归属自动归入保留空间，
 //!   冗余空间软删进回收站。
+//! - 编辑空间目录（改名以外的 `folders` 变化）：把因移除旧目录而失去归属的活跃会话
+//!   逐条迁移到新目录（真正写回各平台原始会话存储，改写前各会话模块自动备份），
+//!   全部成功才落盘空间定义；因此「改了空间目录，整个空间和空间下的会话一起变」。
+//!   这样旧目录不会残留会话、也不会被再次自动登记成幽灵 / 重复空间。
 //!
 //! 归属判定与展示口径一致：会话工作目录（tool 平台 `workspace` / agent 平台
-//! `projectDir`）经 [`norm_dir`] 归一后与空间 `folders` 精确匹配。新建 / 编辑空间
-//! （改名、加删目录）不改会话数据，归属随目录集合实时变化。
+//! `projectDir`）经 [`norm_dir`] 归一后与空间 `folders` 精确匹配。
 //!
 //! 持久化到 `~/.nexum/tool-spaces.json`，结构为 `{ version, platforms: { <platformId>: [Space...] } }`。
 //! 空间定义本身由 Nexum 维护；级联的会话增删改走各平台自己的会话模块，真正写入平台原始数据。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -90,6 +97,14 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// 串行化 `tool-spaces.json` 的读-改-写，避免前端并发触发 `tool_spaces_list` /
+/// `tool_space_update` 时各自读到旧 store、重复自动登记出同名同目录的空间。
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_store() -> MutexGuard<'static, ()> {
+    STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn load_store() -> Store {
     let path = state_file();
     let Ok(text) = std::fs::read_to_string(&path) else {
@@ -115,23 +130,16 @@ fn save_store(store: &Store) -> Result<(), String> {
 // 目录归一化与「会话目录 → 空间」映射
 // ---------------------------------------------------------------------------
 
-/// 归一化目录：去除首尾空白与结尾分隔符，Windows 下统一分隔符并转小写以便大小写不敏感比较。
-/// 说明：同一目录在不同会话里可能写作 `e:\project\X` 与 `e:/project/X`，
-/// 若不统一分隔符会被拆成两个空间，导致「会话很多、空间却翻倍/错乱」。
-fn norm_dir(dir: &str) -> String {
-    let mut s = dir.trim().to_string();
-    #[cfg(windows)]
-    {
-        s = s.replace('/', "\\");
-    }
-    while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
+/// 归一化目录：去除首尾空白与结尾分隔符，统一分隔符并转小写以便大小写不敏感比较。
+/// 与前端 `folderKey`（`src/lib/platformManifest.ts`）保持**跨平台完全一致**：
+/// 同一目录在不同会话里可能写作 `e:\project\X` 与 `e:/project/X`，若不统一口径，
+/// 不仅会拆成两个空间，还会让前后端对「是否改了目录」的判断撕裂（macOS / Linux 构建尤甚）。
+pub(crate) fn norm_dir(dir: &str) -> String {
+    let mut s = dir.trim().replace('/', "\\");
+    while s.len() > 1 && s.ends_with('\\') {
         s.pop();
     }
-    #[cfg(windows)]
-    {
-        s = s.to_lowercase();
-    }
-    s
+    s.to_lowercase()
 }
 
 fn last_segment(dir: &str) -> String {
@@ -241,7 +249,8 @@ fn filter_space_members(
         .collect()
 }
 
-/// 读取某平台的会话列表（正常 + 回收站），返回目录 → 会话数 的聚合。
+/// 读取某平台的会话列表，返回目录 → 活跃会话数 / 回收站会话数 的聚合。
+/// 只有**活跃会话**所在目录会被自动登记为空间：仅剩回收站会话的旧目录不应复活成幽灵空间。
 fn scan_platform_dirs(platform_id: &str) -> Result<HashMap<String, DirStat>, String> {
     let mut map: HashMap<String, DirStat> = HashMap::new();
     for s in scan_platform_sessions(platform_id)? {
@@ -251,11 +260,20 @@ fn scan_platform_dirs(platform_id: &str) -> Result<HashMap<String, DirStat>, Str
             sessions: 0,
             trash: 0,
         });
-        entry.sessions += 1;
+        // 同一目录在不同会话里可能有大小写 / 分隔符差异，固定取字典序最小的展示路径，
+        // 保证多次读取时自动登记出的空间名称 / 目录写法稳定。
+        if s.raw_dir < entry.path {
+            entry.path = s.raw_dir.clone();
+            entry.label = last_segment(&entry.path);
+        }
         if s.deleted {
             entry.trash += 1;
+        } else {
+            entry.sessions += 1;
         }
     }
+    // 只保留至少有一条活跃会话的目录（纯回收站目录不参与空间登记 / 会话数统计）。
+    map.retain(|_, stat| stat.sessions > 0);
     Ok(map)
 }
 
@@ -267,17 +285,63 @@ struct DirStat {
     trash: usize,
 }
 
-/// 把平台下的空间列表与实时目录聚合成前端可用的视图。
-fn build_view(platform_id: &str) -> Result<Value, String> {
-    let store = load_store();
+/// 把「未归属任何空间」的会话目录登记为真实空间（落盘前先在内存 store 上追加）。
+///
+/// - 已归属任何空间（**含回收站里的空间**，避免删掉空间后同一目录被重新登记）的目录不重复登记；
+/// - 新空间以目录名命名、只绑定该目录，与手动新建的空间完全同权（可编辑 / 置顶 / 删除 / 恢复）；
+/// - 返回 `true` 表示 store 有新增项，调用方需要 `save_store` 落盘。
+fn adopt_orphan_spaces(
+    store: &mut Store,
+    platform_id: &str,
+    dir_stats: &HashMap<String, DirStat>,
+    ts: i64,
+) -> bool {
+    let claimed: HashSet<String> = store
+        .platforms
+        .get(platform_id)
+        .map(|list| {
+            list.iter()
+                .flat_map(|s| s.folders.iter().map(|f| norm_dir(f)))
+                .filter(|k| !k.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut orphans: Vec<(&String, &DirStat)> = dir_stats
+        .iter()
+        .filter(|(norm, stat)| !norm.is_empty() && stat.sessions > 0 && !claimed.contains(*norm))
+        .collect();
+    if orphans.is_empty() {
+        return false;
+    }
+    // 会话多的目录排前面，保证首次登记后的列表顺序稳定、可预期。
+    orphans.sort_by(|a, b| b.1.sessions.cmp(&a.1.sessions).then_with(|| a.0.cmp(b.0)));
+    let list = store.platforms.entry(platform_id.to_string()).or_default();
+    for (_norm, stat) in orphans {
+        let label = stat.label.trim();
+        let name = if label.is_empty() { last_segment(&stat.path) } else { label.to_string() };
+        list.push(Space {
+            id: format!("sp-{ts}-{}", uuid::Uuid::new_v4().simple()),
+            name,
+            folders: vec![stat.path.clone()],
+            pinned: false,
+            sort_order: None,
+            deleted_at: None,
+            cascaded_sessions: Vec::new(),
+            created_at: ts,
+            updated_at: ts,
+        });
+    }
+    true
+}
+
+/// 渲染平台空间列表视图（不含落盘；自动登记由 [`build_view`] 完成）。
+fn render_view(platform_id: &str, store: &Store, dir_stats: &HashMap<String, DirStat>) -> Value {
     let spaces = store.platforms.get(platform_id).cloned().unwrap_or_default();
-    // 扫描失败要如实报错：之前 `unwrap_or_default()` 会把错误吞成「空间全部 0 条会话」。
-    let dir_stats = scan_platform_dirs(platform_id)?;
 
-    // 手动空间：按持久化的目录聚合会话数
+    // 所有空间都是持久化的真实空间：按目录聚合会话数（自动登记的目录空间与手动空间同构）。
     let mut items: Vec<Value> = Vec::new();
-
     for sp in &spaces {
+        let deleted = sp.deleted_at.is_some();
         let mut session_total = 0usize;
         let mut folder_views: Vec<Value> = Vec::new();
         for (orig, norm) in sp.folders.iter().zip(sp.folders.iter().map(|f| norm_dir(f))) {
@@ -285,7 +349,13 @@ fn build_view(platform_id: &str) -> Result<Value, String> {
                 continue;
             }
             let stat = dir_stats.get(&norm);
-            let count = stat.map(|d| d.sessions).unwrap_or(0);
+            // 回收站空间不得显示当前活跃目录的会话数：那些会话实际归属重叠的活跃空间，
+            // 否则界面会误以为「删这个回收站空间会删掉 5 条活跃会话」。
+            let count = if deleted {
+                0
+            } else {
+                stat.map(|d| d.sessions).unwrap_or(0)
+            };
             session_total += count;
             folder_views.push(json!({
                 "path": orig,
@@ -294,7 +364,10 @@ fn build_view(platform_id: &str) -> Result<Value, String> {
                 "exists": stat.is_some(),
             }));
         }
-        let deleted = sp.deleted_at.is_some();
+        if deleted {
+            // 回收站空间只展示软删时连带移入回收站的会话数。
+            session_total = sp.cascaded_sessions.len();
+        }
         items.push(json!({
             "id": sp.id,
             "name": sp.name,
@@ -314,80 +387,50 @@ fn build_view(platform_id: &str) -> Result<Value, String> {
         }));
     }
 
-    // 未绑定到任何活跃空间的目录 → 自动分组（只读，不落盘）
-    let active_claimed: HashSet<String> = spaces
-        .iter()
-        .filter(|s| s.deleted_at.is_none())
-        .flat_map(|s| s.folders.iter().map(|f| norm_dir(f)))
-        .filter(|f| !f.is_empty())
-        .collect();
-    let mut orphan: Vec<(String, &DirStat)> = dir_stats
-        .iter()
-        .filter(|(k, _)| !active_claimed.contains(*k))
-        .map(|(k, v)| (k.clone(), v))
-        .collect();
-    orphan.sort_by(|a, b| b.1.sessions.cmp(&a.1.sessions));
-    for (norm, stat) in orphan {
-        items.push(json!({
-            "id": format!("orphan:{norm}"),
-            "name": stat.label,
-            "folders": [stat.path],
-            "folderViews": [json!({
-                "path": stat.path,
-                "label": stat.label,
-                "sessions": stat.sessions,
-                "exists": true,
-            })],
-            "path": stat.path,
-            "pinned": false,
-            "sortOrder": Value::Null,
-            "active": true,
-            "deleted": false,
-            "sessionCount": stat.sessions,
-            "folderCount": 1,
-            "sourceKind": "auto",
-            "duplicateOf": Value::Null,
-            "createdAt": 0,
-            "updatedAt": 0,
-        }));
-    }
-
     let active_count = items.iter().filter(|i| i["active"] == true).count();
     let deleted_count = items.iter().filter(|i| i["deleted"] == true).count();
-    let auto_count = items.iter().filter(|i| i["sourceKind"] == "auto").count();
-    let manual_count = items.iter().filter(|i| i["sourceKind"] == "manual").count();
+    let manual_count = items.len();
     let total_sessions: usize = dir_stats.values().map(|d| d.sessions).sum();
 
-    Ok(json!({
+    json!({
         "platformId": platform_id,
         "spaces": items,
         "totals": {
-            "spaces": manual_count + auto_count,
+            "spaces": manual_count,
             "active": active_count,
             "deleted": deleted_count,
-            "auto": auto_count,
+            // 兼容旧字段：现在没有只读的自动分组，未归属目录已登记为真实空间。
+            "auto": 0,
             "manual": manual_count,
             "sessions": total_sessions,
         },
-    }))
+    })
+}
+
+/// 把平台下的空间列表与实时目录聚合成前端可用的视图（调用方需持有 [`STORE_LOCK`]）。
+///
+/// 读取时若发现还没归属任何活跃空间的会话目录，先自动登记为真实空间并落盘（幂等，只在有新目录时写）。
+fn build_view_locked(platform_id: &str) -> Result<Value, String> {
+    let mut store = load_store();
+    // 扫描失败要如实报错：之前 `unwrap_or_default()` 会把错误吞成「空间全部 0 条会话」。
+    let dir_stats = scan_platform_dirs(platform_id)?;
+    if adopt_orphan_spaces(&mut store, platform_id, &dir_stats, now_ms()) {
+        save_store(&store)?;
+    }
+    Ok(render_view(platform_id, &store, &dir_stats))
 }
 
 // ---------------------------------------------------------------------------
-// 公开命令实现
+// 公开命令实现（全部在 STORE_LOCK 内串行化，避免并发重复登记）
 // ---------------------------------------------------------------------------
 
 pub fn list(platform_id: &str) -> Result<Value, String> {
-    build_view(platform_id)
-}
-
-fn find_mut<'a>(store: &'a mut Store, platform_id: &str, space_id: &str) -> Option<&'a mut Space> {
-    store
-        .platforms
-        .get_mut(platform_id)
-        .and_then(|v| v.iter_mut().find(|s| s.id == space_id))
+    let _guard = lock_store();
+    build_view_locked(platform_id)
 }
 
 pub fn create(platform_id: &str, name: &str, folders: Vec<String>) -> Result<Value, String> {
+    let _guard = lock_store();
     let name = name.trim();
     if name.is_empty() {
         return Err("空间名称不能为空".into());
@@ -413,7 +456,7 @@ pub fn create(platform_id: &str, name: &str, folders: Vec<String>) -> Result<Val
             updated_at: ts,
         });
     save_store(&store)?;
-    build_view(platform_id)
+    build_view_locked(platform_id)
 }
 
 /// 清洗目录列表：去空白、丢空项，并按 `norm_dir` 去重（`E:\X` 与 `e:/x/` 视为同一个目录，
@@ -435,6 +478,119 @@ fn clean_folders(folders: Vec<String>) -> Vec<String> {
     out
 }
 
+/// 在内存 store 上执行空间编辑，并把因目录变化而失去归属的活跃会话迁移到新目录。
+///
+/// - 新旧 `folders` 按 [`norm_dir`] 归一后集合相同：只改名称 / 置顶，不动会话；
+/// - 目录变化：原本属于旧目录、但不属于新目录的活跃会话逐条写回新目录
+///   （目标取新目录中第一个新增目录，否则取第一个目录）；
+/// - 新目录为空且仍有归属会话：报错并保持空间原状，避免会话悬空；
+/// - 任意一条会话迁移失败：回滚本次已成功迁移的会话到原目录，整个空间改动不落盘，
+///   返回失败 / 回滚明细供前端提示后重试（回滚也失败时如实列出，不留半迁移状态）。
+///
+/// 返回本次实际迁移的会话数。
+fn update_with_ops(
+    store: &mut Store,
+    platform_id: &str,
+    space_id: &str,
+    name: Option<String>,
+    folders: Option<Vec<String>>,
+    pinned: Option<bool>,
+    ops: &SessionOps<'_>,
+) -> Result<usize, String> {
+    let idx = space_index(store, platform_id, space_id)?;
+    let (old_folders, new_folders, new_name) = {
+        let sp = &store.platforms[platform_id][idx];
+        let new_name = match name {
+            Some(n) => {
+                let n = n.trim();
+                if n.is_empty() {
+                    return Err("空间名称不能为空".into());
+                }
+                n.to_string()
+            }
+            None => sp.name.clone(),
+        };
+        let new_folders = folders.map(clean_folders);
+        (sp.folders.clone(), new_folders, new_name)
+    };
+    let old_keys: HashSet<String> = old_folders.iter().map(|f| norm_dir(f)).filter(|k| !k.is_empty()).collect();
+    let new_keys: HashSet<String> = new_folders
+        .as_ref()
+        .map(|fs| fs.iter().map(|f| norm_dir(f)).filter(|k| !k.is_empty()).collect())
+        .unwrap_or_else(|| old_keys.clone());
+    let folders_changed = old_keys != new_keys;
+
+    let mut migrated = 0usize;
+    if folders_changed {
+        let new_folders = new_folders.as_deref().unwrap_or(&[]);
+        // 失去归属的活跃会话：原本在本空间旧目录下，且不在新目录集合内。
+        let orphans: Vec<SpaceSession> = filter_space_members(&(ops.scan)()?, &old_folders, false)
+            .into_iter()
+            .filter(|s| !new_keys.contains(&s.dir))
+            .collect();
+        if !orphans.is_empty() {
+            let target = new_folders
+                .iter()
+                .find(|f| !old_keys.contains(&norm_dir(f)))
+                .or_else(|| new_folders.first())
+                .ok_or_else(|| {
+                    format!(
+                        "空间移除目录后仍有 {} 条归属会话，请先指定至少一个新目录再保存",
+                        orphans.len()
+                    )
+                })?;
+            let mut failed: Vec<String> = Vec::new();
+            let mut done: Vec<&SpaceSession> = Vec::new();
+            for s in &orphans {
+                if let Err(e) = (ops.migrate)(&s.id, target) {
+                    failed.push(format!("{}：{e}", s.id));
+                } else {
+                    done.push(s);
+                }
+            }
+            if !failed.is_empty() {
+                // 部分成功时逐条写回原目录，避免空间定义仍是旧目录、会话却已落在新目录
+                // 进而被自动登记成幽灵空间 / 重复空间。
+                let mut rollback_failed: Vec<String> = Vec::new();
+                for s in &done {
+                    if let Err(e) = (ops.migrate)(&s.id, &s.raw_dir) {
+                        rollback_failed.push(format!("{}：{e}", s.id));
+                    }
+                }
+                let detail = failed.first().cloned().unwrap_or_default();
+                return Err(if rollback_failed.is_empty() {
+                    format!(
+                        "{} 条会话迁移到「{target}」失败，空间目录未修改（已回滚 {} 条成功迁移的会话；{}）",
+                        failed.len(),
+                        done.len(),
+                        detail
+                    )
+                } else {
+                    format!(
+                        "{} 条会话迁移失败，且 {} 条已迁移会话回滚失败（{}；{}）。空间目录未修改，请检查上述会话的工作目录后重试",
+                        failed.len(),
+                        rollback_failed.len(),
+                        detail,
+                        rollback_failed.first().cloned().unwrap_or_default()
+                    )
+                });
+            }
+            migrated = orphans.len();
+        }
+    }
+
+    let sp = &mut store.platforms.get_mut(platform_id).ok_or_else(|| "空间不存在".to_string())?[idx];
+    sp.name = new_name;
+    if let Some(f) = new_folders {
+        sp.folders = f;
+    }
+    if let Some(p) = pinned {
+        sp.pinned = p;
+    }
+    sp.updated_at = now_ms();
+    Ok(migrated)
+}
+
 pub fn update(
     platform_id: &str,
     space_id: &str,
@@ -442,28 +598,13 @@ pub fn update(
     folders: Option<Vec<String>>,
     pinned: Option<bool>,
 ) -> Result<Value, String> {
+    let _guard = lock_store();
     let mut store = load_store();
-    {
-        let Some(sp) = find_mut(&mut store, platform_id, space_id) else {
-            return Err("空间不存在或已被删除".into());
-        };
-        if let Some(n) = name {
-            let n = n.trim();
-            if n.is_empty() {
-                return Err("空间名称不能为空".into());
-            }
-            sp.name = n.to_string();
-        }
-        if let Some(f) = folders {
-            sp.folders = clean_folders(f);
-        }
-        if let Some(p) = pinned {
-            sp.pinned = p;
-        }
-        sp.updated_at = now_ms();
-    }
+    let ops = real_session_ops(platform_id);
+    let migrated = update_with_ops(&mut store, platform_id, space_id, name, folders, pinned, &ops)?;
     save_store(&store)?;
-    build_view(platform_id)
+    let view = build_view_locked(platform_id)?;
+    Ok(with_cascade(view, "update", migrated, Vec::new(), None))
 }
 
 // ---------------------------------------------------------------------------
@@ -559,22 +700,50 @@ fn restore_sessions(platform_id: &str, ids: &[String]) -> CascadeResult {
     }
 }
 
-/// 空间级 CRUD 依赖的三件事：扫会话、删会话、恢复会话。
+/// 拆出 agent 平台会话的纯 sid。
+///
+/// `scan_platform_sessions` 输出的 agent 会话 id 是复合键 `tool|sid`（与 `delete` /
+/// `restore` 的口径一致），而 `agent_sessions::set_workspace` 接收纯 sid；这里显式拆键并
+/// 校验平台，避免把整串 `tool|sid` 当成 sid 导致所有 agent 平台迁移必然失败。
+fn agent_sid_of<'a>(platform_id: &str, session_id: &'a str) -> Result<&'a str, String> {
+    match session_id.split_once('|') {
+        Some((tool, sid)) if tool == platform_id && !sid.trim().is_empty() => Ok(sid),
+        Some((tool, _)) => Err(format!(
+            "会话标识的平台不匹配：{session_id}（期望 {platform_id}，实际 {tool}）"
+        )),
+        None => Err(format!("无效的 agent 会话标识：{session_id}")),
+    }
+}
+
+/// 把一条会话的工作目录真正写回平台原始存储（与「编辑会话 → 所属空间」同一条迁移链路）。
+fn migrate_session(platform_id: &str, session_id: &str, workspace: &str) -> Result<Value, String> {
+    if agent_sessions::is_agent_tool(platform_id) {
+        let sid = agent_sid_of(platform_id, session_id)?;
+        agent_sessions::set_workspace(platform_id, sid, workspace)
+    } else {
+        tool_sessions::migrate_workspace(&tool_source_of(platform_id), session_id, workspace)
+    }
+}
+
+/// 空间级 CRUD 依赖的四件事：扫会话、删会话、恢复会话、迁移会话工作目录。
 /// 生产走平台会话模块；单元测试可注入内存桩，无需真实平台数据即可验证级联语义。
 struct SessionOps<'a> {
     scan: Box<dyn Fn() -> Result<Vec<SpaceSession>, String> + 'a>,
     delete: Box<dyn Fn(&[String], bool) -> CascadeResult + 'a>,
     restore: Box<dyn Fn(&[String]) -> CascadeResult + 'a>,
+    migrate: Box<dyn Fn(&str, &str) -> Result<Value, String> + 'a>,
 }
 
 fn real_session_ops(platform_id: &str) -> SessionOps<'_> {
     let scan_platform = platform_id.to_string();
     let delete_platform = platform_id.to_string();
     let restore_platform = platform_id.to_string();
+    let migrate_platform = platform_id.to_string();
     SessionOps {
         scan: Box::new(move || scan_platform_sessions(&scan_platform)),
         delete: Box::new(move |ids, hard| delete_sessions(&delete_platform, ids, hard)),
         restore: Box::new(move |ids| restore_sessions(&restore_platform, ids)),
+        migrate: Box::new(move |id, target| migrate_session(&migrate_platform, id, target)),
     }
 }
 
@@ -589,7 +758,7 @@ fn space_index(store: &Store, platform_id: &str, space_id: &str) -> Result<usize
 /// 在内存 store 上执行空间的软删 / 恢复（级联归属会话），不改磁盘。
 ///
 /// - 软删：把空间目录下的活跃会话逐条移入回收站，实际移入的会话记入 `cascaded_sessions`，
-///   再标记空间 `deleted_at`；已在回收站的空间幂等返回。
+///   全部删干净后才标记空间 `deleted_at`；有会话删不掉时保留空间定义以便重试；已在回收站的空间幂等返回。
 /// - 恢复：清掉空间 `deleted_at`，只恢复 `cascaded_sessions` 中仍处于回收站的会话，
 ///   恢复不掉的保留在清单里，下次恢复空间还能再试。
 fn run_delete(
@@ -601,6 +770,42 @@ fn run_delete(
 ) -> Result<CascadeResult, String> {
     let idx = space_index(store, platform_id, space_id)?;
     if restore {
+        // 防止恢复出一个与现有活跃空间重复的空间（例如老数据里合并后遗留的冗余项、
+        // 或用户软删 A 后又手动建了同目录 / 同名空间 B）。
+        {
+            let list = &store.platforms[platform_id];
+            let sp = &list[idx];
+            let target_keys: HashSet<String> = sp
+                .folders
+                .iter()
+                .map(|f| norm_dir(f))
+                .filter(|k| !k.is_empty())
+                .collect();
+            let target_name = sp.name.trim().to_lowercase();
+            let conflicts: Vec<&str> = list
+                .iter()
+                .enumerate()
+                .filter(|(i, other)| *i != idx && other.deleted_at.is_none())
+                .filter(|(_, other)| {
+                    let keys: HashSet<String> = other
+                        .folders
+                        .iter()
+                        .map(|f| norm_dir(f))
+                        .filter(|k| !k.is_empty())
+                        .collect();
+                    !keys.is_disjoint(&target_keys)
+                        || (!target_name.is_empty() && other.name.trim().to_lowercase() == target_name)
+                })
+                .map(|(_, other)| other.name.as_str())
+                .collect();
+            if !conflicts.is_empty() {
+                return Err(format!(
+                    "空间「{}」的工作目录或名称已与活跃空间「{}」重复，不能恢复；请先合并或调整其中一个空间",
+                    sp.name,
+                    conflicts.join("、")
+                ));
+            }
+        }
         let ids = std::mem::take(
             &mut store
                 .platforms
@@ -680,13 +885,22 @@ fn run_delete(
     }
     let affected = targets.iter().filter(|id| deleted_now.contains(*id)).count();
     let mut failed = op_failed;
+    let mut residual = 0usize;
     for id in &targets {
-        if !deleted_now.contains(id) && !failed.iter().any(|msg| msg.contains(id.as_str())) {
-            failed.push(format!("{id}：未能移入回收站"));
+        if !deleted_now.contains(id) {
+            residual += 1;
+            if !failed.iter().any(|msg| msg.contains(id.as_str())) {
+                failed.push(format!("{id}：未能移入回收站"));
+            }
         }
     }
     let sp = &mut store.platforms.get_mut(platform_id).unwrap()[idx];
     sp.cascaded_sessions = cascaded;
+    if residual > 0 {
+        // 仍有活跃归属会话没删掉时保留空间（不进回收站），避免留下「空间已删、
+        // 会话还留在原目录却无法归属任何可见空间」的隐形孤儿，便于用户重试。
+        return Ok((affected, failed));
+    }
     sp.deleted_at = Some(now_ms());
     sp.updated_at = now_ms();
     Ok((affected, failed))
@@ -703,6 +917,38 @@ fn run_purge(
 ) -> Result<(CascadeResult, bool), String> {
     let idx = space_index(store, platform_id, space_id)?;
     let folders = store.platforms[platform_id][idx].folders.clone();
+    // 防止彻底删除「与活跃空间目录重叠」的空间时误删活跃空间下的会话
+    // （典型场景：合并重复后 / 老数据里回收站中的冗余空间与保留空间绑定同一目录）。
+    let keys: HashSet<String> = folders
+        .iter()
+        .map(|f| norm_dir(f))
+        .filter(|k| !k.is_empty())
+        .collect();
+    let owners: Vec<&str> = store.platforms[platform_id]
+        .iter()
+        .enumerate()
+        .filter(|(i, other)| *i != idx && other.deleted_at.is_none())
+        .filter(|(_, other)| other.folders.iter().any(|f| keys.contains(&norm_dir(f))))
+        .map(|(_, other)| other.name.as_str())
+        .collect();
+    if !owners.is_empty() {
+        // 老数据（新版合并逻辑之前）会在回收站留下与活跃空间目录重叠的冗余空间定义，
+        // 既不能恢复又会触发上面的误删防护。若它没有自己的级联会话，仅移除这条冗余定义、
+        // 绝不触碰任何会话，让用户可以清理回收站；否则仍拒绝并提示。
+        let sp = &store.platforms[platform_id][idx];
+        if sp.deleted_at.is_some() && sp.cascaded_sessions.is_empty() {
+            let list = store.platforms.get_mut(platform_id).unwrap();
+            if idx >= list.len() || list[idx].id != space_id {
+                return Err("空间不存在".to_string());
+            }
+            list.remove(idx);
+            return Ok(((0, Vec::new()), true));
+        }
+        return Err(format!(
+            "空间的工作目录仍被活跃空间「{}」绑定，彻底删除会误删其会话；请先合并重复空间或调整目录",
+            owners.join("、")
+        ));
+    }
     let members: Vec<String> = filter_space_members(&(ops.scan)()?, &folders, true)
         .into_iter()
         .map(|s| s.id)
@@ -762,11 +1008,12 @@ fn with_cascade(
 /// 与 WorkBuddy 的空间约定一致，但工具平台的归属完全由目录决定，因此级联落到会话本身：
 /// 删除空间会把它目录下的活跃会话一并移入回收站，恢复空间时一并恢复。
 pub fn delete(platform_id: &str, space_id: &str, restore: bool) -> Result<Value, String> {
+    let _guard = lock_store();
     let mut store = load_store();
     let ops = real_session_ops(platform_id);
     let (affected, failed) = run_delete(&mut store, platform_id, space_id, restore, &ops)?;
     save_store(&store)?;
-    let view = build_view(platform_id)?;
+    let view = build_view_locked(platform_id)?;
     Ok(with_cascade(
         view,
         if restore { "restore" } else { "delete" },
@@ -779,6 +1026,7 @@ pub fn delete(platform_id: &str, space_id: &str, restore: bool) -> Result<Value,
 /// 彻底删除空间：先备份空间状态文件，再彻底删除空间下全部归属会话（各会话模块内部会先
 /// 备份平台原始数据），全部成功后移除空间定义。
 pub fn purge(platform_id: &str, space_id: &str) -> Result<Value, String> {
+    let _guard = lock_store();
     let mut store = load_store();
     let backup = backup_store();
     let ops = real_session_ops(platform_id);
@@ -786,7 +1034,7 @@ pub fn purge(platform_id: &str, space_id: &str) -> Result<Value, String> {
     if removed {
         save_store(&store)?;
     }
-    let view = build_view(platform_id)?;
+    let view = build_view_locked(platform_id)?;
     Ok(with_cascade(view, "purge", affected, failed, backup))
 }
 
@@ -802,62 +1050,103 @@ fn backup_store() -> Option<String> {
     Some(dst.to_string_lossy().to_string())
 }
 
-/// 合并同名（忽略大小写）且目录有重叠的空间：把被合并方的目录并入规范项，其余软删除。
-/// 冗余空间的会话按目录归属自动归入保留空间（不改写会话数据），返回值里的
-/// `movedSessions` 统计因此改归到保留空间的会话数。
+/// 合并重复空间：同名（忽略大小写）或绑定同一目录（归一后）的空间归为同一组，
+/// 把被合并方的目录并入规范项，其余从空间列表中移除（合并前已备份整个空间状态文件，
+/// 可从备份回滚；不再软删进回收站，避免恢复时把重复空间复活）。冗余空间的会话按目录
+/// 归属自动归入保留空间（不改写会话数据），返回值里的 `movedSessions` 统计因此改归到
+/// 保留空间的会话数。
 pub fn merge_duplicates(platform_id: &str) -> Result<Value, String> {
+    let _guard = lock_store();
     let mut store = load_store();
     let backup = backup_store();
+    let result = merge_duplicates_in_store(&mut store, platform_id);
+    if result["mergedSpaces"].as_u64().unwrap_or(0) > 0 {
+        save_store(&store)?;
+    }
+    let mut out = result;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("backup".to_string(), backup.map(Value::String).unwrap_or(Value::Null));
+    }
+    Ok(out)
+}
+
+/// 在内存 store 上合并重复空间（供单测直接验证聚类与保留项选择）。
+fn merge_duplicates_in_store(store: &mut Store, platform_id: &str) -> Value {
     let sessions = scan_platform_sessions(platform_id).unwrap_or_default();
     let Some(list) = store.platforms.get_mut(platform_id) else {
-        return Ok(json!({
-            "ok": true, "mergedGroups": 0, "mergedSpaces": 0, "movedSessions": 0, "backup": backup
-        }));
+        return json!({ "ok": true, "mergedGroups": 0, "mergedSpaces": 0, "movedSessions": 0 });
     };
 
-    // 只处理活跃空间
-    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, sp) in list.iter().enumerate() {
-        if sp.deleted_at.is_some() {
-            continue;
+    // 只处理活跃空间；按「同名」或「共享任一归一目录」做连通分量聚类。
+    // 这样同名同目录、不同名但同目录（如自动登记的目录空间与用户命名的空间）都能合并。
+    let active: Vec<usize> = list
+        .iter()
+        .enumerate()
+        .filter(|(_, sp)| sp.deleted_at.is_none())
+        .map(|(i, _)| i)
+        .collect();
+    let mut parent: HashMap<usize, usize> = active.iter().map(|&i| (i, i)).collect();
+    fn find(parent: &mut HashMap<usize, usize>, x: usize) -> usize {
+        let p = *parent.get(&x).unwrap_or(&x);
+        if p == x {
+            return x;
         }
-        groups.entry(sp.name.trim().to_lowercase()).or_default().push(idx);
+        let root = find(parent, p);
+        parent.insert(x, root);
+        root
+    }
+    fn union(parent: &mut HashMap<usize, usize>, a: usize, b: usize) {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra != rb {
+            parent.insert(rb, ra);
+        }
+    }
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_dir: HashMap<String, Vec<usize>> = HashMap::new();
+    for &i in &active {
+        let n = list[i].name.trim().to_lowercase();
+        if !n.is_empty() {
+            by_name.entry(n).or_default().push(i);
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        for f in &list[i].folders {
+            let key = norm_dir(f);
+            if !key.is_empty() && seen.insert(key.clone()) {
+                by_dir.entry(key).or_default().push(i);
+            }
+        }
+    }
+    for idxs in by_name.values().chain(by_dir.values()) {
+        for &j in idxs.iter().skip(1) {
+            union(&mut parent, idxs[0], j);
+        }
+    }
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &i in &active {
+        groups.entry(find(&mut parent, i)).or_default().push(i);
     }
 
     let mut merged_groups = 0usize;
     let mut merged_spaces = 0usize;
+    let mut merged_indices: Vec<usize> = Vec::new();
     let mut moved_sessions: HashSet<String> = HashSet::new();
     let ts = now_ms();
 
-    for (_name, idxs) in groups {
+    for (_root, idxs) in groups {
         if idxs.len() < 2 {
             continue;
         }
-        // 目录集合是否有重叠（规范化后）
-        let folder_sets: Vec<HashSet<String>> = idxs
-            .iter()
-            .map(|&i| list[i].folders.iter().map(|f| norm_dir(f)).filter(|f| !f.is_empty()).collect())
-            .collect();
-        let overlaps = folder_sets.iter().enumerate().any(|(a, sa)| {
-            folder_sets.iter().enumerate().skip(a + 1).any(|(_b, sb)| {
-                if sa.is_empty() && sb.is_empty() {
-                    // 两个都没目录：同名同空，合并
-                    return true;
-                }
-                !sa.is_disjoint(sb)
-            })
-        });
-        if !overlaps {
-            continue;
-        }
-
-        // 规范项：活跃会话数多 > 有目录 > 创建更早 > id 字典序
-        // 这里用「有目录 + 创建更早」近似排序
+        // 规范项：目录数多 > 创建更早 > id 字典序（确定性选择）
         let mut order = idxs.clone();
         order.sort_by(|&a, &b| {
             let la = &list[a];
             let lb = &list[b];
-            lb.folders.len().cmp(&la.folders.len()).then(la.created_at.cmp(&lb.created_at))
+            lb.folders
+                .len()
+                .cmp(&la.folders.len())
+                .then(la.created_at.cmp(&lb.created_at))
+                .then(la.id.cmp(&lb.id))
         });
         let keep = order[0];
         let keep_dirs: HashSet<String> = list[keep]
@@ -884,23 +1173,24 @@ pub fn merge_duplicates(platform_id: &str) -> Result<Value, String> {
                     merged_folders.push(f.clone());
                 }
             }
-            list[i].deleted_at = Some(ts);
-            list[i].updated_at = ts;
+            merged_indices.push(i);
             merged_spaces += 1;
         }
         list[keep].folders = merged_folders;
         list[keep].updated_at = ts;
         merged_groups += 1;
     }
+    // 倒序移除冗余空间定义：索引从大到小删除，不影响保留项与尚未删除项的索引。
+    for i in merged_indices.into_iter().rev() {
+        list.remove(i);
+    }
 
-    save_store(&store)?;
-    Ok(json!({
+    json!({
         "ok": true,
         "mergedGroups": merged_groups,
         "mergedSpaces": merged_spaces,
         "movedSessions": moved_sessions.len(),
-        "backup": backup,
-    }))
+    })
 }
 
 /// 探测某个目录是否存在 / 是否为空（供前端「添加目录」时校验）。
@@ -939,30 +1229,17 @@ mod tests {
 
     #[test]
     fn norm_dir_trims_and_normalizes() {
-        assert_eq!(norm_dir("  /a/b/  "), {
-            #[cfg(windows)]
-            {
-                "\\a\\b"
-            }
-            #[cfg(not(windows))]
-            {
-                "/a/b"
-            }
-        });
+        assert_eq!(norm_dir("  /a/b/  "), "\\a\\b");
+        assert_eq!(norm_dir(" /a/b/// "), "\\a\\b");
     }
 
     #[test]
-    fn norm_dir_unifies_separators_on_windows() {
-        #[cfg(windows)]
-        {
-            // 同一目录的两种写法必须归一为同一个键，否则空间会被拆成两份。
-            assert_eq!(norm_dir("E:/Project/KiCad-PCBpy/"), "e:\\project\\kicad-pcbpy");
-            assert_eq!(norm_dir("e:\\project\\KiCad-PCBpy"), "e:\\project\\kicad-pcbpy");
-        }
-        #[cfg(not(windows))]
-        {
-            assert_eq!(norm_dir("E:/Project/X/"), "E:/Project/X");
-        }
+    fn norm_dir_unifies_separators_and_case_on_all_platforms() {
+        // 与前端 folderKey 口径一致（不区分平台）：同一目录的两种写法必须归一为同一个键，
+        // 否则空间会被拆成两份，前后端对目录变化的判断也会撕裂。
+        assert_eq!(norm_dir("E:/Project/KiCad-PCBpy/"), "e:\\project\\kicad-pcbpy");
+        assert_eq!(norm_dir("e:\\project\\KiCad-PCBpy"), "e:\\project\\kicad-pcbpy");
+        assert_eq!(norm_dir("E:/Project/X/"), norm_dir("e:\\project\\x"));
     }
 
     #[test]
@@ -1010,6 +1287,7 @@ mod tests {
     struct FakeCalls {
         deletes: Vec<(Vec<String>, bool)>,
         restores: Vec<Vec<String>>,
+        migrates: Vec<(String, String)>,
     }
 
     /// 模拟平台会话模块：内存里的会话表 + 记录调用 + 可指定失败项。
@@ -1018,6 +1296,7 @@ mod tests {
         calls: Rc<RefCell<FakeCalls>>,
         fail_delete: Rc<RefCell<HashSet<String>>>,
         fail_restore: Rc<RefCell<HashSet<String>>>,
+        fail_migrate: Rc<RefCell<HashSet<String>>>,
     }
 
     impl FakeSessions {
@@ -1027,6 +1306,7 @@ mod tests {
                 calls: Rc::new(RefCell::new(FakeCalls::default())),
                 fail_delete: Rc::new(RefCell::new(HashSet::new())),
                 fail_restore: Rc::new(RefCell::new(HashSet::new())),
+                fail_migrate: Rc::new(RefCell::new(HashSet::new())),
             }
         }
 
@@ -1034,10 +1314,13 @@ mod tests {
             let scan_state = self.state.clone();
             let del_state = self.state.clone();
             let res_state = self.state.clone();
+            let mig_state = self.state.clone();
             let del_calls = self.calls.clone();
             let res_calls = self.calls.clone();
+            let mig_calls = self.calls.clone();
             let fail_delete = self.fail_delete.clone();
             let fail_restore = self.fail_restore.clone();
+            let fail_migrate = self.fail_migrate.clone();
             SessionOps {
                 scan: Box::new(move || Ok(scan_state.borrow().clone())),
                 delete: Box::new(move |ids, hard| {
@@ -1078,6 +1361,19 @@ mod tests {
                         }
                     }
                     (changed, failed)
+                }),
+                migrate: Box::new(move |id, target| {
+                    mig_calls.borrow_mut().migrates.push((id.to_string(), target.to_string()));
+                    if fail_migrate.borrow().contains(id) {
+                        return Err(format!("{id}：模拟迁移失败"));
+                    }
+                    let mut st = mig_state.borrow_mut();
+                    let Some(s) = st.iter_mut().find(|s| s.id == id) else {
+                        return Err(format!("{id}：未找到会话"));
+                    };
+                    s.raw_dir = target.to_string();
+                    s.dir = norm_dir(target);
+                    Ok(json!({ "ok": true }))
                 }),
             }
         }
@@ -1245,6 +1541,110 @@ mod tests {
     }
 
     #[test]
+    fn cascade_soft_delete_keeps_space_when_some_sessions_fail() {
+        let fake = FakeSessions::new(vec![
+            ss("a1", "/w/a", false),
+            ss("a2", "/w/a", false),
+            ss("b1", "/w/b", false),
+        ]);
+        let mut store = store_of("p", vec![sp("s1", "空间A", &["/w/a"])]);
+        let ops = fake.ops();
+        fake.fail_delete.borrow_mut().insert("a2".to_string());
+
+        let (affected, failed) = run_delete(&mut store, "p", "s1", false, &ops).unwrap();
+        assert_eq!(affected, 1);
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].contains("a2"));
+        // 仍有活跃归属会话未移入回收站时，空间必须留在活跃列表（否则会话成隐形孤儿）
+        assert!(store.platforms["p"][0].deleted_at.is_none());
+        assert_eq!(store.platforms["p"][0].cascaded_sessions, vec!["a1"]);
+        assert_eq!(
+            fake.snapshot(),
+            vec![
+                ("a1".to_string(), true),
+                ("a2".to_string(), false),
+                ("b1".to_string(), false),
+            ]
+        );
+
+        // 修掉坏会话后重试：全部删干净，空间才进回收站，且 cascaded_sessions 含完整集合。
+        fake.fail_delete.borrow_mut().clear();
+        let (affected, failed) = run_delete(&mut store, "p", "s1", false, &ops).unwrap();
+        assert_eq!(affected, 1);
+        assert!(failed.is_empty());
+        assert!(store.platforms["p"][0].deleted_at.is_some());
+        assert_eq!(store.platforms["p"][0].cascaded_sessions, vec!["a1", "a2"]);
+    }
+
+    #[test]
+    fn cascade_purge_rejects_overlapping_active_space() {
+        let fake = FakeSessions::new(vec![ss("a1", "/w/a", false)]);
+        let deleted = Space {
+            deleted_at: Some(9),
+            cascaded_sessions: vec!["a0".to_string()],
+            ..sp("sp1", "冗余空间", &["/w/a"])
+        };
+        let mut store = store_of("p", vec![deleted, sp("sp2", "保留空间", &["/W/A/"])]);
+        let err = run_purge(&mut store, "p", "sp1", &fake.ops()).unwrap_err();
+        assert!(err.contains("误删"), "{err}");
+        assert_eq!(store.platforms["p"].len(), 2);
+        assert_eq!(fake.calls.borrow().deletes.len(), 0);
+        assert_eq!(fake.snapshot(), vec![("a1".to_string(), false)]);
+    }
+
+    #[test]
+    fn cascade_purge_removes_stale_recycled_definition_without_touching_sessions() {
+        // 旧版合并遗留：回收站里冗余空间与活跃空间绑定同一目录、且无自己的级联会话。
+        // 必须允许清理这条定义，否则用户既不能恢复也不能彻底删除，回收站永久卡死；
+        // 同时绝不能删掉活跃空间目录下的会话。
+        let fake = FakeSessions::new(vec![ss("a1", "/w/a", false), ss("a2", "/w/a", true)]);
+        let deleted = Space { deleted_at: Some(9), ..sp("sp1", "冗余空间", &["/w/a"]) };
+        let mut store = store_of("p", vec![deleted, sp("sp2", "保留空间", &["/W/A/"])]);
+        let ((affected, failed), removed) = run_purge(&mut store, "p", "sp1", &fake.ops()).unwrap();
+        assert!(removed);
+        assert_eq!(affected, 0);
+        assert!(failed.is_empty());
+        assert_eq!(store.platforms["p"].len(), 1);
+        assert_eq!(store.platforms["p"][0].id, "sp2");
+        assert_eq!(fake.calls.borrow().deletes.len(), 0);
+        assert_eq!(
+            fake.snapshot(),
+            vec![("a1".to_string(), false), ("a2".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn render_view_deleted_space_shows_cascaded_sessions_not_active_dir_count() {
+        let mut store = store_of(
+            "p",
+            vec![
+                Space {
+                    deleted_at: Some(9),
+                    cascaded_sessions: vec!["a3".to_string()],
+                    ..sp("sp1", "回收站空间", &["/w/a"])
+                },
+                sp("sp2", "活跃空间", &["/W/A/"]),
+            ],
+        );
+        let stats: HashMap<String, DirStat> = [(
+            norm_dir("/w/a"),
+            DirStat { path: "/w/a".into(), label: "a".into(), sessions: 2, trash: 1 },
+        )]
+        .into_iter()
+        .collect();
+        let view = render_view("p", &store, &stats);
+        assert_eq!(view["spaces"][0]["sessionCount"], 1);
+        assert_eq!(view["spaces"][0]["folderViews"][0]["sessions"], 0);
+        assert_eq!(view["spaces"][1]["sessionCount"], 2);
+        // 改名不影响 deleted_at，不产生回收站项。
+        store.platforms.get_mut("p").unwrap()[1].name = "新名字".to_string();
+        let view = render_view("p", &store, &stats);
+        assert_eq!(view["totals"]["deleted"], 1);
+        assert_eq!(view["spaces"][1]["name"], "新名字");
+        assert_eq!(view["spaces"][1]["deleted"], false);
+    }
+
+    #[test]
     fn cascade_purge_keeps_space_until_all_sessions_are_gone() {
         let fake = FakeSessions::new(vec![
             ss("a1", "/w/a", false),
@@ -1320,6 +1720,250 @@ mod tests {
             (1, vec!["a".to_string(), "b".to_string()])
         );
         assert_eq!(changed_and_failed(&json!({})), (0, vec![]));
+    }
+
+    #[test]
+    fn adopt_orphan_spaces_makes_unbound_dirs_real_and_claimed() {
+        let mut store = store_of(
+            "p",
+            vec![
+                sp("s1", "空间A", &["/w/a"]),
+                Space {
+                    deleted_at: Some(9),
+                    ..sp("s2", "已删空间C", &["/w/c"])
+                },
+            ],
+        );
+        let dirs = |pairs: &[(&str, &str, usize)]| -> HashMap<String, DirStat> {
+            pairs
+                .iter()
+                .map(|(path, label, sessions)| {
+                    (
+                        norm_dir(path),
+                        DirStat { path: path.to_string(), label: label.to_string(), sessions: *sessions, trash: 0 },
+                    )
+                })
+                .collect()
+        };
+        let stats = dirs(&[
+            ("/w/a", "a", 2),      // 已在活跃空间
+            ("/w/c", "c", 1),      // 属于回收站里的空间（不重新登记，避免删空间后被复活）
+            ("/w/b", "b", 3),      // 未归属目录 → 自动登记
+            ("/w/d", "", 1),       // label 为空时回退目录名
+        ]);
+
+        assert!(adopt_orphan_spaces(&mut store, "p", &stats, 123));
+        let list = &store.platforms["p"];
+        assert_eq!(list.len(), 4);
+        // 会话多的目录先登记；新空间是普通持久化空间（未删除、只绑定该目录、名称取目录名）。
+        assert_eq!(list[2].name, "b");
+        assert_eq!(list[2].folders, vec!["/w/b"]);
+        assert!(list[2].deleted_at.is_none());
+        assert!(list[2].id.starts_with("sp-123-"));
+        assert_eq!(list[3].name, "d");
+        assert_eq!(list[3].folders, vec!["/w/d"]);
+
+        // 幂等：再次扫描不重复登记，也不额外写盘。
+        assert!(!adopt_orphan_spaces(&mut store, "p", &stats, 456));
+        assert_eq!(store.platforms["p"].len(), 4);
+
+        // 其它平台独立登记，不受影响。
+        assert!(!adopt_orphan_spaces(&mut store, "other", &dirs(&[]), 789));
+        assert!(store.platforms.get("other").is_none());
+    }
+
+    #[test]
+    fn adopt_orphan_spaces_registers_new_dir_after_folder_removed_from_space() {
+        // 空间编辑后已不包含 /w/a（模拟把它从目录列表移除），该目录下的会话
+        // 会被当作未归属目录重新登记成新空间。
+        let mut store = store_of("p", vec![sp("s1", "空间A", &["/w/other"])]);
+        let stats: HashMap<String, DirStat> = [(
+            norm_dir("/w/a"),
+            DirStat { path: "/w/a".into(), label: "a".into(), sessions: 1, trash: 0 },
+        )]
+        .into_iter()
+        .collect();
+        assert!(adopt_orphan_spaces(&mut store, "p", &stats, 10));
+        let list = &store.platforms["p"];
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].folders, vec!["/w/a"]);
+
+        // 当空间仍绑定 /w/a 时，该目录受保护，不会被重复登记。
+        let mut store_with_claim = store_of("p", vec![sp("s1", "空间A", &["/w/a"])]);
+        assert!(!adopt_orphan_spaces(&mut store_with_claim, "p", &stats, 10));
+        assert_eq!(store_with_claim.platforms["p"].len(), 1);
+    }
+
+    #[test]
+    fn agent_sid_of_splits_compound_key_and_rejects_mismatch() {
+        assert_eq!(agent_sid_of("claude-code", "claude-code|sess-w"), Ok("sess-w"));
+        assert_eq!(agent_sid_of("codex", "codex|abc|def"), Ok("abc|def"));
+        assert!(agent_sid_of("claude-code", "sess-w").is_err());
+        assert!(agent_sid_of("claude-code", "claude-code|").is_err());
+        let err = agent_sid_of("claude-code", "codex|abc").unwrap_err();
+        assert!(err.contains("平台不匹配"), "{err}");
+    }
+
+    #[test]
+    fn update_with_ops_migrates_orphaned_members_to_new_dir() {
+        let fake = FakeSessions::new(vec![
+            ss("s1", "/w/a", false),
+            ss("s2", "/w/A/", false),
+            ss("s3", "/w/other", false),
+            ss("s4", "/w/a", true), // 回收站里的会话不参与迁移
+        ]);
+        let mut store = store_of("p", vec![sp("sp1", "移动", &["/w/a"])]);
+        let migrated = update_with_ops(
+            &mut store,
+            "p",
+            "sp1",
+            Some("移动".into()),
+            Some(vec!["/w/b".into()]),
+            None,
+            &fake.ops(),
+        )
+        .unwrap();
+        assert_eq!(migrated, 2);
+        assert_eq!(store.platforms["p"][0].folders, vec!["/w/b"]);
+        assert_eq!(
+            fake.calls.borrow().migrates,
+            vec![("s1".to_string(), "/w/b".to_string()), ("s2".to_string(), "/w/b".to_string())]
+        );
+        // 活跃归属会话的工作目录已更新，未归属与回收站会话保持原样
+        let st = fake.state.borrow();
+        assert_eq!(st[0].dir, norm_dir("/w/b"));
+        assert_eq!(st[1].dir, norm_dir("/w/b"));
+        assert_eq!(st[2].dir, norm_dir("/w/other"));
+        assert_eq!(st[3].dir, norm_dir("/w/a"));
+    }
+
+    #[test]
+    fn update_with_ops_blocks_when_migration_fails_or_target_missing() {
+        let fake = FakeSessions::new(vec![ss("s1", "/w/a", false), ss("s2", "/w/a", false)]);
+        fake.fail_migrate.borrow_mut().insert("s1".into());
+        let mut store = store_of("p", vec![sp("sp1", "移动", &["/w/a"])]);
+        let err = update_with_ops(
+            &mut store,
+            "p",
+            "sp1",
+            None,
+            Some(vec!["/w/b".into()]),
+            None,
+            &fake.ops(),
+        )
+        .unwrap_err();
+        assert!(err.contains("迁移到"), "{err}");
+        assert!(err.contains("空间目录未修改"), "{err}");
+        // 失败时空间目录保持原值，避免空间视图与会话实际归属错位
+        assert_eq!(store.platforms["p"][0].folders, vec!["/w/a"]);
+
+        // 清空目录但仍有活跃归属会话 → 报错并保持原状
+        let err = update_with_ops(
+            &mut store,
+            "p",
+            "sp1",
+            None,
+            Some(vec![]),
+            None,
+            &fake.ops(),
+        )
+        .unwrap_err();
+        assert!(err.contains("请先指定至少一个新目录"), "{err}");
+        assert_eq!(store.platforms["p"][0].folders, vec!["/w/a"]);
+    }
+
+    #[test]
+    fn update_with_ops_rolls_back_partial_migrations_on_failure() {
+        let fake = FakeSessions::new(vec![
+            ss("s1", "/w/a", false),
+            ss("s2", "/w/a", false),
+            ss("s3", "/w/a", false),
+        ]);
+        fake.fail_migrate.borrow_mut().insert("s2".into());
+        let mut store = store_of("p", vec![sp("sp1", "移动", &["/w/a"])]);
+        let err = update_with_ops(
+            &mut store,
+            "p",
+            "sp1",
+            None,
+            Some(vec!["/w/b".into()]),
+            None,
+            &fake.ops(),
+        )
+        .unwrap_err();
+        assert!(err.contains("已回滚 2 条"), "{err}");
+        assert!(err.contains("空间目录未修改"), "{err}");
+        assert_eq!(store.platforms["p"][0].folders, vec!["/w/a"]);
+        assert_eq!(
+            fake.calls.borrow().migrates,
+            vec![
+                ("s1".to_string(), "/w/b".to_string()),
+                ("s2".to_string(), "/w/b".to_string()),
+                ("s3".to_string(), "/w/b".to_string()),
+                ("s1".to_string(), "/w/a".to_string()),
+                ("s3".to_string(), "/w/a".to_string()),
+            ]
+        );
+        // 全部会话都回到原目录，不会留下半迁移数据被自动登记成幽灵空间
+        let st = fake.state.borrow();
+        assert!(st.iter().all(|s| s.dir == norm_dir("/w/a")));
+    }
+
+    #[test]
+    fn update_with_ops_skips_migration_when_only_name_or_case_changes() {
+        let fake = FakeSessions::new(vec![ss("s1", "/w/a", false)]);
+        let mut store = store_of("p", vec![sp("sp1", "旧名", &["/w/a"])]);
+        let migrated = update_with_ops(
+            &mut store,
+            "p",
+            "sp1",
+            Some("新名".into()),
+            Some(vec!["/W/A/".into()]),
+            Some(true),
+            &fake.ops(),
+        )
+        .unwrap();
+        assert_eq!(migrated, 0);
+        assert!(fake.calls.borrow().migrates.is_empty());
+        assert_eq!(store.platforms["p"][0].name, "新名");
+        assert!(store.platforms["p"][0].pinned);
+    }
+
+    #[test]
+    fn merge_duplicates_in_store_merges_same_dir_different_names() {
+        let mut store = store_of(
+            "p",
+            vec![
+                sp("sp1", "移动", &["/w/a"]),
+                sp("sp2", "chinaMobile", &["/W/A/"]),
+                sp("sp3", "别处空间", &["/w/other"]),
+            ],
+        );
+        let out = merge_duplicates_in_store(&mut store, "p");
+        assert_eq!(out["mergedGroups"], 1);
+        assert_eq!(out["mergedSpaces"], 1);
+        // 冗余空间直接移除，不留在回收站里等待被误恢复成重复空间。
+        assert_eq!(store.platforms["p"].len(), 2);
+        assert_eq!(store.platforms["p"][0].id, "sp1");
+        assert_eq!(store.platforms["p"][1].id, "sp3");
+        assert!(store.platforms["p"].iter().all(|s| s.deleted_at.is_none()));
+    }
+
+    #[test]
+    fn cascade_restore_rejects_space_overlapping_active_space() {
+        let fake = FakeSessions::new(vec![]);
+        let deleted = Space { deleted_at: Some(9), ..sp("sp1", "移动", &["/w/a"]) };
+        let mut store = store_of("p", vec![deleted, sp("sp2", "移动新", &["/W/A/"])]);
+        let err = run_delete(&mut store, "p", "sp1", true, &fake.ops()).unwrap_err();
+        assert!(err.contains("不能恢复"), "{err}");
+        assert_eq!(store.platforms["p"][0].deleted_at, Some(9));
+
+        // 名称与活跃空间重复（即使目录不同）同样拒绝
+        let deleted2 = Space { deleted_at: Some(9), ..sp("sp3", "重名", &["/w/x"]) };
+        let mut store2 = store_of("p", vec![deleted2, sp("sp4", "重名", &["/w/y"])]);
+        let err = run_delete(&mut store2, "p", "sp3", true, &fake.ops()).unwrap_err();
+        assert!(err.contains("不能恢复"), "{err}");
+        assert_eq!(store2.platforms["p"][0].deleted_at, Some(9));
     }
 
     #[test]

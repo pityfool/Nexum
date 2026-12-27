@@ -3,6 +3,7 @@ import {
   AGENT_TOOL_PLATFORM_IDS,
   PLATFORMS,
   TOOL_PLATFORM_IDS,
+  agentTitleWriteMode,
   folderKey,
   isAgentToolPlatform,
   isToolPlatform,
@@ -64,5 +65,30 @@ describe("platformManifest.ts", () => {
     expect(platformMonogram("vscode-codebuddy")).toBe("VS");
     expect(platformMonogram("not-a-platform", "zed")).toBe("Z");
     expect(platformMonogram("not-a-platform")).toBe("");
+  });
+
+  it("agentTitleWriteMode 与后端能力契约对齐：13 个原生写回，3 个本地覆盖层", () => {
+    const overlay = ["gemini-cli", "dsh", "agy"];
+    for (const id of AGENT_TOOL_PLATFORM_IDS) {
+      expect(platformMeta(id)?.titleWrite).toBe(overlay.includes(id) ? "overlay" : "native");
+      expect(agentTitleWriteMode(id)).toBe(overlay.includes(id) ? "overlay" : "native");
+    }
+    // 非 AI 工具平台不声明 titleWrite，查询回退为 overlay
+    expect(platformMeta("workbuddy")?.titleWrite).toBeUndefined();
+    expect(agentTitleWriteMode("workbuddy")).toBe("overlay");
+    expect(agentTitleWriteMode("not-a-platform")).toBe("overlay");
+  });
+
+  it("未收录官方图标的平台也都有双字母缩写回退", () => {
+    // pi / omp / kimi / grokbuild 暂无官方素材，统一走 PlatformGlyph 的双字母回退（不在仓库里伪造 logo）
+    for (const id of ["pi", "omp", "kimi", "grokbuild"]) {
+      const mono = platformMonogram(id);
+      expect(mono).toHaveLength(2);
+      expect(mono).toBe(platformMeta(id)?.monogram);
+    }
+    for (const p of PLATFORMS) {
+      expect(p.monogram.trim().length).toBeGreaterThan(0);
+      expect(platformMonogram(p.id)).toBe(p.monogram.toUpperCase());
+    }
   });
 });

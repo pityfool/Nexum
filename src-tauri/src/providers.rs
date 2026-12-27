@@ -4,7 +4,9 @@
 //! 每个平台/应用有各自的能力开关：
 //! - `accounts`：是否支持在本工具内管理 / 切换账号（WorkBuddy、CodeBuddy IDE / CLI、VS Code 插件，
 //!   以及 16 个 AI 工具平台的账号档案管理）；
-//! - `sessions`：是否支持在本工具内管理会话（WorkBuddy + 上述工具 + 16 个 AI 工具平台）。
+//! - `sessions`：是否支持在本工具内管理会话（WorkBuddy + 上述工具 + 16 个 AI 工具平台）；
+//! - 空间管理：20 个会话来源中的 19 个工具 / agent 平台均支持「空间管理」（按工作目录归属、级联会话），
+//!   能力矩阵里逐平台声明；Antigravity（`agy`）会话记录不含工作目录，空间管理不可用、也不能修改工作目录。
 //!
 //! 尚未接入任何能力的平台保持 `status: "planned"`（例如 Cursor）：侧边栏可切换、可展示能力矩阵，
 //! 但操作入口会提示未实现。前端仅依赖本注册表返回的元数据渲染，新增平台/能力时只改这里与对应后端模块。
@@ -84,6 +86,7 @@ fn all_platforms() -> Vec<PlatformDef> {
                 ("一键切换账号", true),
                 ("关闭并重启客户端", true),
                 ("会话管理（重命名 / 置顶 / 回收站）", true),
+                ("空间管理（工作目录归属 / 级联会话）", true),
             ],
             locations: vec![
                 ("国内版数据目录", "%APPDATA%\\CodeBuddy CN"),
@@ -107,6 +110,7 @@ fn all_platforms() -> Vec<PlatformDef> {
                 ("一键切换默认账号", true),
                 ("自动同步档位缓存", true),
                 ("会话管理（重命名 / 置顶 / 回收站）", true),
+                ("空间管理（工作目录归属 / 级联会话）", true),
             ],
             locations: vec![
                 ("配置文件", "~/.codebuddy/settings.json"),
@@ -131,6 +135,7 @@ fn all_platforms() -> Vec<PlatformDef> {
                 ("一键切换账号", true),
                 ("关闭并重启 VS Code", true),
                 ("会话管理（重命名 / 置顶 / 回收站）", true),
+                ("空间管理（工作目录归属 / 级联会话）", true),
             ],
             locations: vec![
                 ("数据目录", "%APPDATA%\\Code"),
@@ -152,6 +157,8 @@ fn all_platforms() -> Vec<PlatformDef> {
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站）", true),
                 ("复制恢复命令（claude --resume）", true),
                 ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("空间管理（工作目录归属 / 级联会话）", true),
+                ("修改工作目录（改写原始会话存储）", true),
                 ("配置迁移", false),
             ],
             locations: vec![
@@ -173,6 +180,8 @@ fn all_platforms() -> Vec<PlatformDef> {
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站）", true),
                 ("复制恢复命令（codex resume）", true),
                 ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("空间管理（工作目录归属 / 级联会话）", true),
+                ("修改工作目录（改写原始会话存储）", true),
                 ("配置迁移", false),
             ],
             locations: vec![
@@ -195,6 +204,8 @@ fn all_platforms() -> Vec<PlatformDef> {
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站）", true),
                 ("复制恢复命令（gemini --resume）", true),
                 ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("空间管理（工作目录归属 / 级联会话）", true),
+                ("修改工作目录（改写原始会话存储）", true),
                 ("配置迁移", false),
             ],
             locations: vec![
@@ -216,6 +227,8 @@ fn all_platforms() -> Vec<PlatformDef> {
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站）", true),
                 ("复制恢复命令（copilot --resume=）", true),
                 ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("空间管理（工作目录归属 / 级联会话）", true),
+                ("修改工作目录（改写原始会话存储）", true),
                 ("配置迁移", false),
             ],
             locations: vec![
@@ -237,6 +250,8 @@ fn all_platforms() -> Vec<PlatformDef> {
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站）", true),
                 ("复制恢复命令（qodercli / qoderclicn --resume）", true),
                 ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("空间管理（工作目录归属 / 级联会话）", true),
+                ("修改工作目录（改写原始会话存储）", true),
                 ("配置迁移", false),
             ],
             locations: vec![
@@ -258,6 +273,8 @@ fn all_platforms() -> Vec<PlatformDef> {
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
                 ("复制恢复命令（opencode -s <id>）", true),
                 ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("空间管理（工作目录归属 / 级联会话）", true),
+                ("修改工作目录（改写原始会话存储）", true),
                 ("配置迁移", false),
             ],
             locations: vec![
@@ -277,8 +294,10 @@ fn all_platforms() -> Vec<PlatformDef> {
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
-                ("复制恢复命令（在网关侧恢复）", true),
+                ("复制恢复命令（工具未提供恢复命令）", false),
                 ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("空间管理（工作目录归属 / 级联会话）", true),
+                ("修改工作目录（改写原始会话存储）", true),
                 ("配置迁移", false),
             ],
             locations: vec![
@@ -298,8 +317,10 @@ fn all_platforms() -> Vec<PlatformDef> {
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
-                ("复制恢复命令（在 Hermes 内恢复）", true),
+                ("复制恢复命令（工具未提供恢复命令）", false),
                 ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("空间管理（工作目录归属 / 级联会话）", true),
+                ("修改工作目录（改写原始会话存储）", true),
                 ("配置迁移", false),
             ],
             locations: vec![
@@ -321,6 +342,8 @@ fn all_platforms() -> Vec<PlatformDef> {
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
                 ("复制恢复命令（pi --session <path>）", true),
                 ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("空间管理（工作目录归属 / 级联会话）", true),
+                ("修改工作目录（改写原始会话存储）", true),
                 ("配置迁移", false),
             ],
             locations: vec![
@@ -342,6 +365,8 @@ fn all_platforms() -> Vec<PlatformDef> {
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
                 ("复制恢复命令（omp --resume <path>）", true),
                 ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("空间管理（工作目录归属 / 级联会话）", true),
+                ("修改工作目录（改写原始会话存储）", true),
                 ("配置迁移", false),
             ],
             locations: vec![
@@ -363,6 +388,8 @@ fn all_platforms() -> Vec<PlatformDef> {
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
                 ("复制恢复命令（mcode --session <id>）", true),
                 ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("空间管理（工作目录归属 / 级联会话）", true),
+                ("修改工作目录（改写原始会话存储）", true),
                 ("配置迁移", false),
             ],
             locations: vec![
@@ -384,6 +411,8 @@ fn all_platforms() -> Vec<PlatformDef> {
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
                 ("复制恢复命令（kimi --session <id>）", true),
                 ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("空间管理（工作目录归属 / 级联会话）", true),
+                ("修改工作目录（改写原始会话存储）", true),
                 ("配置迁移", false),
             ],
             locations: vec![
@@ -403,8 +432,10 @@ fn all_platforms() -> Vec<PlatformDef> {
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
-                ("复制恢复命令（在 Web UI 内恢复）", true),
+                ("复制恢复命令（工具未提供恢复命令）", false),
                 ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("空间管理（工作目录归属 / 级联会话）", true),
+                ("修改工作目录（改写原始会话存储）", true),
                 ("配置迁移", false),
             ],
             locations: vec![
@@ -426,6 +457,8 @@ fn all_platforms() -> Vec<PlatformDef> {
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
                 ("复制恢复命令（agy --conversation=<id>）", true),
                 ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("空间管理（工作目录归属 / 级联会话）", true),
+                ("修改工作目录（会话记录不含工作目录）", false),
                 ("配置迁移", false),
             ],
             locations: vec![
@@ -447,6 +480,8 @@ fn all_platforms() -> Vec<PlatformDef> {
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
                 ("复制恢复命令（grok --resume <id>）", true),
                 ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("空间管理（工作目录归属 / 级联会话）", true),
+                ("修改工作目录（改写原始会话存储）", true),
                 ("配置迁移", false),
             ],
             locations: vec![
@@ -466,8 +501,10 @@ fn all_platforms() -> Vec<PlatformDef> {
             variants: vec![("default", "默认")],
             capabilities: vec![
                 ("会话管理（查看 / 重命名 / 置顶 / 回收站 / 彻底删除）", true),
-                ("复制恢复命令（在 ZCode 内恢复）", true),
+                ("复制恢复命令（工具未提供恢复命令）", false),
                 ("账号管理（捕获当前 / 一键切换 / 备份）", true),
+                ("空间管理（工作目录归属 / 级联会话）", true),
+                ("修改工作目录（改写原始会话存储）", true),
                 ("配置迁移", false),
             ],
             locations: vec![
@@ -510,6 +547,12 @@ pub fn platforms_payload() -> Value {
                 "sessions": p.sessions,
                 "sessionSource": p.session_source,
                 "agentTool": p.agent_tool,
+                // 会话标题写回方式：native = 写回工具原始存储；overlay = 仅保存在 Nexum 本地覆盖层。
+                "titleWrite": if p.agent_tool {
+                    json!(crate::agent_sessions::title_write_mode(p.id))
+                } else {
+                    Value::Null
+                },
                 "variants": p.variants.iter().map(|(id, label)| json!({
                     "id": id, "label": label,
                 })).collect::<Vec<Value>>(),
@@ -586,6 +629,61 @@ mod tests {
     }
 
     #[test]
+    fn capability_matrix_matches_space_workspace_and_resume_reality() {
+        let payload = platforms_payload();
+        let list = payload["platforms"].as_array().unwrap();
+        let caps = |id: &str| -> Vec<(String, bool)> {
+            list.iter()
+                .find(|p| p["id"] == id)
+                .unwrap_or_else(|| panic!("缺少平台 {id}"))["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| {
+                    (
+                        c["name"].as_str().unwrap_or("").to_string(),
+                        c["done"].as_bool().unwrap_or(false),
+                    )
+                })
+                .collect()
+        };
+        let has = |id: &str, needle: &str, done: bool| {
+            caps(id)
+                .iter()
+                .any(|(name, d)| name.contains(needle) && *d == done)
+        };
+
+        // 19 个非 WorkBuddy 平台都有空间管理入口（按工作目录归属、级联会话）
+        for id in [
+            "codebuddy-ide", "codebuddy-cli", "vscode-codebuddy",
+            "claude-code", "codex", "gemini-cli", "copilot-cli", "qoder-cli",
+            "opencode", "openclaw", "hermes", "pi", "omp", "mcode", "kimi", "dsh",
+            "agy", "grokbuild", "zcode",
+        ] {
+            assert!(has(id, "空间管理", true), "{id} 应声明空间管理能力");
+        }
+        // 15 个 agent 工具支持改写原始存储的工作目录；Antigravity 明确标为不支持
+        for id in [
+            "claude-code", "codex", "gemini-cli", "copilot-cli", "qoder-cli",
+            "opencode", "openclaw", "hermes", "pi", "omp", "mcode", "kimi", "dsh",
+            "grokbuild", "zcode",
+        ] {
+            assert!(has(id, "修改工作目录", true), "{id} 应声明修改工作目录能力");
+        }
+        assert!(has("agy", "修改工作目录", false));
+        // 无恢复命令的工具不得声明已支持复制恢复命令；有恢复命令的保持已支持
+        for id in ["openclaw", "hermes", "dsh", "zcode"] {
+            assert!(
+                !has(id, "复制恢复命令", true),
+                "{id} 扫描结果没有恢复命令，不能声明已支持复制恢复命令"
+            );
+        }
+        for id in ["claude-code", "codex", "gemini-cli", "copilot-cli", "qoder-cli", "opencode", "pi", "omp", "mcode", "kimi", "agy", "grokbuild"] {
+            assert!(has(id, "复制恢复命令", true), "{id} 应声明复制恢复命令能力");
+        }
+    }
+
+    #[test]
     fn platform_manifest_maps_session_source_and_agent_tool() {
         // 平台 id 与会话来源不同名的少数情况：vscode-codebuddy → vscode-ext
         assert_eq!(session_source_of("vscode-codebuddy"), "vscode-ext");
@@ -608,6 +706,33 @@ mod tests {
         assert_eq!(ids.len(), 16);
         for expected in super::super::agent_sessions::TOOLS.iter().map(|t| t.id) {
             assert!(ids.contains(&expected), "清单缺少 AI 工具 {expected}");
+        }
+    }
+
+    #[test]
+    fn agent_tools_declare_title_write_mode() {
+        let payload = platforms_payload();
+        let list = payload["platforms"].as_array().unwrap();
+        let title_write = |id: &str| -> Value {
+            list.iter()
+                .find(|p| p["id"] == id)
+                .unwrap_or_else(|| panic!("缺少平台 {id}"))["titleWrite"]
+                .clone()
+        };
+        // 13 个工具有可写的原生标题字段
+        for id in [
+            "claude-code", "qoder-cli", "codex", "copilot-cli", "opencode", "openclaw",
+            "hermes", "pi", "omp", "mcode", "kimi", "grokbuild", "zcode",
+        ] {
+            assert_eq!(title_write(id), "native", "{id} 的标题应写回原始存储");
+        }
+        // Gemini CLI（标题来自首条提问）/ DSH（会话头不存标题）/ Antigravity（无标题字段）走本地覆盖层
+        for id in ["gemini-cli", "dsh", "agy"] {
+            assert_eq!(title_write(id), "overlay", "{id} 只能保存在本地覆盖层");
+        }
+        // 非 agent 平台不带 titleWrite
+        for id in ["workbuddy", "codebuddy-ide", "vscode-codebuddy", "cursor"] {
+            assert!(title_write(id).is_null(), "{id} 不应声明 titleWrite");
         }
     }
 }

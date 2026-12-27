@@ -26,22 +26,13 @@ export interface SpacesViewProps<T> {
   /** 列表底部的约定说明；不传时使用适配器返回的说明。 */
   footerNote?: ReactNode;
   loadingLabel: string;
-  /** 搜索框占位符；不传则不显示搜索框（如 WorkBuddy 空间管理）。 */
-  searchPlaceholder?: string | null;
+  /** 搜索框占位符（所有平台都显示同一个搜索框）。 */
+  searchPlaceholder?: string;
   /** 非空时列表区只显示该提示且不调用适配器（如账号档位下没有账号）。 */
   blockedNotice?: string | null;
-  confirmWidth?: number;
-  /** 空间图标样式：`soft` = 品牌色浅底方块（工具平台），`outline` = 描边方块（WorkBuddy）。 */
-  iconVariant?: "soft" | "outline";
-  /** 空态顶部是否显示文件夹图标。 */
-  emptyIcon?: boolean;
-  /** 是否提供置顶 / 取消置顶操作（WorkBuddy 空间没有置顶操作）。 */
-  pinAction?: boolean;
   /** 点击空间行按钮的提示文案。 */
   detailTitle?: string;
-  /** 头部右侧操作按钮（如「合并重复」「新建空间」）。 */
-  headerRight?: (h: SpacesViewHelpers) => ReactNode;
-  /** 头部下方的范围条（WorkBuddy 的账号档位栏）。 */
+  /** 头部下方的范围条（WorkBuddy 的账号档位栏 / 其它平台的刷新 + 新建空间行）。 */
   renderScopeBar?: (h: SpacesViewHelpers) => ReactNode;
   feedback?: ReturnType<typeof useFeedback>;
   renderEdit?: (
@@ -68,14 +59,9 @@ export function SpacesView<T>({
   description,
   footerNote,
   loadingLabel,
-  searchPlaceholder,
+  searchPlaceholder = "搜索空间名 / 目录…",
   blockedNotice,
-  confirmWidth = 430,
-  iconVariant = "soft",
-  emptyIcon = false,
-  pinAction = true,
   detailTitle = "点击查看空间详情与其中的会话",
-  headerRight,
   renderScopeBar,
   feedback,
   renderEdit,
@@ -184,19 +170,6 @@ export function SpacesView<T>({
     }
   }
 
-  async function doPin(row: SpaceRow<T>) {
-    if (!adapter.togglePin) return;
-    setBusy(true);
-    try {
-      ok(await adapter.togglePin(row));
-      await reload();
-    } catch (e) {
-      fail(e);
-    } finally {
-      setBusy(false);
-    }
-  }
-
   const count = (n?: number) =>
     typeof n === "number" ? (
       <span className="ml-1 text-[11px] font-normal" style={{ opacity: 0.7 }}>
@@ -232,7 +205,6 @@ export function SpacesView<T>({
               {description}
             </p>
           </div>
-          {headerRight?.(helpers)}
         </div>
 
         {renderScopeBar?.(helpers)}
@@ -257,15 +229,13 @@ export function SpacesView<T>({
 
         {/* 搜索 + 页签 */}
         <div className="flex flex-wrap items-center gap-2">
-          {searchPlaceholder ? (
-            <input
-              aria-label="搜索空间"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={searchPlaceholder}
-              style={{ ...inputStyle, flex: "1 1 180px", minWidth: 160, padding: "7px 10px" }}
-            />
-          ) : null}
+          <input
+            aria-label="搜索空间"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={searchPlaceholder}
+            style={{ ...inputStyle, flex: "1 1 180px", minWidth: 160, padding: "7px 10px" }}
+          />
           <TabButtons value={tab} onChange={setTab} options={tabOptions} ariaLabel="空间状态筛选" />
         </div>
 
@@ -284,7 +254,6 @@ export function SpacesView<T>({
             className="flex flex-col items-center gap-1.5 rounded-xl border border-dashed px-4 py-8 text-center"
             style={{ borderColor: "var(--border)" }}
           >
-            {emptyIcon ? <FolderIcon size={22} /> : null}
             <p className="text-[13px] font-medium">{empty.title}</p>
             <p className="text-[12px]" style={{ color: "var(--muted)" }}>
               {empty.description}
@@ -307,25 +276,16 @@ export function SpacesView<T>({
                   background: "var(--panel-2)",
                 }}
               >
-                {iconVariant === "outline" ? (
-                  <div
-                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl"
-                    style={{
-                      background: "var(--panel)",
-                      border: "1px solid var(--border)",
-                      color: row.highlight === "warn" ? "var(--warn)" : "var(--accent)",
-                    }}
-                  >
-                    <FolderIcon size={17} />
-                  </div>
-                ) : (
-                  <span
-                    className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
-                    style={{ background: "var(--brand-soft)", color: "var(--accent)" }}
-                  >
-                    <FolderIcon size={15} />
-                  </span>
-                )}
+                <div
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl"
+                  style={{
+                    background: "var(--panel)",
+                    border: "1px solid var(--border)",
+                    color: row.highlight === "warn" ? "var(--warn)" : "var(--accent)",
+                  }}
+                >
+                  <FolderIcon size={17} />
+                </div>
                 <button
                   type="button"
                   className="min-w-0 flex-1 cursor-pointer text-left"
@@ -393,15 +353,6 @@ export function SpacesView<T>({
                     </>
                   ) : row.editable ? (
                     <>
-                      {pinAction ? (
-                        <TextButton
-                          onClick={() => void doPin(row)}
-                          disabled={busy || loading}
-                          title={row.pinned ? "取消置顶" : "置顶空间"}
-                        >
-                          {row.pinned ? "取消置顶" : "置顶"}
-                        </TextButton>
-                      ) : null}
                       <Button
                         size="sm"
                         variant="soft"
@@ -449,7 +400,7 @@ export function SpacesView<T>({
         open={!!confirm}
         title={confirm?.kind === "purge" ? "彻底删除空间" : confirm?.kind === "merge" ? "合并重复空间" : "删除空间"}
         busy={busy}
-        width={confirmWidth}
+        width={430}
         variant={confirm?.kind === "delete" ? "primary" : "danger"}
         confirmLabel={
           confirm?.kind === "purge" ? "确认彻底删除" : confirm?.kind === "merge" ? "确认合并" : "确认删除"

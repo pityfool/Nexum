@@ -24,9 +24,10 @@ export function PlatformSoon({ platform }: { platform: PlatformInfo }) {
       <Notice tone="info">
         该平台的数据管理尚在规划中。当前版本已支持 WorkBuddy、CodeBuddy IDE / CLI、VS Code 插件的账号与会话管理，
         以及 Claude Code、Codex、Gemini CLI、Copilot CLI、Qoder CLI、OpenCode、OpenClaw、Hermes、Pi、Oh My Pi、
-        MiniMax Code、Kimi Code、DeepSeek Harness、Antigravity、Grok Build、ZCode 共 16 个来源的账号管理与会话管理。
+        MiniMax Code、Kimi Code、DeepSeek Harness、Antigravity、Grok Build、ZCode 共 16 个来源的账号档案管理、
+        会话管理与空间管理（Antigravity 的会话不保存工作目录，不提供空间管理）。
         <br />
-        本面板已为其预留统一的操作框架（账号库、切换、迁移、去重、会话管理），后续接入后即可在此管理。
+        本面板已为其预留统一的操作框架（账号库、切换、迁移、去重、会话管理、空间管理），后续接入后即可在此管理。
       </Notice>
 
       <div>

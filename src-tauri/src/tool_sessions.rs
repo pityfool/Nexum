@@ -1248,6 +1248,122 @@ pub fn list(source: &str) -> Result<Value, String> {
     }
 }
 
+/// 归一化工作目录（与 `tool_spaces::norm_dir` / 前端 `folderKey` 同口径）。
+fn norm_workspace_dir(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    #[cfg(windows)]
+    {
+        s = s.replace('/', "\\");
+    }
+    while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
+        s.pop();
+    }
+    #[cfg(windows)]
+    {
+        s = s.to_lowercase();
+    }
+    s
+}
+
+/// 与会话列表前端 `matchesQuery` 同口径的字段匹配：标题、原始标题、工作目录、目录名、会话 ID、账号、模型。
+fn session_matches_query(s: &Value, q: &str) -> bool {
+    ["title", "rawTitle", "workspace", "cwdLabel", "convId", "accountLabel", "model"]
+        .iter()
+        .any(|k| {
+            s.get(*k)
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.to_lowercase().contains(q))
+        })
+}
+
+fn session_dir_matches(s: &Value, dirs: &[String]) -> bool {
+    let Some(ws) = s.get("workspace").and_then(Value::as_str) else {
+        return false;
+    };
+    let key = norm_workspace_dir(ws);
+    dirs.iter().any(|d| norm_workspace_dir(d) == key)
+}
+
+/// 对列表 payload 做后端过滤（搜索词 / 目录 / 分页），并附带全量口径的 `accounts` 与 `countsByUid`：
+/// 页签计数与账号下拉始终按未过滤的全部会话计算；`total` 保持未过滤总数（区分「没有数据」与「没有匹配」）。
+fn apply_session_filters(
+    mut payload: Value,
+    query: Option<&str>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    dirs: Option<&[String]>,
+) -> Value {
+    let all: Vec<Value> = payload
+        .get("sessions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut accounts: Vec<Value> = Vec::new();
+    let mut seen_accounts: HashSet<(String, String)> = HashSet::new();
+    let mut by_uid: serde_json::Map<String, Value> = serde_json::Map::new();
+    for s in &all {
+        let uid = s.get("uid").and_then(Value::as_str).unwrap_or("").to_string();
+        let label = s
+            .get("accountLabel")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if !label.is_empty() && seen_accounts.insert((uid.clone(), label.clone())) {
+            accounts.push(json!({ "uid": uid, "label": label }));
+        }
+        let entry = by_uid
+            .entry(uid)
+            .or_insert_with(|| json!({ "active": 0, "deleted": 0 }));
+        let key = if s.get("deletedAt").map(Value::is_null).unwrap_or(true) {
+            "active"
+        } else {
+            "deleted"
+        };
+        let next = entry.get(key).and_then(Value::as_u64).unwrap_or(0) + 1;
+        entry[key] = json!(next);
+    }
+
+    let q = query.map(str::trim).unwrap_or("").to_lowercase();
+    let dirs_clean: Vec<String> = dirs
+        .unwrap_or(&[])
+        .iter()
+        .map(|d| norm_workspace_dir(d))
+        .filter(|d| !d.is_empty())
+        .collect();
+    let mut filtered: Vec<Value> = all
+        .into_iter()
+        .filter(|s| q.is_empty() || session_matches_query(s, &q))
+        .filter(|s| dirs_clean.is_empty() || session_dir_matches(s, dirs.unwrap_or(&[])))
+        .collect();
+    if let Some(off) = offset {
+        if off > 0 {
+            filtered = filtered.into_iter().skip(off).collect();
+        }
+    }
+    if let Some(lim) = limit {
+        filtered.truncate(lim);
+    }
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("sessions".to_string(), Value::Array(filtered));
+        obj.insert("accounts".to_string(), Value::Array(accounts));
+        obj.insert("countsByUid".to_string(), Value::Object(by_uid));
+    }
+    payload
+}
+
+/// 带后端过滤 / 分页的工具会话列表：`query` 匹配标题与目录等字段；`dirs` 按归一化工作目录精确匹配；
+/// `limit` / `offset` 在过滤与排序之后截取。未传任何过滤条件时与 [`list`] 的 `sessions` 相同。
+pub fn list_query(
+    source: &str,
+    query: Option<&str>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    dirs: Option<&[String]>,
+) -> Result<Value, String> {
+    let payload = list(source)?;
+    Ok(apply_session_filters(payload, query, limit, offset, dirs))
+}
+
 fn tool_transcript_payload(
     source: &str,
     session_id: &str,
@@ -4092,6 +4208,106 @@ mod tests {
                 })
                 .expect("会话应在列表中")
         }
+    }
+
+    #[test]
+    fn codebuddy_ide_segment_list_update_delete_restore_and_migrate() {
+        // 复用同一套扩展夹具，只把目录段从 VSCode 改名为 CodeBuddyIDE：
+        // 验证 codebuddy-ide 来源同样走通 list / 正文 / 编辑 / 软删恢复 / 迁移工作区，且与 vscode-ext 目录段隔离。
+        let fx = ExtFixture::new("ide-seg");
+        let vscode_seg = fx.root.join(fx.uid).join("VSCode");
+        let ide_seg = fx.root.join(fx.uid).join("CodeBuddyIDE");
+        std::fs::rename(&vscode_seg, &ide_seg).unwrap();
+
+        // 目录段隔离：vscode-ext 读取不到 CodeBuddyIDE 段；codebuddy-ide 能列出全部会话
+        let vs_list = list_ext_at("vscode-ext", &fx.root, &fx.env.state_path).unwrap();
+        assert!(vs_list["sessions"].as_array().unwrap().is_empty());
+        let ide_list = list_ext_at("codebuddy-ide", &fx.root, &fx.env.state_path).unwrap();
+        let sessions = ide_list["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        let s = sessions
+            .iter()
+            .find(|s| s["convId"] == fx.conv_a)
+            .expect("应列出 conv_a");
+        assert_eq!(s["source"], "codebuddy-ide");
+        assert_eq!(s["title"], "原始标题");
+
+        let key = format!("codebuddy-ide|{}|{}|{}|{}", fx.uid, fx.ns, fx.ws, fx.conv_a);
+        // 正文读取走 CodeBuddyIDE 目录段
+        let page = transcript_ext_at(
+            &fx.root,
+            "codebuddy-ide",
+            fx.uid,
+            fx.ns,
+            fx.ws,
+            fx.conv_a,
+            None,
+            None,
+        );
+        assert!(
+            serde_json::to_string(&page).unwrap().contains("你好 conva0001"),
+            "应能从 CodeBuddyIDE 段读取正文"
+        );
+
+        // 重命名 + 置顶写入扩展数据库并递增 revision
+        let r = update_ext_at(
+            &fx.env,
+            "codebuddy-ide",
+            &key,
+            &json!({ "title": "IDE 新标题", "pin": true }),
+        )
+        .unwrap();
+        // 同时改标题与置顶：updated 为实际改写项数（2）
+        assert_eq!(r["updated"], 2);
+        assert_eq!(r["customTitle"], "IDE 新标题");
+        let conn = Connection::open(ide_seg.join("codebuddy.db")).unwrap();
+        let (title, pinned): (Option<String>, i64) = conn
+            .query_row(
+                "SELECT custom_title, pinned FROM conversations WHERE id = ?1",
+                params![fx.conv_a],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(title.as_deref(), Some("IDE 新标题"));
+        assert_eq!(pinned, 1);
+        drop(conn);
+        let ide_list = list_ext_at("codebuddy-ide", &fx.root, &fx.env.state_path).unwrap();
+        let s = ide_list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["convId"] == fx.conv_a)
+            .unwrap();
+        assert_eq!(s["title"], "IDE 新标题");
+        assert_eq!(s["pinned"], true);
+
+        // 软删 → 恢复
+        let r = delete_with_env(&fx.env, "codebuddy-ide", std::slice::from_ref(&key), false)
+            .unwrap();
+        assert_eq!(r["changed"], 1);
+        let r = restore_with_env(&fx.env, "codebuddy-ide", &[key.clone()]).unwrap();
+        assert_eq!(r["changed"], 1);
+
+        // 迁移工作区：目录搬到 CodeBuddyIDE 段下的新 hash 目录，数据库 workspace 列同步改写
+        let new_ws = "e:/project/ide-moved";
+        let r = migrate_workspace_with_env(&fx.env, "codebuddy-ide", &key, new_ws).unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["changed"], true);
+        let new_dir = ide_seg
+            .join(fx.ns)
+            .join("history")
+            .join(ext_workspace_hash(new_ws))
+            .join(fx.conv_a);
+        assert!(new_dir.is_dir(), "应搬到 CodeBuddyIDE 段的新工作区目录");
+        assert!(new_dir.join("messages").join("m1.json").is_file());
+        let ide_list = list_ext_at("codebuddy-ide", &fx.root, &fx.env.state_path).unwrap();
+        let s = ide_list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["convId"] == fx.conv_a)
+            .unwrap();
+        assert_eq!(s["workspace"], new_ws);
     }
 
     #[test]

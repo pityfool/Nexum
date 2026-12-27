@@ -16,7 +16,7 @@ import { SessionsPage } from "@/components/SessionsPage";
 import { SettingsPage } from "@/components/SettingsPage";
 import { SpacesPage } from "@/components/SpacesPage";
 import { TasksPage } from "@/components/TasksPage";
-import { ToolPlatformPanel } from "@/components/ToolPlatformPanel";
+import { ToolAccountsPanel } from "@/components/ToolAccountsPanel";
 import { ToolSessionsPage } from "@/components/ToolSessionsPage";
 import { ToolSpacesPage } from "@/components/ToolSpacesPage";
 import { UpdatesPage } from "@/components/UpdatesPage";
@@ -412,7 +412,7 @@ export default function App() {
             {error ? <Notice tone="danger">{error}</Notice> : null}
 
             {page === "accounts" && active?.supported && isToolPlatform ? (
-              <ToolPlatformPanel platformId={active.id} payload={payload} onRefreshed={refresh} />
+              <ToolAccountsPanel platformId={active.id} payload={payload} onRefreshed={refresh} />
             ) : null}
 
             {page === "accounts" && activeId === "workbuddy" && active?.supported && payload ? (

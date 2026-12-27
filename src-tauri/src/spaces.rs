@@ -891,6 +891,7 @@ fn update_conn(
     space_id: &str,
     name: Option<&str>,
     folders: Option<&[String]>,
+    pinned: Option<bool>,
     now: i64,
 ) -> Result<String, String> {
     let spaces_all: Vec<SpaceInfo> = {
@@ -932,6 +933,12 @@ fn update_conn(
         }
         replace_space_folders(conn, space_id, &clean)?;
     }
+    if let Some(pin) = pinned {
+        if column_exists(conn, "spaces", "pinned") {
+            sets.push("pinned = ?");
+            params.push(Sql::Integer(if pin { 1 } else { 0 }));
+        }
+    }
     params.push(Sql::Text(space_id.to_string()));
     conn.execute(
         &format!("UPDATE spaces SET {} WHERE id = ?", sets.join(", ")),
@@ -946,13 +953,21 @@ pub fn update(
     space_id: &str,
     name: Option<String>,
     folders: Option<Vec<String>>,
+    pinned: Option<bool>,
 ) -> Result<Value, String> {
     let v = Variant::from_str(variant);
     let db = db::workbuddy_db(v)?;
     let conn = db::open_rw(&db)?;
     let now = db::now_ms();
     let next = db::in_transaction(&conn, || {
-        update_conn(&conn, space_id.trim(), name.as_deref(), folders.as_deref(), now)
+        update_conn(
+            &conn,
+            space_id.trim(),
+            name.as_deref(),
+            folders.as_deref(),
+            pinned,
+            now,
+        )
     })?;
     Ok(json!({ "ok": true, "spaceId": space_id, "name": next }))
 }
@@ -1053,7 +1068,95 @@ pub fn remove_folder(
     }))
 }
 
-fn set_deleted_conn(conn: &Connection, space_id: &str, restore: bool, now: i64) -> Result<usize, String> {
+// ---------------------------------------------------------------------------
+// 空间级联记录（删除空间时被清空归属的会话，恢复 / 彻底删除时使用）
+// ---------------------------------------------------------------------------
+
+/// 持久化 `~/.nexum/space-cascade.json`：`{ variant: { spaceId: [sessionId...] } }`。
+type CascadeMap = std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<String>>>;
+
+fn cascade_file() -> PathBuf {
+    crate::accounts::store_dir().join("space-cascade.json")
+}
+
+fn load_cascade_at(path: &std::path::Path) -> CascadeMap {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return CascadeMap::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn save_cascade_at(path: &std::path::Path, map: &CascadeMap) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建空间级联状态目录失败：{e}"))?;
+    }
+    let text = serde_json::to_string_pretty(map).map_err(|e| format!("序列化空间级联状态失败：{e}"))?;
+    crate::fsutil::durable_write_str(path, &text).map_err(|e| format!("写入空间级联状态失败：{e}"))
+}
+
+fn cascade_ids(variant: &str, space_id: &str) -> Vec<String> {
+    load_cascade_at(&cascade_file())
+        .get(variant)
+        .and_then(|m| m.get(space_id))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// 写入 / 清除某空间的级联会话记录；`ids` 为空或 `None` 表示删除该条记录。
+fn update_cascade(variant: &str, space_id: &str, ids: Option<&[String]>) -> Result<(), String> {
+    let path = cascade_file();
+    let mut map = load_cascade_at(&path);
+    match ids {
+        Some(list) if !list.is_empty() => {
+            map.entry(variant.to_string())
+                .or_default()
+                .insert(space_id.to_string(), list.to_vec());
+        }
+        _ => {
+            let Some(per_variant) = map.get_mut(variant) else {
+                return Ok(());
+            };
+            per_variant.remove(space_id);
+            if per_variant.is_empty() {
+                map.remove(variant);
+            }
+        }
+    }
+    save_cascade_at(&path, &map)
+}
+
+/// 恢复空间时把删除空间那一刻被清空 `space_id` 的会话放回该空间（仅限仍存在且当前未归入任何空间的会话）。
+fn restore_space_sessions(
+    conn: &Connection,
+    space_id: &str,
+    ids: &[String],
+    now: i64,
+) -> Result<usize, String> {
+    if ids.is_empty()
+        || !table_exists(conn, "sessions")
+        || !column_exists(conn, "sessions", "space_id")
+    {
+        return Ok(0);
+    }
+    let placeholders = vec!["?"; ids.len()].join(",");
+    let mut params: Vec<Sql> = vec![Sql::Text(space_id.to_string()), Sql::Integer(now)];
+    params.extend(ids.iter().cloned().map(Sql::Text));
+    conn.execute(
+        &format!(
+            "UPDATE sessions SET space_id = ?, updated_at = ? WHERE space_id IS NULL AND id IN ({placeholders})"
+        ),
+        params_from_iter(params),
+    )
+    .map_err(|e| format!("恢复会话空间归属失败：{e}"))
+}
+
+/// 软删除 / 恢复空间（在已开启的事务里）。返回 `(受影响的会话数, 软删时被清空 space_id 的会话 id)`。
+fn set_deleted_conn(
+    conn: &Connection,
+    space_id: &str,
+    restore: bool,
+    now: i64,
+) -> Result<(usize, Vec<String>), String> {
     let exists: Option<(String, Option<i64>)> = conn
         .query_row(
             "SELECT user_id, deleted_at FROM spaces WHERE id = ?1",
@@ -1079,10 +1182,20 @@ fn set_deleted_conn(conn: &Connection, space_id: &str, restore: bool, now: i64) 
     )
     .map_err(|e| format!("更新空间状态失败：{e}"))?;
     if restore {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
-    // 与 WorkBuddy 的软删除一致：清空会话引用，避免侧栏出现「失效空间」而隐藏会话
-    let cleared = if table_exists(conn, "sessions") && column_exists(conn, "sessions", "space_id") {
+    let has_sessions = table_exists(conn, "sessions") && column_exists(conn, "sessions", "space_id");
+    // 与 WorkBuddy 的软删除一致：清空会话引用，避免侧栏出现「失效空间」而隐藏会话。
+    // 先记下被清空归属的会话 id，供恢复空间时回填、彻底删除时级联删除。
+    let mut cleared_ids: Vec<String> = Vec::new();
+    if has_sessions {
+        if let Ok(mut stmt) = conn.prepare("SELECT id FROM sessions WHERE space_id = ?1 ORDER BY id") {
+            if let Ok(rows) = stmt.query_map([space_id], |r| r.get::<_, String>(0)) {
+                cleared_ids = rows.flatten().collect();
+            }
+        }
+    }
+    let cleared = if has_sessions {
         conn.execute(
             "UPDATE sessions SET space_id = NULL, updated_at = ?1 WHERE space_id = ?2",
             rusqlite::params![now, space_id],
@@ -1091,61 +1204,110 @@ fn set_deleted_conn(conn: &Connection, space_id: &str, restore: bool, now: i64) 
     } else {
         0
     };
-    Ok(cleared)
+    Ok((cleared, cleared_ids))
 }
 
 pub fn delete(variant: &str, space_id: &str, restore: bool) -> Result<Value, String> {
     let v = Variant::from_str(variant);
+    let sid = space_id.trim();
     let db = db::workbuddy_db(v)?;
     let conn = db::open_rw(&db)?;
     let now = db::now_ms();
-    let cleared = db::in_transaction(&conn, || set_deleted_conn(&conn, space_id.trim(), restore, now))?;
-    Ok(json!({ "ok": true, "spaceId": space_id, "restored": restore, "clearedSessions": cleared }))
+    let restore_record = if restore { cascade_ids(v.as_str(), sid) } else { Vec::new() };
+    let (changed, cleared_ids) = db::in_transaction(&conn, || {
+        let (count, ids) = set_deleted_conn(&conn, sid, restore, now)?;
+        if restore {
+            let restored = restore_space_sessions(&conn, sid, &restore_record, now)?;
+            Ok((restored, Vec::new()))
+        } else {
+            Ok((count, ids))
+        }
+    })?;
+    if restore {
+        update_cascade(v.as_str(), sid, None)?;
+    } else {
+        update_cascade(
+            v.as_str(),
+            sid,
+            if cleared_ids.is_empty() { None } else { Some(&cleared_ids) },
+        )?;
+    }
+    let action = if restore { "restore" } else { "delete" };
+    Ok(json!({
+        "ok": true,
+        "spaceId": space_id,
+        "restored": restore,
+        "clearedSessions": if restore { 0 } else { changed },
+        "restoredSessions": if restore { changed } else { 0 },
+        "cascade": { "action": action, "sessions": changed, "failed": [], "backup": Value::Null }
+    }))
 }
 
-/// 彻底删除空间（先备份整库）。删除前清空会话引用、清理目录与云文件夹引用。
+/// 彻底删除空间（先备份整库）：级联彻底删除归属会话（含回收站里的），再清理目录与云文件夹引用、删空间行。
 pub fn purge(variant: &str, space_id: &str) -> Result<Value, String> {
     let v = Variant::from_str(variant);
+    let sid = space_id.trim();
     let db = db::workbuddy_db(v)?;
     let backup_root = db::backup_dir("spaces");
     let backup = db::backup_sqlite(&db, &backup_root, "workbuddy.db")?;
+    let backup_str = backup.to_string_lossy().to_string();
     let conn = db::open_rw(&db)?;
-    let now = db::now_ms();
-    let cleared = db::in_transaction(&conn, || {
+    let recorded = cascade_ids(v.as_str(), sid);
+    let deleted_sessions = db::in_transaction(&conn, || {
         let exists: Option<String> = conn
-            .query_row("SELECT id FROM spaces WHERE id = ?1", [space_id], |r| r.get(0))
+            .query_row("SELECT id FROM spaces WHERE id = ?1", [sid], |r| r.get(0))
             .optional()
             .map_err(|e| format!("读取空间失败：{e}"))?;
         if exists.is_none() {
             return Err("空间不存在或已被彻底删除".to_string());
         }
-        let cleared = conn
-            .execute(
-                "UPDATE sessions SET space_id = NULL, updated_at = ?1 WHERE space_id = ?2",
-                rusqlite::params![now, space_id],
-            )
-            .unwrap_or(0);
+        // 归属会话 = 删除空间时记录的级联会话 ∪ 仍通过 space_id 指向本空间的会话（含回收站）
+        let mut ids = recorded.clone();
+        if table_exists(&conn, "sessions") && column_exists(&conn, "sessions", "space_id") {
+            if let Ok(mut stmt) = conn.prepare("SELECT id FROM sessions WHERE space_id = ?1") {
+                if let Ok(rows) = stmt.query_map([sid], |r| r.get::<_, String>(0)) {
+                    for id in rows.flatten() {
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        let deleted = if ids.is_empty() {
+            0
+        } else {
+            sessions::purge_conn(&conn, &ids)?
+        };
         if table_exists(&conn, "space_folders") {
-            let _ = conn.execute("DELETE FROM space_folders WHERE space_id = ?1", [space_id]);
+            let _ = conn.execute("DELETE FROM space_folders WHERE space_id = ?1", [sid]);
         }
         if table_exists(&conn, "space_library_folders") {
-            let _ = conn.execute("DELETE FROM space_library_folders WHERE space_id = ?1", [space_id]);
+            let _ = conn.execute("DELETE FROM space_library_folders WHERE space_id = ?1", [sid]);
         }
         if table_exists(&conn, "automations") && column_exists(&conn, "automations", "space_id") {
             let _ = conn.execute(
                 "UPDATE automations SET space_id = NULL WHERE space_id = ?1",
-                [space_id],
+                [sid],
             );
         }
-        conn.execute("DELETE FROM spaces WHERE id = ?1", [space_id])
+        conn.execute("DELETE FROM spaces WHERE id = ?1", [sid])
             .map_err(|e| format!("删除空间失败：{e}"))?;
-        Ok(cleared)
+        Ok(deleted)
     })?;
+    update_cascade(v.as_str(), sid, None)?;
     Ok(json!({
         "ok": true,
         "spaceId": space_id,
-        "clearedSessions": cleared,
-        "backup": backup.to_string_lossy(),
+        "clearedSessions": 0,
+        "deletedSessions": deleted_sessions,
+        "backup": backup_str.clone(),
+        "cascade": {
+            "action": "purge",
+            "sessions": deleted_sessions,
+            "failed": [],
+            "backup": backup_str,
+        }
     }))
 }
 
@@ -1742,37 +1904,95 @@ mod tests {
             .unwrap();
         assert_eq!(n, 1);
 
-        // 改名 + 改目录
+        // 改名 + 改目录 + 置顶
         let next = db::in_transaction(&conn, || {
-            update_conn(&conn, &id, Some("改名后"), Some(&["E:\\x".to_string()]), 200)
+            update_conn(
+                &conn,
+                &id,
+                Some("改名后"),
+                Some(&["E:\\x".to_string()]),
+                Some(true),
+                200,
+            )
         })
         .unwrap();
         assert_eq!(next, "改名后");
         assert_eq!(folders_of(&conn, &id), vec!["E:\\x".to_string()]);
+        let pinned: i64 = conn
+            .query_row("SELECT pinned FROM spaces WHERE id = ?1", [&id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pinned, 1);
+        // 不传 pinned 时保持原值（编辑名称 / 目录不应误清置顶）
+        db::in_transaction(&conn, || update_conn(&conn, &id, Some("再改名"), None, None, 210)).unwrap();
+        let pinned: i64 = conn
+            .query_row("SELECT pinned FROM spaces WHERE id = ?1", [&id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pinned, 1);
         // 改名撞车（与 seed 同名）应失败
-        let collide = db::in_transaction(&conn, || update_conn(&conn, &id, Some("seed"), None, 200));
+        let collide =
+            db::in_transaction(&conn, || update_conn(&conn, &id, Some("seed"), None, None, 200));
         assert!(collide.is_err());
 
-        // 空间里放一条会话，软删后引用应被清空；恢复后空间回来但会话不再归属
+        // 空间里放一条会话，软删后引用被清空并记下 id；恢复空间时回填归属
         conn.execute(
             "INSERT INTO sessions (id, cwd, user_id, title, created_at, updated_at, space_id) VALUES ('s1', 'c', ?1, 't', 1, 1, ?2)",
             rusqlite::params![uid, id],
         )
         .unwrap();
-        let cleared = db::in_transaction(&conn, || set_deleted_conn(&conn, &id, false, 300)).unwrap();
+        let (cleared, cleared_ids) =
+            db::in_transaction(&conn, || set_deleted_conn(&conn, &id, false, 300)).unwrap();
         assert_eq!(cleared, 1);
+        assert_eq!(cleared_ids, vec!["s1".to_string()]);
         let space_id: Option<String> = conn
             .query_row("SELECT space_id FROM sessions WHERE id='s1'", [], |r| r.get(0))
             .unwrap();
         assert!(space_id.is_none());
-        db::in_transaction(&conn, || set_deleted_conn(&conn, &id, true, 400)).unwrap();
+        let (restored_space, _) =
+            db::in_transaction(&conn, || set_deleted_conn(&conn, &id, true, 400)).unwrap();
+        assert_eq!(restored_space, 0);
+        let back = db::in_transaction(&conn, || {
+            restore_space_sessions(&conn, &id, &cleared_ids, 400)
+        })
+        .unwrap();
+        assert_eq!(back, 1);
+        let space_id: Option<String> = conn
+            .query_row("SELECT space_id FROM sessions WHERE id='s1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(space_id.as_deref(), Some(id.as_str()));
         let deleted_at: i64 = conn
             .query_row("SELECT deleted_at FROM spaces WHERE id = ?1", [&id], |r| r.get(0))
             .unwrap();
         assert_eq!(deleted_at, -1);
-        // 已恢复的空闲空间可以被再次软删；已正常状态不能重复恢复
+        // 已恢复的空间不能再次恢复
         let again = db::in_transaction(&conn, || set_deleted_conn(&conn, &id, true, 500));
         assert!(again.is_err());
+        // 会话已被改派到别的空间后，恢复空间不会把它抢回来
+        db::in_transaction(&conn, || set_deleted_conn(&conn, &id, false, 510)).unwrap();
+        conn.execute("UPDATE sessions SET space_id = 'other' WHERE id = 's1'", [])
+            .unwrap();
+        let not_moved = db::in_transaction(&conn, || {
+            restore_space_sessions(&conn, &id, &["s1".to_string()], 520)
+        })
+        .unwrap();
+        assert_eq!(not_moved, 0);
+    }
+
+    #[test]
+    fn cascade_record_round_trips_and_clears() {
+        let path = std::env::temp_dir().join(format!("nexum-cascade-{}.json", uuid::Uuid::new_v4()));
+        let ids = vec!["s1".to_string(), "s2".to_string()];
+        let mut map: CascadeMap = CascadeMap::new();
+        map.entry("cn".to_string())
+            .or_default()
+            .insert("sp1".to_string(), ids.clone());
+        save_cascade_at(&path, &map).unwrap();
+        assert_eq!(load_cascade_at(&path)["cn"]["sp1"], ids);
+        // 清空后空变体键也要消失
+        map.get_mut("cn").unwrap().remove("sp1");
+        map.remove("cn");
+        save_cascade_at(&path, &map).unwrap();
+        assert!(load_cascade_at(&path).is_empty());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

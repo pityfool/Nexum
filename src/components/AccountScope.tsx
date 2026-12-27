@@ -74,47 +74,75 @@ export function ScopeBar({
   right?: React.ReactNode;
 }) {
   return (
+    <ScopeBarShell
+      busy={busy}
+      onRefresh={onRefresh}
+      right={right}
+      left={
+        <>
+          <div
+            className="inline-flex items-center gap-0.5 rounded-xl p-0.5"
+            style={{ background: "var(--panel-2)", border: "1px solid var(--border)" }}
+          >
+            {(["cn", "ai"] as Variant[]).map((v) => {
+              const on = scope.variant === v;
+              return (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => scope.setVariant(v)}
+                  className="rounded-lg px-2.5 py-1 text-[12px] font-medium transition-all"
+                  style={
+                    on
+                      ? { background: "var(--panel)", color: "var(--text)", boxShadow: "var(--shadow-sm)" }
+                      : { color: "var(--muted)" }
+                  }
+                >
+                  {v === "cn" ? "国内版" : "国际版"}
+                </button>
+              );
+            })}
+          </div>
+
+          <select
+            aria-label="选择账号"
+            value={scope.uid}
+            onChange={(e) => scope.setUid(e.target.value)}
+            style={{ ...inputStyle, width: 210, padding: "7px 10px" }}
+            disabled={scope.candidates.length === 0}
+          >
+            {scope.candidates.length === 0 ? <option value="">该档位暂无账号</option> : null}
+            {scope.candidates.map((c) => (
+              <option key={c.uid} value={c.uid}>
+                {c.name}
+                {c.isCurrent ? "（当前登录）" : ""}
+              </option>
+            ))}
+          </select>
+        </>
+      }
+    />
+  );
+}
+
+/**
+ * 通用范围条（所有平台的「会话管理 / 空间管理 / 任务管理」统一采用同一行布局）：
+ * 左侧可放平台自己的范围选择（账号 / 档位），随后是刷新图标按钮，右侧放主操作。
+ */
+export function ScopeBarShell({
+  left,
+  busy,
+  onRefresh,
+  right,
+}: {
+  left?: React.ReactNode;
+  busy?: boolean;
+  onRefresh?: () => void;
+  right?: React.ReactNode;
+}) {
+  return (
     <div className="flex flex-wrap items-center gap-2">
-      <div
-        className="inline-flex items-center gap-0.5 rounded-xl p-0.5"
-        style={{ background: "var(--panel-2)", border: "1px solid var(--border)" }}
-      >
-        {(["cn", "ai"] as Variant[]).map((v) => {
-          const on = scope.variant === v;
-          return (
-            <button
-              key={v}
-              type="button"
-              onClick={() => scope.setVariant(v)}
-              className="rounded-lg px-2.5 py-1 text-[12px] font-medium transition-all"
-              style={
-                on
-                  ? { background: "var(--panel)", color: "var(--text)", boxShadow: "var(--shadow-sm)" }
-                  : { color: "var(--muted)" }
-              }
-            >
-              {v === "cn" ? "国内版" : "国际版"}
-            </button>
-          );
-        })}
-      </div>
-
-      <select
-        aria-label="选择账号"
-        value={scope.uid}
-        onChange={(e) => scope.setUid(e.target.value)}
-        style={{ ...inputStyle, width: 210, padding: "7px 10px" }}
-        disabled={scope.candidates.length === 0}
-      >
-        {scope.candidates.length === 0 ? <option value="">该档位暂无账号</option> : null}
-        {scope.candidates.map((c) => (
-          <option key={c.uid} value={c.uid}>
-            {c.name}
-            {c.isCurrent ? "（当前登录）" : ""}
-          </option>
-        ))}
-      </select>
-
+      {left}
       {onRefresh ? (
         <button
           type="button"
@@ -128,7 +156,6 @@ export function ScopeBar({
           <RefreshIcon size={15} className={busy ? "animate-spin" : undefined} />
         </button>
       ) : null}
-
       {right ? <div className="ml-auto flex flex-wrap items-center gap-2">{right}</div> : null}
     </div>
   );

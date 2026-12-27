@@ -3531,10 +3531,46 @@ pub fn list() -> Value {
 ///
 /// 只扫描该工具自己的数据目录，回收站条目也仅保留该工具的记录。
 pub fn list_for(tool: Option<&str>) -> Result<Value, String> {
+    list_for_dirs(tool, None)
+}
+
+/// 单工具会话列表，可选按工作目录（归一化后精确匹配）过滤；`dirs` 为空时与 [`list_for`] 等价。
+/// `total` 保持未过滤总数，用于前端区分「没有数据」与「有数据但没有匹配」。
+pub fn list_for_dirs(tool: Option<&str>, dirs: Option<&[String]>) -> Result<Value, String> {
     match tool {
-        None => Ok(list()),
-        Some(t) if tool_name(t).is_some() => Ok(list_scoped_with_env(&AgentEnv::real(), Some(t))),
+        None => {
+            let mut payload = list();
+            if let Some(ds) = dirs.filter(|d| !d.is_empty()) {
+                filter_sessions_by_dirs(&mut payload, ds);
+            }
+            Ok(payload)
+        }
+        Some(t) if tool_name(t).is_some() => {
+            let mut payload = list_scoped_with_env(&AgentEnv::real(), Some(t));
+            if let Some(ds) = dirs.filter(|d| !d.is_empty()) {
+                filter_sessions_by_dirs(&mut payload, ds);
+            }
+            Ok(payload)
+        }
         Some(t) => Err(format!("不支持的会话来源：{t}")),
+    }
+}
+
+fn filter_sessions_by_dirs(payload: &mut Value, dirs: &[String]) {
+    let keys: HashSet<String> = dirs
+        .iter()
+        .map(|d| crate::tool_spaces::norm_dir(d))
+        .filter(|d| !d.is_empty())
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    if let Some(arr) = payload.get_mut("sessions").and_then(Value::as_array_mut) {
+        arr.retain(|s| {
+            s.get("projectDir")
+                .and_then(Value::as_str)
+                .is_some_and(|d| keys.contains(&crate::tool_spaces::norm_dir(d)))
+        });
     }
 }
 
@@ -3651,6 +3687,1363 @@ fn update_with_env(env: &AgentEnv, tool: &str, sid: &str, patch: &Value) -> Resu
     }
     save_state(&env.state_path, &state)?;
     Ok(result)
+}
+
+// ---------------------------------------------------------------------------
+// 重命名写回：把自定义标题写回工具原始会话存储（无标题字段的工具退回本地覆盖层）
+// ---------------------------------------------------------------------------
+
+/// 该工具的原始会话存储是否有可写的标题字段：
+/// - `native`：有标题字段（SQLite `title` 列 / JSON `title` / JSONL `custom-title` / `session_info` 等），
+///   重命名会写回工具自己的存储；
+/// - `overlay`：没有标题字段（标题由首条提问或目录名派生），只能保存在 Nexum 本地覆盖层。
+pub fn title_write_mode(tool: &str) -> &'static str {
+    match tool {
+        "claude-code" | "qoder-cli" | "codex" | "copilot-cli" | "opencode" | "openclaw"
+        | "hermes" | "pi" | "omp" | "mcode" | "kimi" | "grokbuild" | "zcode" => "native",
+        _ => "overlay",
+    }
+}
+
+/// 在 JSONL 文件末尾追加一条记录（保留既有内容；缺少结尾换行时补一个）。
+fn append_jsonl_value(path: &Path, value: &Value) -> Result<(), String> {
+    let mut text = fs::read(path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let line = serde_json::to_string(value).map_err(|e| format!("序列化会话记录失败：{e}"))?;
+    text.push_str(&line);
+    text.push('\n');
+    durable_write_str(path, &text).map_err(|e| format!("写入 {} 失败：{e}", path.display()))
+}
+
+/// 逐行过滤 JSONL：闭包返回 true 的行被移除，其余行原样保留。
+fn remove_jsonl_lines<F>(path: &Path, mut f: F) -> Result<usize, String>
+where
+    F: FnMut(&serde_json::Map<String, Value>) -> bool,
+{
+    let text = read_text(path)?;
+    let mut out = String::with_capacity(text.len());
+    let mut removed = 0usize;
+    for seg in text.split_inclusive('\n') {
+        let line = seg.strip_suffix('\n').unwrap_or(seg);
+        let clean = line.strip_suffix('\r').unwrap_or(line);
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(clean) {
+            if f(&obj) {
+                removed += 1;
+                continue;
+            }
+        }
+        out.push_str(seg);
+    }
+    if removed > 0 {
+        durable_write_str(path, &out).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+    }
+    Ok(removed)
+}
+
+/// Claude Code / Qoder CLI：JSONL 的 `custom-title` 记录（追加新记录；清除时移除既有记录）。
+fn apply_claude_title(s: &Scanned, title: Option<&str>) -> Result<Vec<String>, String> {
+    match title {
+        Some(t) => {
+            append_jsonl_value(
+                &s.read_path,
+                &json!({ "type": "custom-title", "customTitle": t, "sessionId": s.sid }),
+            )?;
+            Ok(vec!["已追加 custom-title 记录到会话文件".to_string()])
+        }
+        None => {
+            let n = remove_jsonl_lines(&s.read_path, |obj| {
+                obj.get("type").and_then(Value::as_str) == Some("custom-title")
+            })?;
+            if n == 0 {
+                Ok(vec!["会话文件里没有自定义标题记录，保持默认标题".to_string()])
+            } else {
+                Ok(vec![format!("已移除 {n} 条 custom-title 记录")])
+            }
+        }
+    }
+}
+
+/// Pi / Oh My Pi：JSONL 的 `session_info` 记录（Oh My Pi 旧格式的 `title` 记录一并清理）。
+fn apply_pi_title(s: &Scanned, omp: bool, title: Option<&str>) -> Result<Vec<String>, String> {
+    match title {
+        Some(t) => {
+            append_jsonl_value(&s.read_path, &json!({ "type": "session_info", "name": t }))?;
+            Ok(vec!["已追加 session_info 记录到会话文件".to_string()])
+        }
+        None => {
+            let n = remove_jsonl_lines(&s.read_path, |obj| {
+                let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+                kind == "session_info" || (omp && kind == "title")
+            })?;
+            if n == 0 {
+                Ok(vec!["会话文件里没有自定义标题记录，保持默认标题".to_string()])
+            } else {
+                Ok(vec![format!("已移除 {n} 条标题记录")])
+            }
+        }
+    }
+}
+
+/// Codex：`~/.codex/session_index.jsonl` 里的 `thread_name`（没有记录时追加一行）。
+fn apply_codex_title(env: &AgentEnv, s: &Scanned, title: Option<&str>) -> Result<Vec<String>, String> {
+    let index = env.codex.join("session_index.jsonl");
+    let text = fs::read_to_string(&index).unwrap_or_default();
+    let mut out = String::with_capacity(text.len() + 128);
+    let mut updated = 0usize;
+    for seg in text.split_inclusive('\n') {
+        let line = seg.strip_suffix('\n').unwrap_or(seg);
+        let clean = line.strip_suffix('\r').unwrap_or(line);
+        let parsed = serde_json::from_str::<Value>(clean).ok();
+        if let Some(Value::Object(mut obj)) = parsed {
+            if obj.get("id").and_then(Value::as_str) == Some(s.sid.as_str()) {
+                let dirty = match title {
+                    Some(t) => {
+                        obj.insert("thread_name".to_string(), Value::String(t.to_string()));
+                        true
+                    }
+                    None => obj.remove("thread_name").is_some(),
+                };
+                if dirty {
+                    let dumped = serde_json::to_string(&Value::Object(obj))
+                        .map_err(|e| format!("序列化 Codex 会话索引失败：{e}"))?;
+                    out.push_str(&dumped);
+                    if seg.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    updated += 1;
+                    continue;
+                }
+            }
+        }
+        out.push_str(seg);
+    }
+    if updated == 0 {
+        let Some(t) = title else {
+            return Ok(vec!["session_index.jsonl 里没有该会话的标题记录，保持默认标题".to_string()]);
+        };
+        if let Some(dir) = index.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("创建 Codex 配置目录失败：{e}"))?;
+        }
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        let record = json!({ "id": s.sid, "thread_name": t });
+        out.push_str(&serde_json::to_string(&record).map_err(|e| e.to_string())?);
+        out.push('\n');
+        durable_write_str(&index, &out).map_err(|e| format!("写入 session_index.jsonl 失败：{e}"))?;
+        return Ok(vec!["已追加 session_index.jsonl 的标题记录".to_string()]);
+    }
+    durable_write_str(&index, &out).map_err(|e| format!("写入 session_index.jsonl 失败：{e}"))?;
+    Ok(vec![match title {
+        Some(_) => format!("已更新 session_index.jsonl 的 {updated} 条标题记录"),
+        None => format!("已清除 session_index.jsonl 的 {updated} 条标题记录"),
+    }])
+}
+
+/// GitHub Copilot CLI：会话目录内 `workspace.yaml` 的 `name:` 行。
+fn apply_copilot_title(s: &Scanned, title: Option<&str>) -> Result<Vec<String>, String> {
+    let dir = s
+        .move_paths
+        .first()
+        .cloned()
+        .or_else(|| s.read_path.parent().map(Path::to_path_buf))
+        .ok_or_else(|| "无法定位 Copilot CLI 会话目录".to_string())?;
+    let ws = dir.join("workspace.yaml");
+    if !ws.is_file() {
+        return match title {
+            Some(_) => Err("未找到 Copilot CLI 的 workspace.yaml，无法写回标题".to_string()),
+            None => Ok(vec!["未找到 workspace.yaml，保持默认标题".to_string()]),
+        };
+    }
+    let text = read_text(&ws)?;
+    let mut lines: Vec<String> = Vec::new();
+    let mut found = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("name:") {
+            found = true;
+            if let Some(t) = title {
+                lines.push(format!("name: {t}"));
+            }
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if title.is_none() && !found {
+        return Ok(vec!["workspace.yaml 里没有自定义标题，保持默认标题".to_string()]);
+    }
+    if let Some(t) = title {
+        if !found {
+            lines.push(format!("name: {t}"));
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    durable_write_str(&ws, &out).map_err(|e| format!("写入 workspace.yaml 失败：{e}"))?;
+    Ok(vec![match title {
+        Some(_) => "已更新 workspace.yaml 的 name".to_string(),
+        None => "已移除 workspace.yaml 的 name".to_string(),
+    }])
+}
+
+/// OpenCode：SQLite 的 `session.title` / `session_v2.title`，或旧版 JSON 的 `title`。
+fn apply_opencode_title(s: &Scanned, title: Option<&str>) -> Result<Vec<String>, String> {
+    let value = title.unwrap_or("");
+    if s.move_paths.is_empty() {
+        let mut notes = Vec::new();
+        for table in ["session", "session_v2"] {
+            if sqlite_set_column(&s.read_path, table, "title", "id", &s.sid, value)? {
+                notes.push(format!("已更新数据库 {table}.title"));
+            }
+        }
+        if notes.is_empty() {
+            return match title {
+                Some(_) => Err(
+                    "未能更新 OpenCode 的 session.title / session_v2.title（表或列不存在，或未找到该会话记录）"
+                        .to_string(),
+                ),
+                None => Ok(vec!["没有找到 OpenCode 原生标题记录，保持默认标题".to_string()]),
+            };
+        }
+        return Ok(notes);
+    }
+    let file = s
+        .move_paths
+        .iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| "未找到 OpenCode 会话 JSON 文件".to_string())?;
+    let mut v = read_json_file(file).ok_or_else(|| "读取会话 JSON 失败".to_string())?;
+    let Some(obj) = v.as_object_mut() else {
+        return Err("OpenCode 会话 JSON 不是对象".to_string());
+    };
+    let changed = match title {
+        Some(t) => {
+            let old = obj
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            obj.insert("title".to_string(), Value::String(t.to_string()));
+            old != t
+        }
+        None => obj
+            .remove("title")
+            .is_some_and(|old| old.as_str().is_some_and(|s| !s.trim().is_empty())),
+    };
+    if !changed {
+        return Ok(vec!["OpenCode 会话 JSON 的标题已是目标值".to_string()]);
+    }
+    durable_write_str(file, &serde_json::to_string(&v).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("写入会话 JSON 失败：{e}"))?;
+    Ok(vec![match title {
+        Some(_) => "已更新会话 JSON 的 title".to_string(),
+        None => "已清除会话 JSON 的 title".to_string(),
+    }])
+}
+
+/// OpenClaw：SQLite 的 `session_nodes.label` / `session_windows.display_name`；
+/// 旧版 JSONL 没有标题字段，返回 `None` 由调用方退回本地覆盖层。
+fn apply_openclaw_title(s: &Scanned, title: Option<&str>) -> Result<Option<Vec<String>>, String> {
+    if !s.move_paths.is_empty() {
+        return Ok(None);
+    }
+    let value = title.unwrap_or("");
+    let mut notes = Vec::new();
+    for (table, col, id_col) in [
+        ("session_nodes", "label", "current_session_id"),
+        ("session_windows", "display_name", "session_id"),
+    ] {
+        if sqlite_set_column(&s.read_path, table, col, id_col, &s.sid, value)? {
+            notes.push(format!("已更新数据库 {table}.{col}"));
+        }
+    }
+    if notes.is_empty() {
+        if title.is_some() {
+            return Err(
+                "未能更新 OpenClaw 的 session_nodes.label / session_windows.display_name（表或列不存在，或未找到该会话记录）"
+                    .to_string(),
+            );
+        }
+        return Ok(Some(vec!["没有找到 OpenClaw 原生标题记录，保持默认标题".to_string()]));
+    }
+    Ok(Some(notes))
+}
+
+/// Hermes：SQLite `sessions.title`，或旧版 JSONL 的 `session` / `init` 头记录 `title`。
+fn apply_hermes_title(s: &Scanned, title: Option<&str>) -> Result<Vec<String>, String> {
+    if s.move_paths.is_empty() {
+        let ok = sqlite_set_column(
+            &s.read_path,
+            "sessions",
+            "title",
+            "id",
+            &s.sid,
+            title.unwrap_or(""),
+        )?;
+        if !ok {
+            return match title {
+                Some(_) => Err(
+                    "未能更新 Hermes 的 sessions.title（列不存在或未找到该会话记录）".to_string(),
+                ),
+                None => Ok(vec!["没有找到 Hermes 原生标题记录，保持默认标题".to_string()]),
+            };
+        }
+        return Ok(vec![match title {
+            Some(_) => "已更新数据库 sessions.title".to_string(),
+            None => "已清除数据库 sessions.title".to_string(),
+        }]);
+    }
+    let n = rewrite_jsonl_lines(&s.read_path, |obj| {
+        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind != "session" && kind != "init" {
+            return false;
+        }
+        let id_ok = match obj
+            .get("id")
+            .or_else(|| obj.get("sessionId"))
+            .and_then(Value::as_str)
+        {
+            Some(id) => id == s.sid,
+            None => true,
+        };
+        if !id_ok {
+            return false;
+        }
+        match title {
+            Some(t) => {
+                obj.insert("title".to_string(), Value::String(t.to_string()));
+                true
+            }
+            None => obj.remove("title").is_some(),
+        }
+    })?;
+    if n == 0 {
+        return match title {
+            Some(_) => Err("未找到可写回标题的 Hermes session / init 记录".to_string()),
+            None => Ok(vec!["会话文件里没有自定义标题记录，保持默认标题".to_string()]),
+        };
+    }
+    Ok(vec![format!("已改写 {n} 条 Hermes session 记录的 title")])
+}
+
+/// MiniMax Code：SQLite `local_runtime_sessions.title`。
+fn apply_mcode_title(s: &Scanned, title: Option<&str>) -> Result<Vec<String>, String> {
+    let ok = sqlite_set_column(
+        &s.read_path,
+        "local_runtime_sessions",
+        "title",
+        "session_id",
+        &s.sid,
+        title.unwrap_or(""),
+    )?;
+    if !ok {
+        return match title {
+            Some(_) => Err(
+                "未能更新 MiniMax Code 的 local_runtime_sessions.title（列不存在或未找到该会话记录）"
+                    .to_string(),
+            ),
+            None => Ok(vec!["没有找到 MiniMax Code 原生标题记录，保持默认标题".to_string()]),
+        };
+    }
+    Ok(vec![match title {
+        Some(_) => "已更新 local_runtime_sessions.title".to_string(),
+        None => "已清除 local_runtime_sessions.title".to_string(),
+    }])
+}
+
+/// Kimi Code：会话目录内 `state.json` 的 `title`。
+fn apply_kimi_title(s: &Scanned, title: Option<&str>) -> Result<Vec<String>, String> {
+    let dir = s
+        .move_paths
+        .first()
+        .filter(|p| p.is_dir())
+        .cloned()
+        .or_else(|| {
+            s.read_path
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf)
+        })
+        .ok_or_else(|| "无法定位 Kimi 会话目录".to_string())?;
+    let state_path = ["state.json", "session-meta/state.json"]
+        .iter()
+        .map(|rel| dir.join(rel))
+        .find(|p| p.is_file());
+    let Some(state_path) = state_path else {
+        return match title {
+            Some(_) => Err("未找到 Kimi state.json，无法写回标题".to_string()),
+            None => Ok(vec!["未找到 Kimi state.json，保持默认标题".to_string()]),
+        };
+    };
+    let mut v = read_json_file(&state_path).ok_or_else(|| "解析 Kimi state.json 失败".to_string())?;
+    let Some(obj) = v.as_object_mut() else {
+        return Err("Kimi state.json 不是对象".to_string());
+    };
+    match title {
+        Some(t) => {
+            obj.insert("title".to_string(), Value::String(t.to_string()));
+        }
+        None => {
+            let had = obj
+                .get("title")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !had {
+                return Ok(vec!["state.json 里没有自定义标题，保持默认标题".to_string()]);
+            }
+            obj.remove("title");
+        }
+    }
+    durable_write_str(
+        &state_path,
+        &serde_json::to_string_pretty(&v).map_err(|e| format!("序列化 state.json 失败：{e}"))?,
+    )
+    .map_err(|e| format!("写入 state.json 失败：{e}"))?;
+    Ok(vec![match title {
+        Some(_) => "已更新 state.json 的 title".to_string(),
+        None => "已清除 state.json 的 title".to_string(),
+    }])
+}
+
+/// Grok Build：会话目录内 `summary.json` 的 `generated_title`。
+fn apply_grok_title(s: &Scanned, title: Option<&str>) -> Result<Vec<String>, String> {
+    let dir = s
+        .move_paths
+        .first()
+        .cloned()
+        .or_else(|| s.read_path.parent().map(Path::to_path_buf))
+        .ok_or_else(|| "无法定位 Grok Build 会话目录".to_string())?;
+    let summary = dir.join("summary.json");
+    if !summary.is_file() {
+        return match title {
+            Some(_) => Err("未找到 Grok Build 的 summary.json，无法写回标题".to_string()),
+            None => Ok(vec!["未找到 summary.json，保持默认标题".to_string()]),
+        };
+    }
+    let mut v = read_json_file(&summary).ok_or_else(|| "解析 summary.json 失败".to_string())?;
+    let Some(obj) = v.as_object_mut() else {
+        return Err("summary.json 不是对象".to_string());
+    };
+    match title {
+        Some(t) => {
+            obj.insert("generated_title".to_string(), Value::String(t.to_string()));
+        }
+        None => {
+            let a = obj.remove("generated_title").is_some();
+            let b = obj.remove("session_summary").is_some();
+            if !a && !b {
+                return Ok(vec!["summary.json 里没有自定义标题，保持默认标题".to_string()]);
+            }
+        }
+    }
+    durable_write_str(
+        &summary,
+        &serde_json::to_string(&v).map_err(|e| format!("序列化 summary.json 失败：{e}"))?,
+    )
+    .map_err(|e| format!("写入 summary.json 失败：{e}"))?;
+    Ok(vec![match title {
+        Some(_) => "已更新 summary.json 的 generated_title".to_string(),
+        None => "已清除 summary.json 的标题".to_string(),
+    }])
+}
+
+/// ZCode：SQLite `session.title`。
+fn apply_zcode_title(s: &Scanned, title: Option<&str>) -> Result<Vec<String>, String> {
+    let ok = sqlite_set_column(
+        &s.read_path,
+        "session",
+        "title",
+        "id",
+        &s.sid,
+        title.unwrap_or(""),
+    )?;
+    if !ok {
+        return match title {
+            Some(_) => Err("未能更新 ZCode 的 session.title（列不存在或未找到该会话记录）".to_string()),
+            None => Ok(vec!["没有找到 ZCode 原生标题记录，保持默认标题".to_string()]),
+        };
+    }
+    Ok(vec![match title {
+        Some(_) => "已更新 session.title".to_string(),
+        None => "已清除 session.title".to_string(),
+    }])
+}
+
+fn apply_title_change(
+    env: &AgentEnv,
+    s: &Scanned,
+    title: Option<&str>,
+) -> Result<Option<Vec<String>>, String> {
+    match s.tool {
+        "claude-code" | "qoder-cli" => apply_claude_title(s, title).map(Some),
+        "codex" => apply_codex_title(env, s, title).map(Some),
+        "copilot-cli" => apply_copilot_title(s, title).map(Some),
+        "pi" => apply_pi_title(s, false, title).map(Some),
+        "omp" => apply_pi_title(s, true, title).map(Some),
+        "opencode" => apply_opencode_title(s, title).map(Some),
+        "openclaw" => apply_openclaw_title(s, title),
+        "hermes" => apply_hermes_title(s, title).map(Some),
+        "mcode" => apply_mcode_title(s, title).map(Some),
+        "kimi" => apply_kimi_title(s, title).map(Some),
+        "grokbuild" => apply_grok_title(s, title).map(Some),
+        "zcode" => apply_zcode_title(s, title).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// 把标题写进本地覆盖层（`~/.nexum/agent-sessions-state.json`）。
+fn write_overlay_title(
+    env: &AgentEnv,
+    tool: &str,
+    sid: &str,
+    title: Option<&str>,
+    reason: String,
+    backup: Option<String>,
+) -> Result<Value, String> {
+    let res = update_with_env(env, tool, sid, &json!({ "title": title }))?;
+    Ok(json!({
+        "ok": true,
+        "tool": tool,
+        "sid": sid,
+        "title": title.unwrap_or_default(),
+        "native": false,
+        "reason": reason,
+        "customTitle": res["customTitle"],
+        "steps": [reason],
+        "backup": backup,
+    }))
+}
+
+/// 修改会话标题：有原生标题字段的工具真正写回其原始存储（改写前先备份），
+/// 没有标题字段的工具（Gemini CLI / DeepSeek Harness / Antigravity / 旧版 OpenClaw JSONL）
+/// 退回 `~/.nexum/agent-sessions-state.json` 的本地覆盖层。
+/// `title` 为空表示清除自定义标题、恢复默认标题。
+pub fn set_title(tool: &str, sid: &str, title: &str) -> Result<Value, String> {
+    set_title_with_env(&AgentEnv::real(), tool, sid, title)
+}
+
+fn set_title_with_env(env: &AgentEnv, tool: &str, sid: &str, title: &str) -> Result<Value, String> {
+    if tool_name(tool).is_none() {
+        return Err(format!("不支持的会话来源：{tool}"));
+    }
+    if sid.trim().is_empty() {
+        return Err("会话 ID 不能为空".to_string());
+    }
+    let trimmed = title.trim();
+    if trimmed.contains('\0') || trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err("会话标题包含非法字符".to_string());
+    }
+    let normalized: Option<String> = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(120).collect())
+    };
+    let new_title = normalized.as_deref();
+
+    if title_write_mode(tool) == "overlay" {
+        return write_overlay_title(
+            env,
+            tool,
+            sid,
+            new_title,
+            "该工具的会话记录没有可写的标题字段，标题保存在 Nexum 本地覆盖层".to_string(),
+            None,
+        );
+    }
+
+    let scanned = scan_tool(env, tool);
+    let s = scanned
+        .iter()
+        .find(|s| s.sid == sid)
+        .ok_or_else(|| format!("未找到会话文件（可能已被移入回收站，请先恢复）：{tool} / {sid}"))?;
+
+    // 旧版 OpenClaw JSONL 没有标题字段：不备份，直接落本地覆盖层。
+    if tool == "openclaw" && !s.move_paths.is_empty() {
+        return write_overlay_title(
+            env,
+            tool,
+            sid,
+            new_title,
+            "旧版 OpenClaw JSONL 会话没有可写的标题字段，标题保存在 Nexum 本地覆盖层".to_string(),
+            None,
+        );
+    }
+
+    let mut backup_targets: Vec<PathBuf> = if s.move_paths.is_empty() {
+        vec![s.read_path.clone()]
+    } else {
+        s.move_paths.clone()
+    };
+    if tool == "codex" {
+        // Codex 的标题写在 ~/.codex/session_index.jsonl，不在 rollout 文件里。
+        backup_targets.push(env.codex.join("session_index.jsonl"));
+    }
+    let dir = backup_dir_for(env, tool, sid);
+    let backup = backup_paths(&dir, tool, sid, &backup_targets)?;
+
+    let Some(steps) = apply_title_change(env, s, new_title)? else {
+        return write_overlay_title(
+            env,
+            tool,
+            sid,
+            new_title,
+            "该会话格式没有可写的标题字段，标题保存在 Nexum 本地覆盖层".to_string(),
+            backup,
+        );
+    };
+
+    // 原生写回成功后清掉本地覆盖层标题，避免旧覆盖层遮住原始存储里的新标题。
+    let mut state = load_state(&env.state_path);
+    let key = key_of(tool, sid);
+    if state.sessions.get(&key).is_some_and(|e| e.custom_title.is_some()) {
+        if let Some(entry) = state.sessions.get_mut(&key) {
+            entry.custom_title = None;
+            if entry.is_blank() {
+                state.sessions.remove(&key);
+            }
+        }
+        save_state(&env.state_path, &state)?;
+    }
+
+    Ok(json!({
+        "ok": true,
+        "tool": tool,
+        "sid": sid,
+        "title": new_title.unwrap_or_default(),
+        "native": true,
+        "customTitle": null,
+        "steps": steps,
+        "backup": backup,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 修改工作目录（= 所属空间）：真正改写工具原始会话存储里的工作目录字段
+// ---------------------------------------------------------------------------
+
+/// 目录归一比较（与 tool_spaces::norm_dir / 前端 folderKey 同口径）。
+fn same_workspace(a: &str, b: &str) -> bool {
+    fn norm(raw: &str) -> String {
+        let mut s = raw.trim().replace('/', "\\");
+        while s.len() > 1 && s.ends_with('\\') {
+            s.pop();
+        }
+        s.to_lowercase()
+    }
+    norm(a) == norm(b)
+}
+
+fn durable_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = path.with_file_name(format!("{file_name}.tmp-{}", uuid::Uuid::new_v4().simple()));
+    fs::write(&tmp, bytes).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        fs::write(path, bytes).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// 逐行改写 JSONL：闭包返回 true 表示该行已改动（重新序列化写回）；解析失败的行原样保留。
+fn rewrite_jsonl_lines<F>(path: &Path, mut f: F) -> Result<usize, String>
+where
+    F: FnMut(&mut serde_json::Map<String, Value>) -> bool,
+{
+    let text = read_text(path)?;
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut changed = 0usize;
+    for seg in text.split_inclusive('\n') {
+        let (line, has_nl) = match seg.strip_suffix('\n') {
+            Some(l) => (l, true),
+            None => (seg, false),
+        };
+        let clean = line.strip_suffix('\r').unwrap_or(line);
+        let mut wrote = false;
+        if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(clean) {
+            if f(&mut obj) {
+                let text = serde_json::to_string(&Value::Object(obj))
+                    .map_err(|e| format!("序列化会话记录失败：{e}"))?;
+                out.push_str(&text);
+                if has_nl {
+                    out.push('\n');
+                }
+                changed += 1;
+                wrote = true;
+            }
+        }
+        if !wrote {
+            out.push_str(seg);
+        }
+    }
+    if changed > 0 {
+        durable_write_str(path, &out).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+    }
+    Ok(changed)
+}
+
+fn sqlite_has_column(conn: &Connection, table: &str, col: &str) -> bool {
+    sqlite_table_columns(conn, table)
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(col))
+}
+
+/// 在第三方 SQLite 里更新某表某一列（表 / 列不存在时跳过，返回是否更新到行）。
+/// 返回 `false` 表示没有真正改写任何记录（表或列缺失 / 未找到会话行），调用方必须按失败处理而不是当作成功。
+fn sqlite_set_column(
+    path: &Path,
+    table: &str,
+    col: &str,
+    id_col: &str,
+    id: &str,
+    value: &str,
+) -> Result<bool, String> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let conn = Connection::open(path).map_err(|e| format!("打开数据库失败：{e}"))?;
+    if !sqlite_has_table(&conn, table) || !sqlite_has_column(&conn, table, col) {
+        return Ok(false);
+    }
+    let n = conn
+        .execute(
+            &format!("UPDATE {table} SET {col} = ?1 WHERE {id_col} = ?2"),
+            rusqlite::params![value, id],
+        )
+        .map_err(|e| format!("更新 {table}.{col} 失败：{e}"))?;
+    Ok(n > 0)
+}
+
+/// 各工具按工作目录分桶存放会话目录时的完整编码（非字母数字 → `-`，Claude Code / Qoder CLI 口径）。
+fn project_slug(dir: &str) -> String {
+    dir.trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let out = Sha256::digest(text.as_bytes());
+    out.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Claude Code / Qoder CLI：改写所有记录里的 `cwd`，并把会话文件与同名侧目录搬到新工作目录对应的
+/// `projects/<encoded>/` 桶里（该桶承载真实工具按目录查找会话的逻辑）。
+///
+/// 先把目标桶的主文件 / 侧目录冲突全部预检完，再改写 JSONL、最后搬移；任何冲突都在写入前报错，
+/// 侧目录搬移失败时把已搬走的主文件搬回原处，避免留下半完成状态。
+fn apply_claude_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    let src = &s.read_path;
+    let mut move_plan: Option<(PathBuf, PathBuf, Option<(PathBuf, PathBuf)>)> = None;
+    if let Some(root) = src
+        .ancestors()
+        .find(|a| a.file_name().and_then(|n| n.to_str()) == Some("projects"))
+        .map(Path::to_path_buf)
+    {
+        let dest_dir = root.join(project_slug(new_dir));
+        let dest = dest_dir.join(src.file_name().unwrap_or_default());
+        if dest != *src {
+            if dest.exists() {
+                return Err(format!("目标目录下已存在同名会话文件：{}", dest.display()));
+            }
+            let mut side_plan: Option<(PathBuf, PathBuf)> = None;
+            if let Some(stem) = src.file_stem().and_then(|x| x.to_str()) {
+                if let Some(side_src) = src.parent().map(|p| p.join(stem)).filter(|p| p.is_dir()) {
+                    let side_dest = dest_dir.join(stem);
+                    if side_dest.exists() {
+                        return Err(format!(
+                            "目标目录下已存在同名会话侧目录：{}",
+                            side_dest.display()
+                        ));
+                    }
+                    side_plan = Some((side_src, side_dest));
+                }
+            }
+            move_plan = Some((dest_dir, dest, side_plan));
+        }
+    }
+
+    let n = rewrite_jsonl_lines(src, |obj| {
+        let mut dirty = false;
+        if obj.get("cwd").is_some_and(Value::is_string) {
+            obj.insert("cwd".to_string(), Value::String(new_dir.to_string()));
+            dirty = true;
+        }
+        if obj.get("relocatedCwd").is_some_and(Value::is_string) {
+            obj.insert("relocatedCwd".to_string(), Value::String(new_dir.to_string()));
+            dirty = true;
+        }
+        dirty
+    })?;
+    if n == 0 {
+        return Err("会话记录里没有可更新的 cwd / relocatedCwd 字段".to_string());
+    }
+    notes.push(format!("已改写 {n} 条记录的 cwd"));
+
+    if let Some((dest_dir, dest, side_plan)) = move_plan {
+        fs::create_dir_all(&dest_dir).map_err(|e| format!("创建目标目录失败：{e}"))?;
+        move_path(src, &dest)?;
+        notes.push(format!("会话文件已移至 {}", dest.display()));
+        if let Some((side_src, side_dest)) = side_plan {
+            if let Err(e) = move_path(&side_src, &side_dest) {
+                // 侧目录搬移失败：把主文件搬回原处，避免留下半完成状态。
+                let _ = move_path(&dest, src);
+                return Err(e);
+            }
+            notes.push(format!("会话侧目录已移至 {}", side_dest.display()));
+        }
+    }
+    Ok(notes)
+}
+
+/// Codex：改写 rollout 记录里 `session_meta.payload.cwd` 等 cwd 字段。
+fn apply_codex_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
+    let n = rewrite_jsonl_lines(&s.read_path, |obj| {
+        let mut dirty = false;
+        if obj.get("cwd").is_some_and(Value::is_string) {
+            obj.insert("cwd".to_string(), Value::String(new_dir.to_string()));
+            dirty = true;
+        }
+        if let Some(payload) = obj.get_mut("payload").and_then(Value::as_object_mut) {
+            if payload.get("cwd").is_some_and(Value::is_string) {
+                payload.insert("cwd".to_string(), Value::String(new_dir.to_string()));
+                dirty = true;
+            }
+        }
+        dirty
+    })?;
+    if n == 0 {
+        return Err("Codex 会话记录里没有可更新的 cwd / payload.cwd 字段".to_string());
+    }
+    Ok(vec![format!("已改写 {n} 条记录的 cwd")])
+}
+
+/// Gemini CLI：workspace 由 `.project_root` 决定，并把会话聊天文件搬到 sha256(新目录) 对应的桶。
+///
+/// 先检查全部目标文件是否重名，全部通过后才创建新桶、写 `.project_root` 并搬移；搬移失败时回滚已搬文件。
+fn apply_gemini_workspace(env: &AgentEnv, s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
+    let proj = env.gemini.join("tmp").join(sha256_hex(new_dir));
+    let chats = proj.join("chats");
+    let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for p in &s.move_paths {
+        if !p.is_file() {
+            continue;
+        }
+        let dest = chats.join(p.file_name().unwrap_or_default());
+        if dest == *p {
+            continue;
+        }
+        if dest.exists() {
+            return Err(format!("目标项目目录下已存在同名会话文件：{}", dest.display()));
+        }
+        moves.push((p.clone(), dest));
+    }
+    fs::create_dir_all(&chats).map_err(|e| format!("创建目标目录失败：{e}"))?;
+    durable_write_str(&proj.join(".project_root"), &format!("{new_dir}\n"))
+        .map_err(|e| format!("写入 .project_root 失败：{e}"))?;
+    let mut notes = vec![format!("已更新 .project_root → {}", proj.display())];
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (p, dest) in &moves {
+        if let Err(e) = move_path(p, dest) {
+            for (from, to) in moved.iter().rev() {
+                let _ = move_path(to, from);
+            }
+            return Err(e);
+        }
+        moved.push((p.clone(), dest.clone()));
+        notes.push(format!("会话文件已移至 {}", dest.display()));
+    }
+    Ok(notes)
+}
+
+/// Copilot CLI：改写 workspace.yaml 的 cwd 与 events.jsonl 的 session.start.context.cwd。
+fn apply_copilot_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    let Some(dir) = s.read_path.parent() else {
+        return Err("无法定位会话目录".to_string());
+    };
+    let mut touched = false;
+    let ws = dir.join("workspace.yaml");
+    if ws.is_file() {
+        let text = read_text(&ws)?;
+        let mut found = false;
+        let mut lines: Vec<String> = Vec::new();
+        for line in text.lines() {
+            if line.trim_start().starts_with("cwd:") {
+                lines.push(format!("cwd: {new_dir}"));
+                found = true;
+            } else {
+                lines.push(line.to_string());
+            }
+        }
+        if !found {
+            lines.push(format!("cwd: {new_dir}"));
+        }
+        let mut out = lines.join("\n");
+        out.push('\n');
+        durable_write_str(&ws, &out).map_err(|e| format!("写入 workspace.yaml 失败：{e}"))?;
+        notes.push("已更新 workspace.yaml 的 cwd".to_string());
+        touched = true;
+    }
+    let n = rewrite_jsonl_lines(&s.read_path, |obj| {
+        if obj.get("type").and_then(Value::as_str) != Some("session.start") {
+            return false;
+        }
+        let Some(ctx) = obj
+            .get_mut("data")
+            .and_then(|d| d.get_mut("context"))
+            .and_then(Value::as_object_mut)
+        else {
+            return false;
+        };
+        if ctx.get("cwd").is_some_and(Value::is_string) {
+            ctx.insert("cwd".to_string(), Value::String(new_dir.to_string()));
+            return true;
+        }
+        false
+    })?;
+    if n > 0 {
+        notes.push(format!("已改写 {n} 条 session.start 的 context.cwd"));
+        touched = true;
+    }
+    if !touched {
+        return Err(
+            "未找到可改写的 Copilot CLI 工作目录字段（workspace.yaml 与 events.jsonl 均无 cwd）"
+                .to_string(),
+        );
+    }
+    Ok(notes)
+}
+
+/// Pi / Oh My Pi：改写 JSONL 头部 `{"type":"session","cwd":…}`（文件位置不变）。
+fn apply_pi_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
+    let n = rewrite_jsonl_lines(&s.read_path, |obj| {
+        if obj.get("type").and_then(Value::as_str) == Some("session")
+            && obj.get("cwd").is_some_and(Value::is_string)
+        {
+            obj.insert("cwd".to_string(), Value::String(new_dir.to_string()));
+            return true;
+        }
+        false
+    })?;
+    if n == 0 {
+        return Err("Pi 会话头里没有可更新的 cwd 字段".to_string());
+    }
+    Ok(vec![format!("已改写 {n} 条会话头部的 cwd")])
+}
+
+/// OpenCode：SQLite 的 `session.directory` / `session_v2.directory`，或旧版 JSON 存储里的 `directory`。
+fn apply_opencode_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    if s.move_paths.is_empty() {
+        for table in ["session", "session_v2"] {
+            if sqlite_set_column(&s.read_path, table, "directory", "id", &s.sid, new_dir)? {
+                notes.push(format!("已更新数据库 {table}.directory"));
+            }
+        }
+        if notes.is_empty() {
+            return Err(
+                "未能更新 OpenCode 的 session.directory / session_v2.directory（表或列不存在，或未找到该会话记录）"
+                    .to_string(),
+            );
+        }
+        return Ok(notes);
+    }
+    let file = s
+        .move_paths
+        .iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| "未找到 OpenCode 会话 JSON 文件".to_string())?;
+    let mut v = read_json_file(file).ok_or_else(|| "读取会话 JSON 失败".to_string())?;
+    let Some(obj) = v.as_object_mut() else {
+        return Err("OpenCode 会话 JSON 不是对象".to_string());
+    };
+    if !obj.get("directory").is_some_and(Value::is_string) {
+        return Err("OpenCode 会话 JSON 缺少 directory 字段，未改写".to_string());
+    }
+    obj.insert("directory".to_string(), Value::String(new_dir.to_string()));
+    durable_write_str(file, &serde_json::to_string(&v).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("写入会话 JSON 失败：{e}"))?;
+    notes.push("已更新会话 JSON 的 directory".to_string());
+    Ok(notes)
+}
+
+/// 旧版 JSONL 里 `{"type":"session","cwd":…}` 的标准改写（OpenClaw / Hermes 旧格式）。
+fn rewrite_session_line_cwd(path: &Path, kinds: &[&str], new_dir: &str) -> Result<usize, String> {
+    rewrite_jsonl_lines(path, |obj| {
+        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        if !kinds.contains(&kind) {
+            return false;
+        }
+        let mut dirty = false;
+        for key in ["cwd", "directory"] {
+            if obj.get(key).is_some_and(Value::is_string) {
+                obj.insert(key.to_string(), Value::String(new_dir.to_string()));
+                dirty = true;
+            }
+        }
+        dirty
+    })
+}
+
+/// OpenClaw：SQLite `transcript_events` 里 session 事件（明文 JSON 或 zstd 压缩）的 cwd，或旧版 JSONL。
+fn apply_openclaw_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    if s.move_paths.is_empty() {
+        let conn = Connection::open(&s.read_path).map_err(|e| format!("打开数据库失败：{e}"))?;
+        if !sqlite_has_table(&conn, "transcript_events") {
+            return Err("OpenClaw 数据库缺少 transcript_events 表，无法改写工作目录".to_string());
+        }
+        let rows: Vec<(i64, Option<String>, Option<Vec<u8>>)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT rowid, event_json, event_zstd FROM transcript_events WHERE session_id = ?1",
+                )
+                .map_err(|e| format!("读取 OpenClaw 事件失败：{e}"))?;
+            let mapped = stmt
+                .query_map([s.sid.as_str()], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<Vec<u8>>>(2)?,
+                    ))
+                })
+                .map_err(|e| format!("读取 OpenClaw 事件失败：{e}"))?;
+            mapped.flatten().collect()
+        };
+        let mut updated_json = 0usize;
+        let mut updated_zstd = 0usize;
+        for (rowid, j, z) in rows {
+            if let Some(text) = j.filter(|t| !t.trim().is_empty()) {
+                let Ok(mut v) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                if v.get("type").and_then(Value::as_str) == Some("session")
+                    && v.get("cwd").is_some_and(Value::is_string)
+                {
+                    v["cwd"] = Value::String(new_dir.to_string());
+                    conn.execute(
+                        "UPDATE transcript_events SET event_json = ?1 WHERE rowid = ?2",
+                        rusqlite::params![serde_json::to_string(&v).unwrap_or(text), rowid],
+                    )
+                    .map_err(|e| format!("更新 OpenClaw 事件失败：{e}"))?;
+                    updated_json += 1;
+                }
+            } else if let Some(bytes) = z {
+                let Ok(decoded) = zstd_decode(&bytes) else {
+                    continue;
+                };
+                let Ok(mut v) = serde_json::from_slice::<Value>(&decoded) else {
+                    continue;
+                };
+                if v.get("type").and_then(Value::as_str) == Some("session")
+                    && v.get("cwd").is_some_and(Value::is_string)
+                {
+                    v["cwd"] = Value::String(new_dir.to_string());
+                    let re = serde_json::to_vec(&v).map_err(|e| e.to_string())?;
+                    let packed = zstd::stream::encode_all(re.as_slice(), 1)
+                        .map_err(|e| format!("压缩 OpenClaw 事件失败：{e}"))?;
+                    conn.execute(
+                        "UPDATE transcript_events SET event_zstd = ?1 WHERE rowid = ?2",
+                        rusqlite::params![packed, rowid],
+                    )
+                    .map_err(|e| format!("更新 OpenClaw 事件失败：{e}"))?;
+                    updated_zstd += 1;
+                }
+            }
+        }
+        if updated_json + updated_zstd == 0 {
+            return Err(
+                "未找到可改写的 OpenClaw session 事件（可能已被清理，或事件格式已变）".to_string(),
+            );
+        }
+        notes.push(format!(
+            "已更新 {updated_json} 条明文 / {updated_zstd} 条压缩 session 事件的 cwd"
+        ));
+        return Ok(notes);
+    }
+    let n = rewrite_session_line_cwd(&s.read_path, &["session"], new_dir)?;
+    if n == 0 {
+        return Err("未找到可改写的 OpenClaw session 记录 cwd".to_string());
+    }
+    notes.push(format!("已改写 {n} 条 session 记录的 cwd"));
+    Ok(notes)
+}
+
+/// Hermes：SQLite `sessions` 表的 cwd / directory 列，或旧版 JSONL 的 session 行。
+fn apply_hermes_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    if s.move_paths.is_empty() {
+        let mut touched = false;
+        for col in ["cwd", "directory"] {
+            if sqlite_set_column(&s.read_path, "sessions", col, "id", &s.sid, new_dir)? {
+                notes.push(format!("已更新数据库 sessions.{col}"));
+                touched = true;
+            }
+        }
+        if !touched {
+            return Err(
+                "未能更新 Hermes 的 sessions.cwd / directory（列不存在或未找到该会话记录）"
+                    .to_string(),
+            );
+        }
+        return Ok(notes);
+    }
+    let n = rewrite_session_line_cwd(&s.read_path, &["session", "init"], new_dir)?;
+    if n == 0 {
+        return Err("未找到可改写的 Hermes session 记录 cwd".to_string());
+    }
+    notes.push(format!("已改写 {n} 条 session 记录的 cwd"));
+    Ok(notes)
+}
+
+/// MiniMax Code：SQLite `local_runtime_sessions.workspace_dir`。
+fn apply_mcode_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
+    let ok = sqlite_set_column(
+        &s.read_path,
+        "local_runtime_sessions",
+        "workspace_dir",
+        "session_id",
+        &s.sid,
+        new_dir,
+    )?;
+    if !ok {
+        return Err(
+            "未能更新 MiniMax Code 的 local_runtime_sessions.workspace_dir（表或列不存在，或未找到该会话记录）"
+                .to_string(),
+        );
+    }
+    Ok(vec!["已更新 local_runtime_sessions.workspace_dir".to_string()])
+}
+
+/// ZCode：SQLite `session.directory`。
+fn apply_zcode_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
+    let ok = sqlite_set_column(&s.read_path, "session", "directory", "id", &s.sid, new_dir)?;
+    if !ok {
+        return Err(
+            "未能更新 ZCode 的 session.directory（表或列不存在，或未找到该会话记录）".to_string(),
+        );
+    }
+    Ok(vec!["已更新 session.directory".to_string()])
+}
+
+/// Kimi Code：改写会话目录内 `state.json` 的 cwd / workDir / custom.cwd（目录位置不变）。
+fn apply_kimi_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
+    // Kimi 的 read_path 是 `<会话目录>/agents/main/wire.jsonl`，会话目录本身在 move_paths 里。
+    let dir = s
+        .move_paths
+        .first()
+        .filter(|p| p.is_dir())
+        .cloned()
+        .or_else(|| s.read_path.parent().map(Path::to_path_buf))
+        .ok_or_else(|| "无法定位会话目录".to_string())?;
+    let state_path = ["state.json", "session-meta/state.json"]
+        .iter()
+        .map(|rel| dir.join(rel))
+        .find(|p| p.is_file())
+        .ok_or_else(|| "未找到 Kimi state.json".to_string())?;
+    let mut v = read_json_file(&state_path).ok_or_else(|| "解析 Kimi state.json 失败".to_string())?;
+    let Some(obj) = v.as_object_mut() else {
+        return Err("Kimi state.json 不是对象".to_string());
+    };
+    let mut dirty = false;
+    for key in ["cwd", "workDir"] {
+        if obj.get(key).is_some_and(Value::is_string) {
+            obj.insert(key.to_string(), Value::String(new_dir.to_string()));
+            dirty = true;
+        }
+    }
+    if let Some(custom) = obj.get_mut("custom").and_then(Value::as_object_mut) {
+        if custom.get("cwd").is_some_and(Value::is_string) {
+            custom.insert("cwd".to_string(), Value::String(new_dir.to_string()));
+            dirty = true;
+        }
+    }
+    if !dirty {
+        obj.insert("cwd".to_string(), Value::String(new_dir.to_string()));
+    }
+    durable_write_str(
+        &state_path,
+        &serde_json::to_string_pretty(&v).map_err(|e| format!("序列化 state.json 失败：{e}"))?,
+    )
+    .map_err(|e| format!("写入 state.json 失败：{e}"))?;
+    Ok(vec!["已更新 state.json 的 cwd".to_string()])
+}
+
+/// DeepSeek Harness：改写会话目录内各版本 `session*.jsonl[.zstd]` 头部记录的 cwd（保留压缩格式）。
+fn apply_dsh_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
+    let Some(dir) = s.read_path.parent() else {
+        return Err("无法定位会话目录".to_string());
+    };
+    let entries = fs::read_dir(dir).map_err(|e| format!("读取会话目录失败：{e}"))?;
+    let mut notes = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if dsh_generation(name).is_none() || !path.is_file() {
+            continue;
+        }
+        let data = read_dsh_session(&path)?;
+        let (first, rest) = match data.iter().position(|b| *b == b'\n') {
+            Some(i) => (&data[..i], &data[i + 1..]),
+            None => (&data[..], &[][..]),
+        };
+        let Ok(mut header) = serde_json::from_slice::<Value>(first) else {
+            continue;
+        };
+        if !header.get("cwd").is_some_and(Value::is_string) {
+            continue;
+        }
+        header["cwd"] = Value::String(new_dir.to_string());
+        let mut next = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
+        next.push(b'\n');
+        next.extend_from_slice(rest);
+        let zstd_mode = path.extension().and_then(|e| e.to_str()) == Some("zstd");
+        let bytes = if zstd_mode {
+            zstd::stream::encode_all(next.as_slice(), 1)
+                .map_err(|e| format!("压缩 DSH 会话失败：{e}"))?
+        } else {
+            next
+        };
+        durable_write_bytes(&path, &bytes)?;
+        notes.push(format!("已更新 {}", name));
+    }
+    if notes.is_empty() {
+        return Err(
+            "未找到可改写的 DSH 会话头（session*.jsonl[.zstd] 缺少 cwd 字段）".to_string(),
+        );
+    }
+    Ok(notes)
+}
+
+/// Grok Build：改写会话目录内 `summary.json` 的 `info.cwd`。
+fn apply_grok_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
+    let Some(dir) = s.read_path.parent() else {
+        return Err("无法定位会话目录".to_string());
+    };
+    let summary = dir.join("summary.json");
+    if !summary.is_file() {
+        return Err("未找到 Grok Build 的 summary.json，无法改写工作目录".to_string());
+    }
+    let mut v = read_json_file(&summary).ok_or_else(|| "解析 summary.json 失败".to_string())?;
+    let Some(info) = v.get_mut("info").and_then(Value::as_object_mut) else {
+        return Err("summary.json 缺少 info 对象".to_string());
+    };
+    info.insert("cwd".to_string(), Value::String(new_dir.to_string()));
+    durable_write_str(
+        &summary,
+        &serde_json::to_string(&v).map_err(|e| format!("序列化 summary.json 失败：{e}"))?,
+    )
+    .map_err(|e| format!("写入 summary.json 失败：{e}"))?;
+    Ok(vec!["已更新 summary.json 的 info.cwd".to_string()])
+}
+
+fn apply_workspace_change(env: &AgentEnv, s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
+    match s.tool {
+        "claude-code" | "qoder-cli" => apply_claude_workspace(s, new_dir),
+        "codex" => apply_codex_workspace(s, new_dir),
+        "gemini-cli" => apply_gemini_workspace(env, s, new_dir),
+        "copilot-cli" => apply_copilot_workspace(s, new_dir),
+        "pi" | "omp" => apply_pi_workspace(s, new_dir),
+        "opencode" => apply_opencode_workspace(s, new_dir),
+        "openclaw" => apply_openclaw_workspace(s, new_dir),
+        "hermes" => apply_hermes_workspace(s, new_dir),
+        "mcode" => apply_mcode_workspace(s, new_dir),
+        "kimi" => apply_kimi_workspace(s, new_dir),
+        "dsh" => apply_dsh_workspace(s, new_dir),
+        "grokbuild" => apply_grok_workspace(s, new_dir),
+        "zcode" => apply_zcode_workspace(s, new_dir),
+        "agy" => Err("Antigravity 的会话记录不保存工作目录，无法修改所属空间".to_string()),
+        other => Err(format!("该会话来源暂不支持修改工作目录：{other}")),
+    }
+}
+
+/// 修改会话的工作目录（即所属空间）：改写该工具原始会话存储里的工作目录字段
+/// （按目录分桶存放的 Claude Code / Qoder CLI / Gemini CLI 还会把会话文件搬到新目录对应的位置）。
+/// 改写前先把涉及的原始文件备份到 `~/.nexum/backups/agent-sessions/`。
+pub fn set_workspace(tool: &str, sid: &str, workspace: &str) -> Result<Value, String> {
+    set_workspace_with_env(&AgentEnv::real(), tool, sid, workspace)
+}
+
+fn set_workspace_with_env(
+    env: &AgentEnv,
+    tool: &str,
+    sid: &str,
+    workspace: &str,
+) -> Result<Value, String> {
+    if tool_name(tool).is_none() {
+        return Err(format!("不支持的会话来源：{tool}"));
+    }
+    // 兼容调用方传入 `tool|sid` 复合键（空间级联层的会话 id 口径），统一收敛到纯 sid。
+    let sid = match sid.split_once('|') {
+        Some((prefix, rest)) if prefix == tool => rest,
+        Some((prefix, _)) => {
+            return Err(format!("会话标识的平台不匹配：{sid}（期望 {tool}，实际 {prefix}）"));
+        }
+        None => sid,
+    };
+    if sid.trim().is_empty() {
+        return Err("会话 ID 不能为空".to_string());
+    }
+    let new_dir = workspace.trim();
+    if new_dir.is_empty() {
+        return Err("工作目录不能为空".to_string());
+    }
+    if new_dir.contains('\0') {
+        return Err("工作目录包含非法字符".to_string());
+    }
+    if tool == "agy" {
+        return Err("Antigravity 的会话记录不保存工作目录，无法修改所属空间".to_string());
+    }
+    let scanned = scan_tool(env, tool);
+    let s = scanned
+        .iter()
+        .find(|s| s.sid == sid)
+        .ok_or_else(|| format!("未找到会话文件（可能已被移入回收站，请先恢复）：{tool} / {sid}"))?;
+    // 回收站里的会话在 state 中标记，扫描不到（文件已移走），上面已报错。
+    let previous = s.project_dir.clone().unwrap_or_default();
+    if !previous.is_empty() && same_workspace(&previous, new_dir) {
+        return Ok(json!({
+            "ok": true,
+            "tool": tool,
+            "sid": sid,
+            "previousWorkspace": previous,
+            "workspace": new_dir,
+            "unchanged": true,
+            "steps": [],
+            "backup": null,
+        }));
+    }
+
+    let backup_targets: Vec<PathBuf> = if s.move_paths.is_empty() {
+        vec![s.read_path.clone()]
+    } else {
+        s.move_paths.clone()
+    };
+    let dir = backup_dir_for(env, tool, sid);
+    let backup = backup_paths(&dir, tool, sid, &backup_targets)?;
+    let steps = apply_workspace_change(env, s, new_dir)?;
+    Ok(json!({
+        "ok": true,
+        "tool": tool,
+        "sid": sid,
+        "previousWorkspace": previous,
+        "workspace": new_dir,
+        "unchanged": false,
+        "steps": steps,
+        "backup": backup,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -4377,6 +5770,407 @@ mod tests {
             .join(format!("{session}.jsonl"));
         write_file(&path, &format!("{}\n", lines.join("\n")));
         path
+    }
+
+    #[test]
+    fn set_workspace_claude_rewrites_cwd_and_moves_bucket() {
+        let tmp = TempHome::new("ws-claude");
+        let env = AgentEnv::at(&tmp.path);
+        let file = claude_fixture(
+            &tmp.path,
+            "sess-w",
+            &[
+                r#"{"type":"user","sessionId":"sess-w","cwd":"E:/work/old","timestamp":"2026-01-02T03:04:05Z","message":{"role":"user","content":"改工作目录"}}"#,
+                r#"{"type":"assistant","sessionId":"sess-w","cwd":"E:/work/old","timestamp":"2026-01-02T03:04:06Z","message":{"role":"assistant","content":[{"type":"text","text":"好"}]}}"#,
+            ],
+        );
+        let side = tmp.path.join(".claude/projects/E--proj/sess-w");
+        write_file(&side.join("sub.txt"), "x");
+
+        let r = set_workspace_with_env(&env, "claude-code", "sess-w", "E:/work/new").unwrap();
+        assert_eq!(r["unchanged"], false);
+        assert_eq!(r["previousWorkspace"], "E:/work/old");
+        assert!(r["backup"].as_str().is_some());
+        assert!(r["steps"].as_array().unwrap().len() >= 2);
+        assert!(!file.exists());
+        assert!(!side.exists());
+
+        let new_bucket = tmp.path.join(".claude/projects").join(project_slug("E:/work/new"));
+        let new_file = new_bucket.join("sess-w.jsonl");
+        assert!(new_file.is_file());
+        let raw = fs::read_to_string(&new_file).unwrap();
+        assert_eq!(raw.matches("\"cwd\":\"E:/work/new\"").count(), 2);
+        assert!(new_bucket.join("sess-w").join("sub.txt").is_file());
+
+        let items = list_items(&env);
+        assert_eq!(find_item(&items, "claude-code", "sess-w")["projectDir"], "E:/work/new");
+
+        // 与当前目录只是写法不同（大小写 / 斜杠 / 尾斜杠）：不改动任何文件
+        let again = set_workspace_with_env(&env, "claude-code", "sess-w", "e:\\work\\new\\").unwrap();
+        assert_eq!(again["unchanged"], true);
+        assert!(again["backup"].is_null());
+    }
+
+    #[test]
+    fn set_workspace_accepts_compound_key_from_space_cascade() {
+        let tmp = TempHome::new("ws-compound-key");
+        let env = AgentEnv::at(&tmp.path);
+        let file = claude_fixture(
+            &tmp.path,
+            "sess-w",
+            &[
+                r#"{"type":"user","sessionId":"sess-w","cwd":"E:/work/old","timestamp":"2026-01-02T03:04:05Z","message":{"role":"user","content":"空间迁移"}}"#,
+            ],
+        );
+        // 空间级联层传入 `tool|sid` 复合键，应与纯 sid 行为一致。
+        let r = set_workspace_with_env(&env, "claude-code", "claude-code|sess-w", "E:/work/new").unwrap();
+        assert_eq!(r["unchanged"], false);
+        assert_eq!(r["sid"], "sess-w");
+        assert_eq!(r["previousWorkspace"], "E:/work/old");
+        assert!(!file.exists());
+        let new_file = tmp
+            .path
+            .join(".claude/projects")
+            .join(project_slug("E:/work/new"))
+            .join("sess-w.jsonl");
+        assert!(new_file.is_file());
+        assert!(fs::read_to_string(&new_file).unwrap().contains("E:/work/new"));
+
+        // 平台前缀不匹配时明确拒绝，不误改任何文件。
+        let err = set_workspace_with_env(&env, "claude-code", "codex|sess-w", "E:/work/other").unwrap_err();
+        assert!(err.contains("平台不匹配"), "{err}");
+    }
+
+    #[test]
+    fn set_workspace_rewrites_jsonl_and_sqlite_tools() {
+        let tmp = TempHome::new("ws-misc");
+        let env = AgentEnv::at(&tmp.path);
+
+        // Codex：session_meta.payload.cwd
+        let rollout_dir = tmp.path.join(".codex/sessions/2026/01/02");
+        let rollout = rollout_dir.join("rollout-2026-01-02T03-04-05-11111111-2222-3333-4444-555555555555.jsonl");
+        write_file(
+            &rollout,
+            &[
+                r#"{"timestamp":"2026-01-02T03:04:05Z","type":"session_meta","payload":{"id":"cd-w","cwd":"E:/work/codex-old","source":"cli"}}"#,
+                r#"{"timestamp":"2026-01-02T03:04:06Z","type":"turn_context","payload":{"cwd":"E:/work/codex-old"}}"#,
+            ]
+            .join("\n"),
+        );
+        set_workspace_with_env(&env, "codex", "cd-w", "E:/work/codex-new").unwrap();
+        let raw = fs::read_to_string(&rollout).unwrap();
+        assert_eq!(raw.matches("E:/work/codex-new").count(), 2);
+        assert!(!raw.contains("codex-old"));
+
+        // Copilot CLI：workspace.yaml + events.jsonl（目录不变）
+        let sid = "0cb916db-0000-4000-8000-000000000009";
+        let cdir = tmp.path.join(".copilot/session-state").join(sid);
+        write_file(&cdir.join("workspace.yaml"), &format!("id: {sid}\ncwd: E:/work/copilot-old\nname: cp\n"));
+        write_file(
+            &cdir.join("events.jsonl"),
+            r#"{"type":"session.start","data":{"sessionId":"0cb916db-0000-4000-8000-000000000009","context":{"cwd":"E:/work/copilot-old"}}}"#,
+        );
+        set_workspace_with_env(&env, "copilot-cli", sid, "E:/work/copilot-new").unwrap();
+        assert!(fs::read_to_string(cdir.join("workspace.yaml")).unwrap().contains("cwd: E:/work/copilot-new"));
+        assert!(fs::read_to_string(cdir.join("events.jsonl")).unwrap().contains("E:/work/copilot-new"));
+
+        // OpenCode / Hermes / MiniMax / ZCode：各自的 SQLite 列
+        let oc_db = tmp.path.join(".local/share/opencode/opencode.db");
+        let conn = sqlite_fixture(
+            &oc_db,
+            "CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);\
+             INSERT INTO session VALUES ('oc-w','OpenCode','E:/work/oc-old',1,2);",
+        );
+        drop(conn);
+        set_workspace_with_env(&env, "opencode", "oc-w", "E:/work/oc-new").unwrap();
+        let conn = Connection::open(&oc_db).unwrap();
+        let v: String = conn.query_row("SELECT directory FROM session WHERE id='oc-w'", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, "E:/work/oc-new");
+
+        let h_db = tmp.path.join(".hermes/state.db");
+        let conn = sqlite_fixture(
+            &h_db,
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, cwd TEXT, directory TEXT, started_at REAL);\
+             INSERT INTO sessions (id,title,cwd,started_at) VALUES ('h-w','Hermes','E:/work/h-old',1);\
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL);",
+        );
+        drop(conn);
+        set_workspace_with_env(&env, "hermes", "h-w", "E:/work/h-new").unwrap();
+        let conn = Connection::open(&h_db).unwrap();
+        let v: String = conn.query_row("SELECT cwd FROM sessions WHERE id='h-w'", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, "E:/work/h-new");
+
+        let mc_db = tmp.path.join(".minimax/v2/sqlite/runtime-state.sqlite");
+        let conn = sqlite_fixture(
+            &mc_db,
+            "CREATE TABLE local_runtime_sessions (session_id TEXT, title TEXT, workspace_dir TEXT, created_at_ms INTEGER, updated_at_ms INTEGER, visibility TEXT, archived INTEGER, parent_session_id TEXT, session_kind TEXT);\
+             INSERT INTO local_runtime_sessions VALUES ('mc-w','MiniMax','E:/work/mc-old',1,2,'visible',0,NULL,'interactive');\
+             CREATE TABLE local_runtime_message_rows (session_id TEXT, role TEXT, data_json TEXT, created_at_ms INTEGER);",
+        );
+        drop(conn);
+        set_workspace_with_env(&env, "mcode", "mc-w", "E:/work/mc-new").unwrap();
+        let conn = Connection::open(&mc_db).unwrap();
+        let v: String = conn
+            .query_row("SELECT workspace_dir FROM local_runtime_sessions WHERE session_id='mc-w'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, "E:/work/mc-new");
+
+        let z_db = tmp.path.join(".zcode/cli/db/db.sqlite");
+        let conn = sqlite_fixture(
+            &z_db,
+            "CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, time_deleted INTEGER, parent_id TEXT, task_type TEXT);\
+             INSERT INTO session VALUES ('z-w','ZCode','E:/work/z-old',1,2,NULL,NULL,'interactive');",
+        );
+        drop(conn);
+        set_workspace_with_env(&env, "zcode", "z-w", "E:/work/z-new").unwrap();
+        let conn = Connection::open(&z_db).unwrap();
+        let v: String = conn.query_row("SELECT directory FROM session WHERE id='z-w'", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, "E:/work/z-new");
+
+        // Pi：仅改写 JSONL 头部 cwd，文件位置不变
+        let pi_file = tmp.path.join(".pi/agent/sessions/p/pi-w.jsonl");
+        write_file(
+            &pi_file,
+            &[
+                r#"{"type":"session","id":"pi-w","cwd":"E:/work/pi-old","timestamp":"2026-02-01T10:00:00Z","version":2}"#,
+                r#"{"type":"message","id":"m1","parentId":null,"timestamp":"2026-02-01T10:00:01Z","message":{"role":"user","content":"Pi 会话"}}"#,
+            ]
+            .join("\n"),
+        );
+        set_workspace_with_env(&env, "pi", "pi-w", "E:/work/pi-new").unwrap();
+        assert!(pi_file.is_file());
+        let raw = fs::read_to_string(&pi_file).unwrap();
+        assert!(raw.contains("\"cwd\":\"E:/work/pi-new\""));
+        assert!(raw.contains("Pi 会话"));
+    }
+
+    #[test]
+    fn set_workspace_gemini_kimi_dsh_and_grok() {
+        let tmp = TempHome::new("ws-move");
+        let env = AgentEnv::at(&tmp.path);
+
+        // Gemini CLI：按 sha256(新目录) 搬到新的 tmp 桶并更新 .project_root
+        let chats = tmp.path.join(".gemini/tmp/projhash/chats");
+        write_file(
+            &chats.join("session-g-1.json"),
+            r#"{"sessionId":"g-1","startTime":"2026-01-02T03:04:05Z","lastUpdated":"2026-01-02T03:05:00Z","messages":[{"type":"user","content":"Gemini 会话"}]}"#,
+        );
+        write_file(&tmp.path.join(".gemini/tmp/projhash/.project_root"), "E:/work/g-old\n");
+        let r = set_workspace_with_env(&env, "gemini-cli", "g-1", "E:/work/g-new").unwrap();
+        assert_eq!(r["unchanged"], false);
+        let new_proj = tmp.path.join(".gemini/tmp").join(sha256_hex("E:/work/g-new"));
+        assert!(new_proj.join("chats/session-g-1.json").is_file());
+        assert_eq!(fs::read_to_string(new_proj.join(".project_root")).unwrap().trim(), "E:/work/g-new");
+        assert!(!chats.join("session-g-1.json").exists());
+        let items = list_items(&env);
+        assert_eq!(find_item(&items, "gemini-cli", "g-1")["projectDir"], "E:/work/g-new");
+
+        // Kimi Code：改写 state.json 的 cwd（目录不变）
+        let kdir = tmp.path.join(".kimi-code/sessions/ws1/kimi-w");
+        write_file(
+            &kdir.join("state.json"),
+            r#"{"title":"Kimi 会话","cwd":"E:/work/k-old","createdAt":"2026-02-01T10:00:00Z","updatedAt":"2026-02-01T10:01:00Z"}"#,
+        );
+        write_file(&kdir.join("agents/main/wire.jsonl"), "");
+        set_workspace_with_env(&env, "kimi", "kimi-w", "E:/work/k-new").unwrap();
+        let state = read_json_file(&kdir.join("state.json")).unwrap();
+        assert_eq!(state["cwd"], "E:/work/k-new");
+        assert_eq!(state["title"], "Kimi 会话");
+        assert!(kdir.join("agents/main/wire.jsonl").is_file());
+
+        // DSH：改写 zstd 压缩会话头里的 cwd，仍可被扫描与读取正文
+        let ddir = tmp.path.join(".dsh/sessions/proj1/dsh-w");
+        fs::create_dir_all(&ddir).unwrap();
+        let text = concat!(
+            "{\"type\":\"session\",\"id\":\"dsh-w\",\"cwd\":\"E:/work/d-old\",\"createdAt\":1767225600000}\n",
+            "{\"type\":\"user/message\",\"time\":1767225601000,\"data\":{\"id\":\"u1\",\"content\":\"DSH 问题\",\"source\":{\"kind\":\"user\"}}}\n",
+        );
+        fs::write(
+            ddir.join("session.v1.jsonl.zstd"),
+            zstd::stream::encode_all(text.as_bytes(), 1).unwrap(),
+        )
+        .unwrap();
+        set_workspace_with_env(&env, "dsh", "dsh-w", "E:/work/d-new").unwrap();
+        let bytes = fs::read(ddir.join("session.v1.jsonl.zstd")).unwrap();
+        let decoded = String::from_utf8(zstd::stream::decode_all(bytes.as_slice()).unwrap()).unwrap();
+        assert!(decoded.contains("\"cwd\":\"E:/work/d-new\""));
+        assert!(decoded.contains("DSH 问题"));
+        let items = list_items(&env);
+        let dsh = find_item(&items, "dsh", "dsh-w");
+        assert_eq!(dsh["projectDir"], "E:/work/d-new");
+        let tr = transcript_with_env(&env, "dsh", "dsh-w", None, None).unwrap();
+        assert_eq!(transcript_texts(&tr), vec!["DSH 问题".to_string()]);
+
+        // Grok Build：summary.json 的 info.cwd
+        let gdir = tmp.path.join(".grok/sessions/g-1");
+        write_file(
+            &gdir.join("summary.json"),
+            r#"{"info":{"id":"gk-1","cwd":"E:/work/gk-old"},"last_active_at":"2026-02-01T10:00:00Z"}"#,
+        );
+        write_file(&gdir.join("chat_history.jsonl"), "");
+        set_workspace_with_env(&env, "grokbuild", "gk-1", "E:/work/gk-new").unwrap();
+        let summary = read_json_file(&gdir.join("summary.json")).unwrap();
+        assert_eq!(summary["info"]["cwd"], "E:/work/gk-new");
+        assert_eq!(summary["info"]["id"], "gk-1");
+    }
+
+    #[test]
+    fn set_workspace_rejects_antigravity_and_missing_session() {
+        let tmp = TempHome::new("ws-err");
+        let env = AgentEnv::at(&tmp.path);
+        let err = set_workspace_with_env(&env, "agy", "any", "E:/work/x").unwrap_err();
+        assert!(err.contains("不保存工作目录"), "err={err}");
+        let err = set_workspace_with_env(&env, "codex", "missing", "E:/work/x").unwrap_err();
+        assert!(err.contains("未找到会话文件"), "err={err}");
+        let err = set_workspace_with_env(&env, "codex", "missing", "   ").unwrap_err();
+        assert!(err.contains("工作目录不能为空"), "err={err}");
+        assert!(set_workspace_with_env(&env, "nope", "x", "E:/work/x").is_err());
+    }
+
+    #[test]
+    fn set_workspace_prechecks_move_conflicts_before_writing() {
+        let tmp = TempHome::new("ws-conflict");
+        let env = AgentEnv::at(&tmp.path);
+
+        // Claude：目标桶已有同名主文件 → 报错且源会话文件 / 内容保持原样（不会先改写 cwd）
+        let src = claude_fixture(
+            &tmp.path,
+            "sess-c",
+            &[r#"{"type":"user","sessionId":"sess-c","cwd":"E:/work/old","timestamp":"2026-01-02T03:04:05Z","message":{"role":"user","content":"冲突测试"}}"#],
+        );
+        let before = fs::read_to_string(&src).unwrap();
+        let side = tmp.path.join(".claude/projects/E--proj/sess-c");
+        write_file(&side.join("keep.txt"), "side");
+        let dest_bucket = tmp.path.join(".claude/projects").join(project_slug("E:/work/new"));
+        write_file(&dest_bucket.join("sess-c.jsonl"), "occupied");
+
+        let err = set_workspace_with_env(&env, "claude-code", "sess-c", "E:/work/new").unwrap_err();
+        assert!(err.contains("已存在同名会话文件"), "err={err}");
+        assert_eq!(fs::read_to_string(&src).unwrap(), before);
+        assert!(side.join("keep.txt").is_file());
+
+        // 主文件不冲突但目标桶已有同名侧目录 → 同样在写入前报错，源文件与侧目录都不动
+        fs::remove_file(dest_bucket.join("sess-c.jsonl")).unwrap();
+        fs::create_dir_all(dest_bucket.join("sess-c")).unwrap();
+        let err = set_workspace_with_env(&env, "claude-code", "sess-c", "E:/work/new").unwrap_err();
+        assert!(err.contains("已存在同名会话侧目录"), "err={err}");
+        assert_eq!(fs::read_to_string(&src).unwrap(), before);
+        assert!(side.join("keep.txt").is_file());
+        assert!(!dest_bucket.join("sess-c.jsonl").exists());
+
+        // Gemini：目标桶已有同名会话文件 → 报错且不创建新桶 .project_root、不移动旧文件
+        let old_chats = tmp.path.join(".gemini/tmp/projhash/chats");
+        write_file(
+            &old_chats.join("session-g-1.json"),
+            r#"{"sessionId":"g-1","startTime":"2026-01-02T03:04:05Z","lastUpdated":"2026-01-02T03:05:00Z","messages":[{"type":"user","content":"Gemini 会话"}]}"#,
+        );
+        write_file(&tmp.path.join(".gemini/tmp/projhash/.project_root"), "E:/work/g-old\n");
+        let new_proj = tmp.path.join(".gemini/tmp").join(sha256_hex("E:/work/g-new"));
+        write_file(&new_proj.join("chats/session-g-1.json"), "occupied");
+
+        let err = set_workspace_with_env(&env, "gemini-cli", "g-1", "E:/work/g-new").unwrap_err();
+        assert!(err.contains("已存在同名会话文件"), "err={err}");
+        assert!(old_chats.join("session-g-1.json").is_file());
+        assert_eq!(
+            fs::read_to_string(tmp.path.join(".gemini/tmp/projhash/.project_root")).unwrap().trim(),
+            "E:/work/g-old"
+        );
+        assert!(!new_proj.join(".project_root").exists());
+
+        // 清掉冲突后可以正常改写并搬移
+        fs::remove_file(new_proj.join("chats/session-g-1.json")).unwrap();
+        set_workspace_with_env(&env, "gemini-cli", "g-1", "E:/work/g-new").unwrap();
+        assert!(new_proj.join("chats/session-g-1.json").is_file());
+        assert!(new_proj.join(".project_root").is_file());
+    }
+
+    #[test]
+    fn set_workspace_fails_when_no_underlying_field_or_row_updated() {
+        let tmp = TempHome::new("ws-noop");
+        let scanned = |tool: &'static str, sid: &str, path: PathBuf, moves: Vec<PathBuf>| Scanned {
+            tool,
+            sid: sid.to_string(),
+            raw_title: String::new(),
+            project_dir: None,
+            created_at: 0,
+            last_active_at: 0,
+            resume_command: None,
+            read_path: path,
+            move_paths: moves,
+        };
+
+        // SQLite：列不存在 / 行不存在时必须报错，不能静默返回成功
+        let m_db = tmp.path.join("mcode.db");
+        let conn = sqlite_fixture(
+            &m_db,
+            "CREATE TABLE local_runtime_sessions (session_id TEXT, title TEXT);",
+        );
+        drop(conn);
+        let err = apply_mcode_workspace(&scanned("mcode", "m-1", m_db, vec![]), "E:/work/x")
+            .unwrap_err();
+        assert!(err.contains("local_runtime_sessions.workspace_dir"), "err={err}");
+
+        let z_db = tmp.path.join("zcode.db");
+        let conn = sqlite_fixture(
+            &z_db,
+            "CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT);",
+        );
+        drop(conn);
+        let err = apply_zcode_workspace(&scanned("zcode", "missing-row", z_db, vec![]), "E:/work/x")
+            .unwrap_err();
+        assert!(err.contains("session.directory"), "err={err}");
+
+        let h_db = tmp.path.join("hermes.db");
+        let conn = sqlite_fixture(&h_db, "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT);");
+        drop(conn);
+        let err = apply_hermes_workspace(&scanned("hermes", "h-1", h_db, vec![]), "E:/work/x")
+            .unwrap_err();
+        assert!(err.contains("sessions.cwd"), "err={err}");
+
+        let o_db = tmp.path.join("opencode.db");
+        let conn = sqlite_fixture(
+            &o_db,
+            "CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT);",
+        );
+        drop(conn);
+        let err = apply_opencode_workspace(&scanned("opencode", "o-1", o_db, vec![]), "E:/work/x")
+            .unwrap_err();
+        assert!(err.contains("session.directory"), "err={err}");
+
+        let c_db = tmp.path.join("openclaw.sqlite");
+        let conn = sqlite_fixture(
+            &c_db,
+            "CREATE TABLE transcript_events (session_id TEXT, event_json TEXT, event_zstd BLOB);",
+        );
+        drop(conn);
+        let err = apply_openclaw_workspace(&scanned("openclaw", "c-1", c_db, vec![]), "E:/work/x")
+            .unwrap_err();
+        assert!(err.contains("OpenClaw"), "err={err}");
+
+        // 文件型：缺少可改字段 / 关键文件时同样报错
+        let pi_file = tmp.path.join("pi.jsonl");
+        write_file(&pi_file, r#"{"type":"session","id":"p-1"}"#);
+        let err = apply_pi_workspace(&scanned("pi", "p-1", pi_file, vec![]), "E:/work/x")
+            .unwrap_err();
+        assert!(err.contains("Pi"), "err={err}");
+
+        let dsh_dir = tmp.path.join("dsh-session");
+        write_file(
+            &dsh_dir.join("session.v1.jsonl"),
+            "{\"type\":\"session\",\"id\":\"d-1\"}\n",
+        );
+        let err = apply_dsh_workspace(
+            &scanned("dsh", "d-1", dsh_dir.join("session.v1.jsonl"), vec![dsh_dir.clone()]),
+            "E:/work/x",
+        )
+        .unwrap_err();
+        assert!(err.contains("DSH"), "err={err}");
+
+        let grok_file = tmp.path.join("grok/sessions/gk-1/chat_history.jsonl");
+        write_file(&grok_file, "");
+        let err = apply_grok_workspace(&scanned("grokbuild", "gk-1", grok_file, vec![]), "E:/work/x")
+            .unwrap_err();
+        assert!(err.contains("summary.json"), "err={err}");
     }
 
     #[test]
@@ -5748,6 +7542,368 @@ CREATE TABLE part (message_id TEXT, session_id TEXT, sequence INTEGER, data TEXT
         assert_eq!(payload["sessions"].as_array().unwrap().len(), 2);
         let tr = transcript_with_env(&env, "zcode", "zc-1", None, None).unwrap();
         assert_eq!(tr["found"], false);
+    }
+
+    // -----------------------------------------------------------------------
+    // 重命名写回（原生字段 vs 本地覆盖层）
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn set_title_native_writeback_jsonl_tools_and_overlay_fallback() {
+        let tmp = TempHome::new("title-jsonl");
+        let env = AgentEnv::at(&tmp.path);
+
+        // 能力契约：3 个无标题字段的工具走覆盖层，其余 13 个原生写回
+        for tool in ["claude-code", "qoder-cli", "codex", "copilot-cli", "opencode", "openclaw", "hermes", "pi", "omp", "mcode", "kimi", "grokbuild", "zcode"] {
+            assert_eq!(title_write_mode(tool), "native", "{tool}");
+        }
+        for tool in ["gemini-cli", "dsh", "agy"] {
+            assert_eq!(title_write_mode(tool), "overlay", "{tool}");
+        }
+
+        // Claude Code：追加 custom-title 记录写回，清除时移除记录；旧的本地覆盖层被清掉
+        let claude = claude_fixture(
+            &tmp.path,
+            "claude-t",
+            &[r#"{"type":"user","sessionId":"claude-t","cwd":"E:/work/claude","timestamp":"2026-01-02T03:04:05Z","message":{"role":"user","content":"Claude 首条提问"}}"#],
+        );
+        update_with_env(&env, "claude-code", "claude-t", &json!({ "title": "旧本地覆盖" })).unwrap();
+        assert_eq!(find_item(&list_items(&env), "claude-code", "claude-t")["title"], "旧本地覆盖");
+        let r = set_title_with_env(&env, "claude-code", "claude-t", "Claude 原生标题").unwrap();
+        assert_eq!(r["native"], true);
+        assert!(r["backup"].as_str().is_some_and(|p| Path::new(p).is_dir()));
+        assert!(fs::read_to_string(&claude).unwrap().contains("custom-title"));
+        assert_eq!(find_item(&list_items(&env), "claude-code", "claude-t")["title"], "Claude 原生标题");
+        // 原生写回成功后本地覆盖层被清空
+        assert!(load_state(&env.state_path).sessions.get("claude-code|claude-t").is_none());
+        let r = set_title_with_env(&env, "claude-code", "claude-t", "").unwrap();
+        assert_eq!(r["native"], true);
+        assert!(!fs::read_to_string(&claude).unwrap().contains("custom-title"));
+        assert_eq!(find_item(&list_items(&env), "claude-code", "claude-t")["title"], "Claude 首条提问");
+        // 再清一次：没有可删记录也不报错
+        let r = set_title_with_env(&env, "claude-code", "claude-t", "  ").unwrap();
+        assert_eq!(r["native"], true);
+
+        // Pi：追加 session_info 记录写回，清除后回退首条提问
+        let pi_file = tmp.path.join(".pi/agent/sessions/p/pi-t.jsonl");
+        write_file(
+            &pi_file,
+            &[
+                r#"{"type":"session","id":"pi-t","cwd":"E:/work/pi","timestamp":"2026-02-01T10:00:00Z","version":2}"#,
+                r#"{"type":"message","id":"m1","parentId":null,"timestamp":"2026-02-01T10:00:01Z","message":{"role":"user","content":"Pi 首条提问"}}"#,
+            ]
+            .join("\n"),
+        );
+        let r = set_title_with_env(&env, "pi", "pi-t", "Pi 原生标题").unwrap();
+        assert_eq!(r["native"], true);
+        assert!(fs::read_to_string(&pi_file).unwrap().contains("\"session_info\""));
+        assert_eq!(find_item(&list_items(&env), "pi", "pi-t")["title"], "Pi 原生标题");
+        set_title_with_env(&env, "pi", "pi-t", "").unwrap();
+        assert!(!fs::read_to_string(&pi_file).unwrap().contains("session_info"));
+        assert_eq!(find_item(&list_items(&env), "pi", "pi-t")["title"], "Pi 首条提问");
+
+        // Codex：更新 session_index.jsonl 的 thread_name（没有记录时追加）
+        let sid = "019cc369-bd7c-7891-b371-7b20b4fe0b19";
+        let rollout = tmp
+            .path
+            .join(".codex/sessions/2026/01/02")
+            .join(format!("rollout-2026-01-02T03-04-05-{sid}.jsonl"));
+        write_file(
+            &rollout,
+            &[
+                format!(r#"{{"timestamp":"2026-01-02T03:04:05Z","type":"session_meta","payload":{{"id":"{sid}","cwd":"E:/work/codex","source":"cli"}}}}"#).as_str(),
+                r#"{"timestamp":"2026-01-02T03:04:07Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Codex 首条提问"}]}}"#,
+            ]
+            .join("\n"),
+        );
+        let index = tmp.path.join(".codex/session_index.jsonl");
+        write_file(&index, &format!("{{\"id\":\"{sid}\",\"thread_name\":\"旧线程名\"}}\n"));
+        let r = set_title_with_env(&env, "codex", sid, "Codex 原生标题").unwrap();
+        assert_eq!(r["native"], true);
+        assert!(fs::read_to_string(&index).unwrap().contains("\"thread_name\":\"Codex 原生标题\""));
+        assert_eq!(find_item(&list_items(&env), "codex", sid)["title"], "Codex 原生标题");
+        // 备份包含 session_index.jsonl 与 rollout 两个文件（外加 manifest.json）
+        let backup = PathBuf::from(r["backup"].as_str().unwrap());
+        let backup_names: Vec<String> = fs::read_dir(&backup)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(backup_names.iter().any(|n| n == "session_index.jsonl"), "{backup_names:?}");
+        assert!(backup_names.iter().any(|n| n == "manifest.json"), "{backup_names:?}");
+        assert_eq!(backup_names.len(), 3);
+        set_title_with_env(&env, "codex", sid, "").unwrap();
+        assert!(!fs::read_to_string(&index).unwrap().contains("thread_name"));
+        assert_eq!(find_item(&list_items(&env), "codex", sid)["title"], "Codex 首条提问");
+        let sid2 = "019cc369-bd7c-7891-b371-7b20b4fe0b20";
+        let rollout2 = tmp
+            .path
+            .join(".codex/sessions/2026/01/02")
+            .join(format!("rollout-2026-01-02T03-04-05-{sid2}.jsonl"));
+        write_file(
+            &rollout2,
+            &format!(r#"{{"timestamp":"2026-01-02T03:04:05Z","type":"session_meta","payload":{{"id":"{sid2}","cwd":"E:/work/codex2","source":"cli"}}}}"#),
+        );
+        set_title_with_env(&env, "codex", sid2, "Codex 追加标题").unwrap();
+        assert!(fs::read_to_string(&index).unwrap().contains("\"id\":\"019cc369-bd7c-7891-b371-7b20b4fe0b20\",\"thread_name\":\"Codex 追加标题\""));
+        assert_eq!(find_item(&list_items(&env), "codex", sid2)["title"], "Codex 追加标题");
+
+        // Copilot CLI：workspace.yaml 的 name 字段
+        let cp_sid = "0cb916db-0000-4000-8000-000000000010";
+        let cdir = tmp.path.join(".copilot/session-state").join(cp_sid);
+        let ws = cdir.join("workspace.yaml");
+        write_file(&ws, &format!("id: {cp_sid}\ncwd: E:/work/cp\nname: 旧名称\n"));
+        write_file(
+            &cdir.join("events.jsonl"),
+            &[
+                format!(r#"{{"type":"session.start","data":{{"sessionId":"{cp_sid}","context":{{"cwd":"E:/work/cp"}}}}}}"#).as_str(),
+                r#"{"type":"user.message","timestamp":"2026-01-02T03:04:06Z","data":{"content":"Copilot 首条提问"}}"#,
+            ]
+            .join("\n"),
+        );
+        let r = set_title_with_env(&env, "copilot-cli", cp_sid, "Copilot 原生标题").unwrap();
+        assert_eq!(r["native"], true);
+        assert!(fs::read_to_string(&ws).unwrap().contains("name: Copilot 原生标题"));
+        assert!(!fs::read_to_string(&ws).unwrap().contains("旧名称"));
+        assert_eq!(find_item(&list_items(&env), "copilot-cli", cp_sid)["title"], "Copilot 原生标题");
+        set_title_with_env(&env, "copilot-cli", cp_sid, "").unwrap();
+        assert!(!fs::read_to_string(&ws).unwrap().contains("name:"));
+        assert_eq!(find_item(&list_items(&env), "copilot-cli", cp_sid)["title"], "Copilot 首条提问");
+
+        // Kimi：state.json 的 title
+        let kdir = tmp.path.join(".kimi-code/sessions/ws1/kimi-t");
+        write_file(
+            &kdir.join("state.json"),
+            r#"{"title":"Kimi 旧标题","cwd":"E:/work/kimi","createdAt":"2026-01-02T03:04:05Z","updatedAt":"2026-01-02T03:05:00Z"}"#,
+        );
+        write_file(&kdir.join("agents/main/wire.jsonl"), "{}\n");
+        let r = set_title_with_env(&env, "kimi", "kimi-t", "Kimi 原生标题").unwrap();
+        assert_eq!(r["native"], true);
+        let state: Value = serde_json::from_str(&fs::read_to_string(kdir.join("state.json")).unwrap()).unwrap();
+        assert_eq!(state["title"], "Kimi 原生标题");
+        assert_eq!(find_item(&list_items(&env), "kimi", "kimi-t")["title"], "Kimi 原生标题");
+        set_title_with_env(&env, "kimi", "kimi-t", "").unwrap();
+        let state: Value = serde_json::from_str(&fs::read_to_string(kdir.join("state.json")).unwrap()).unwrap();
+        assert!(state.get("title").is_none());
+        assert_eq!(find_item(&list_items(&env), "kimi", "kimi-t")["title"], "kimi");
+
+        // Grok Build：summary.json 的 generated_title
+        let gdir = tmp.path.join(".grok/sessions/g1");
+        write_file(
+            &gdir.join("summary.json"),
+            r#"{"info":{"id":"grok-t","cwd":"E:/work/grok"},"generated_title":"Grok 旧标题","created_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-02T03:05:00Z"}"#,
+        );
+        write_file(&gdir.join("chat_history.jsonl"), "{\"type\":\"user\",\"content\":\"Grok 提问\"}\n");
+        let r = set_title_with_env(&env, "grokbuild", "grok-t", "Grok 原生标题").unwrap();
+        assert_eq!(r["native"], true);
+        let summary: Value = serde_json::from_str(&fs::read_to_string(gdir.join("summary.json")).unwrap()).unwrap();
+        assert_eq!(summary["generated_title"], "Grok 原生标题");
+        assert_eq!(find_item(&list_items(&env), "grokbuild", "grok-t")["title"], "Grok 原生标题");
+        set_title_with_env(&env, "grokbuild", "grok-t", "").unwrap();
+        let summary: Value = serde_json::from_str(&fs::read_to_string(gdir.join("summary.json")).unwrap()).unwrap();
+        assert!(summary.get("generated_title").is_none());
+        assert_eq!(find_item(&list_items(&env), "grokbuild", "grok-t")["title"], "grok");
+
+        // Hermes 旧版 JSONL：改写 session 头记录的 title
+        let hj = tmp.path.join(".hermes/sessions/h-json.jsonl");
+        write_file(
+            &hj,
+            &[
+                r#"{"type":"session","id":"h-json","title":"Hermes 旧标题","cwd":"E:/work/hj","timestamp":"2026-01-02T03:04:05Z"}"#,
+                r#"{"type":"message","message":{"role":"user","content":"Hermes 提问"},"timestamp":"2026-01-02T03:04:06Z"}"#,
+            ]
+            .join("\n"),
+        );
+        let r = set_title_with_env(&env, "hermes", "h-json", "Hermes 原生标题").unwrap();
+        assert_eq!(r["native"], true);
+        assert!(fs::read_to_string(&hj).unwrap().contains("\"title\":\"Hermes 原生标题\""));
+        assert_eq!(find_item(&list_items(&env), "hermes", "h-json")["title"], "Hermes 原生标题");
+        set_title_with_env(&env, "hermes", "h-json", "").unwrap();
+        assert!(!fs::read_to_string(&hj).unwrap().contains("Hermes 旧标题"));
+        assert_eq!(find_item(&list_items(&env), "hermes", "h-json")["title"], "Hermes 提问");
+
+        // Gemini CLI：没有标题字段 → 本地覆盖层（native = false）
+        write_file(
+            &tmp.path.join(".gemini/tmp/projhash/chats/session-g-t.json"),
+            r#"{"sessionId":"g-t","startTime":"2026-01-02T03:04:05Z","lastUpdated":"2026-01-02T03:05:00Z","messages":[{"type":"user","content":"Gemini 首条提问"}]}"#,
+        );
+        write_file(&tmp.path.join(".gemini/tmp/projhash/.project_root"), "E:/work/gem\n");
+        let r = set_title_with_env(&env, "gemini-cli", "g-t", "Gemini 本地标题").unwrap();
+        assert_eq!(r["native"], false);
+        assert_eq!(r["customTitle"], "Gemini 本地标题");
+        assert_eq!(find_item(&list_items(&env), "gemini-cli", "g-t")["title"], "Gemini 本地标题");
+        let r = set_title_with_env(&env, "gemini-cli", "g-t", "").unwrap();
+        assert_eq!(r["native"], false);
+        assert!(r["customTitle"].is_null());
+        assert_eq!(find_item(&list_items(&env), "gemini-cli", "g-t")["title"], "Gemini 首条提问");
+
+        // OpenClaw 旧版 JSONL：没有标题字段 → 本地覆盖层
+        write_file(
+            &tmp.path.join(".openclaw/agents/a1/sessions/ow-legacy.jsonl"),
+            &[
+                r#"{"type":"session","id":"ow-legacy","cwd":"E:/work/ow","timestamp":"2026-01-02T03:04:05Z"}"#,
+                r#"{"type":"message","timestamp":"2026-01-02T03:04:06Z","message":{"role":"user","content":"OpenClaw 旧会话提问"}}"#,
+            ]
+            .join("\n"),
+        );
+        let r = set_title_with_env(&env, "openclaw", "ow-legacy", "OpenClaw 本地标题").unwrap();
+        assert_eq!(r["native"], false);
+        assert_eq!(find_item(&list_items(&env), "openclaw", "ow-legacy")["title"], "OpenClaw 本地标题");
+        set_title_with_env(&env, "openclaw", "ow-legacy", "").unwrap();
+        assert_eq!(find_item(&list_items(&env), "openclaw", "ow-legacy")["title"], "OpenClaw 旧会话提问");
+
+        // 未找到会话（被回收 / sid 不存在）时原生写回报错，不静默成功
+        let err = set_title_with_env(&env, "claude-code", "missing-sid", "x").unwrap_err();
+        assert!(err.contains("未找到会话文件"), "err={err}");
+    }
+
+    #[test]
+    fn set_title_native_writeback_sqlite_tools_and_missing_row_errors() {
+        let tmp = TempHome::new("title-sqlite");
+        let env = AgentEnv::at(&tmp.path);
+
+        // OpenCode SQLite：session.title
+        let oc_db = tmp.path.join(".local/share/opencode/opencode.db");
+        let conn = sqlite_fixture(
+            &oc_db,
+            "CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);\
+             INSERT INTO session VALUES ('oc-t','OpenCode 旧标题','E:/work/ocdir',1,2);",
+        );
+        drop(conn);
+        let r = set_title_with_env(&env, "opencode", "oc-t", "OpenCode 原生标题").unwrap();
+        assert_eq!(r["native"], true);
+        let conn = Connection::open(&oc_db).unwrap();
+        let title: String = conn.query_row("SELECT title FROM session WHERE id='oc-t'", [], |row| row.get(0)).unwrap();
+        drop(conn);
+        assert_eq!(title, "OpenCode 原生标题");
+        assert_eq!(find_item(&list_items(&env), "opencode", "oc-t")["title"], "OpenCode 原生标题");
+        set_title_with_env(&env, "opencode", "oc-t", "").unwrap();
+        let conn = Connection::open(&oc_db).unwrap();
+        let title: String = conn.query_row("SELECT title FROM session WHERE id='oc-t'", [], |row| row.get(0)).unwrap();
+        drop(conn);
+        assert_eq!(title, "");
+        assert_eq!(find_item(&list_items(&env), "opencode", "oc-t")["title"], "ocdir");
+
+        // OpenCode 旧版 JSON：title 字段
+        let oc_json = tmp.path.join(".local/share/opencode/storage/session/p1/oc-json.json");
+        write_file(
+            &oc_json,
+            r#"{"id":"oc-json","title":"旧 JSON 标题","directory":"E:/work/ocjson","time":{"created":1767323045000,"updated":1767323100000}}"#,
+        );
+        let r = set_title_with_env(&env, "opencode", "oc-json", "OpenCode JSON 标题").unwrap();
+        assert_eq!(r["native"], true);
+        let v: Value = serde_json::from_str(&fs::read_to_string(&oc_json).unwrap()).unwrap();
+        assert_eq!(v["title"], "OpenCode JSON 标题");
+        assert_eq!(find_item(&list_items(&env), "opencode", "oc-json")["title"], "OpenCode JSON 标题");
+        set_title_with_env(&env, "opencode", "oc-json", "").unwrap();
+        let v: Value = serde_json::from_str(&fs::read_to_string(&oc_json).unwrap()).unwrap();
+        assert!(v.get("title").is_none());
+        assert_eq!(find_item(&list_items(&env), "opencode", "oc-json")["title"], "ocjson");
+
+        // OpenClaw SQLite：session_nodes.label / session_windows.display_name
+        let ow_db = tmp.path.join(".openclaw/agents/a2/agent/openclaw-agent.sqlite");
+        let conn = sqlite_fixture(
+            &ow_db,
+            "CREATE TABLE session_windows (session_id TEXT, session_key TEXT, display_name TEXT, created_at INTEGER, updated_at INTEGER);\
+             CREATE TABLE session_nodes (session_key TEXT, current_session_id TEXT, label TEXT, display_name TEXT, last_activity_at INTEGER);\
+             CREATE TABLE transcript_events (session_id TEXT, seq INTEGER, event_json TEXT, event_zstd BLOB);\
+             INSERT INTO session_windows VALUES ('ow-db','k1',NULL,1767323045000,1767323100000);\
+             INSERT INTO session_nodes VALUES ('k1','ow-db','OpenClaw 旧标题',NULL,1767323100000);\
+             INSERT INTO transcript_events VALUES ('ow-db',1,'{\"type\":\"session\",\"cwd\":\"E:/work/owdb\"}',NULL);",
+        );
+        drop(conn);
+        let r = set_title_with_env(&env, "openclaw", "ow-db", "OpenClaw 原生标题").unwrap();
+        assert_eq!(r["native"], true);
+        let conn = Connection::open(&ow_db).unwrap();
+        let label: String = conn
+            .query_row("SELECT label FROM session_nodes WHERE current_session_id='ow-db'", [], |row| row.get(0))
+            .unwrap();
+        drop(conn);
+        assert_eq!(label, "OpenClaw 原生标题");
+        assert_eq!(find_item(&list_items(&env), "openclaw", "ow-db")["title"], "OpenClaw 原生标题");
+        set_title_with_env(&env, "openclaw", "ow-db", "").unwrap();
+        assert_eq!(find_item(&list_items(&env), "openclaw", "ow-db")["title"], "owdb");
+
+        // Hermes SQLite：sessions.title
+        let h_db = tmp.path.join(".hermes/state.db");
+        let conn = sqlite_fixture(
+            &h_db,
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, cwd TEXT, started_at REAL);\
+             INSERT INTO sessions (id,title,cwd,started_at) VALUES ('h-db','Hermes 旧标题','E:/work/hdb',1);",
+        );
+        drop(conn);
+        let r = set_title_with_env(&env, "hermes", "h-db", "Hermes 原生标题").unwrap();
+        assert_eq!(r["native"], true);
+        let conn = Connection::open(&h_db).unwrap();
+        let title: String = conn.query_row("SELECT title FROM sessions WHERE id='h-db'", [], |row| row.get(0)).unwrap();
+        drop(conn);
+        assert_eq!(title, "Hermes 原生标题");
+        assert_eq!(find_item(&list_items(&env), "hermes", "h-db")["title"], "Hermes 原生标题");
+        set_title_with_env(&env, "hermes", "h-db", "").unwrap();
+        assert_eq!(find_item(&list_items(&env), "hermes", "h-db")["title"], "hdb");
+
+        // MiniMax Code：local_runtime_sessions.title
+        let mc_db = tmp.path.join(".minimax/v2/sqlite/runtime-state.sqlite");
+        let conn = sqlite_fixture(
+            &mc_db,
+            "CREATE TABLE local_runtime_sessions (session_id TEXT, title TEXT, workspace_dir TEXT, created_at_ms INTEGER, updated_at_ms INTEGER, visibility TEXT, archived INTEGER, parent_session_id TEXT, session_kind TEXT);\
+             INSERT INTO local_runtime_sessions VALUES ('mc-t','MiniMax 旧标题','E:/work/mcdir',1,2,'visible',0,NULL,'interactive');",
+        );
+        drop(conn);
+        let r = set_title_with_env(&env, "mcode", "mc-t", "MiniMax 原生标题").unwrap();
+        assert_eq!(r["native"], true);
+        let conn = Connection::open(&mc_db).unwrap();
+        let title: String = conn
+            .query_row("SELECT title FROM local_runtime_sessions WHERE session_id='mc-t'", [], |row| row.get(0))
+            .unwrap();
+        drop(conn);
+        assert_eq!(title, "MiniMax 原生标题");
+        assert_eq!(find_item(&list_items(&env), "mcode", "mc-t")["title"], "MiniMax 原生标题");
+        set_title_with_env(&env, "mcode", "mc-t", "").unwrap();
+        assert_eq!(find_item(&list_items(&env), "mcode", "mc-t")["title"], "mcdir");
+
+        // ZCode：session.title
+        let z_db = tmp.path.join(".zcode/cli/db/db.sqlite");
+        let conn = sqlite_fixture(
+            &z_db,
+            "CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, time_deleted INTEGER, parent_id TEXT, task_type TEXT);\
+             INSERT INTO session VALUES ('zc-t','ZCode 旧标题','E:/work/zcdir',1,2,NULL,NULL,'interactive');",
+        );
+        drop(conn);
+        let r = set_title_with_env(&env, "zcode", "zc-t", "ZCode 原生标题").unwrap();
+        assert_eq!(r["native"], true);
+        let conn = Connection::open(&z_db).unwrap();
+        let title: String = conn.query_row("SELECT title FROM session WHERE id='zc-t'", [], |row| row.get(0)).unwrap();
+        drop(conn);
+        assert_eq!(title, "ZCode 原生标题");
+        assert_eq!(find_item(&list_items(&env), "zcode", "zc-t")["title"], "ZCode 原生标题");
+        set_title_with_env(&env, "zcode", "zc-t", "").unwrap();
+        assert_eq!(find_item(&list_items(&env), "zcode", "zc-t")["title"], "zcdir");
+
+        // 行不存在 / 表缺列：底层改写必须报错而不是静默成功
+        let scanned = |tool: &'static str, sid: &str, path: PathBuf| Scanned {
+            tool,
+            sid: sid.to_string(),
+            raw_title: String::new(),
+            project_dir: None,
+            created_at: 0,
+            last_active_at: 0,
+            resume_command: None,
+            read_path: path,
+            move_paths: Vec::new(),
+        };
+        let err = apply_mcode_title(&scanned("mcode", "missing", mc_db.clone()), Some("x")).unwrap_err();
+        assert!(err.contains("local_runtime_sessions.title"), "err={err}");
+        let err = apply_zcode_title(&scanned("zcode", "missing", z_db.clone()), Some("x")).unwrap_err();
+        assert!(err.contains("session.title"), "err={err}");
+        let err = apply_hermes_title(&scanned("hermes", "missing", h_db.clone()), Some("x")).unwrap_err();
+        assert!(err.contains("sessions.title"), "err={err}");
+        let err = apply_opencode_title(&scanned("opencode", "missing", oc_db.clone()), Some("x")).unwrap_err();
+        assert!(err.contains("session.title"), "err={err}");
+        let err = apply_openclaw_title(&scanned("openclaw", "missing", ow_db.clone()), Some("x")).unwrap_err();
+        assert!(err.contains("session_nodes.label"), "err={err}");
+        // 清除不存在的原生标题记录：不报错，保持默认标题
+        assert!(apply_zcode_title(&scanned("zcode", "missing", z_db), None).is_ok());
     }
 
 }

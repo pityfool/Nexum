@@ -2,10 +2,165 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [0.4.1] — 全平台会话去重 · 空间级联一致性修复
+
+### 新增（全平台会话管理去重）
+
+- WorkBuddy 会话管理的「去重」此前仅限 WorkBuddy；现在 3 个 CodeBuddy 工具平台与 16 个 AI Agent 工具的
+  会话管理页也在范围条右侧提供同一「去重」入口，共用抽取出的 `SessionDedupDialog` 弹窗
+  （只读预览 → 确认后把多余副本移入回收站，可恢复）。
+- 后端新增通用 `session_dedup.rs`：复用各平台既有 `transcript` 按游标翻页取全量 `(role, text)` 消息序列算
+  正文指纹，相同指纹即同一段对话的副本；缺正文时只在「标题 + 目录」完全一致的缺正文会话间保守归组；
+  每组保留最近活跃一份，其余调各平台既有 `delete(hard=false)` 软删并各自备份，不修改会话正文。
+  工具平台按所选账号限定范围，Agent 平台按当前工具限定范围；新增平台无需重写去重解析。
+- 新增 4 个 Tauri 命令：`tool_sessions_dedup_preview` / `tool_sessions_dedup_run` /
+  `agent_sessions_dedup_preview` / `agent_sessions_dedup_run`。
+- 回归基线：`cargo test --lib` 188 通过、`cargo check --all-targets` 通过、`npx tsc --noEmit` 通过、
+  `npx vitest run` 72 通过、`npm run build` 通过。
+
+### 修复（回收站显示误导与历史冗余空间无法清理）
+
+- **改名不会把空间放进回收站**：`update` 只写 `name` / `folders` / `pinned`，不改 `deleted_at`。界面里 3 条
+  「回收站」记录的 `deletedAt` 全是此前一次「合并重复空间」的时间，旧版合并会把冗余空间软删进回收站，
+  新版合并已改为直接移除冗余定义并备份。
+- **回收站空间不再显示活跃目录的会话数**：`render_view` 过去按空间 `folders` 聚合当前活跃会话数，
+  导致与活跃空间目录重叠的回收站条目也显示「5 条会话」，实际那 5 条属于活跃空间。现在回收站空间只显示
+  `cascaded_sessions` 条数。
+- **旧版合并遗留的冗余回收站条目可清理**：此前为防止误删活跃会话，`run_purge` 拒绝清理目录与活跃空间重叠的
+  回收站空间，导致这类历史条目既不能恢复也不能彻底删除。现在对「已在回收站 + 目录被活跃空间占用 +
+  `cascaded_sessions` 为空」的冗余定义仅移除定义、绝不触碰任何会话；带级联会话的仍拒绝以防误删。
+  前端确认弹窗与结果提示同步说明。
+- 回归基线：`cargo test --lib` 181 通过、`cargo check --all-targets` 通过、`npx tsc --noEmit` 通过、
+  `npx vitest run` 70 通过、`npm run build` 通过。
+
+### 复查修复（P0 → P1 → P2，空间级联 / 一致性）
+
+- **P0 agent 平台空间迁移必然失败**：`tool_spaces::scan_platform_sessions` 输出的 agent 会话 id 为
+  `tool|sid` 复合键，但 `migrate_session` 把整串传给只接受纯 sid 的 `agent_sessions::set_workspace`，
+  导致 16 个 AI Agent 工具「编辑空间目录 → 连带迁移会话」100% 报「未找到会话文件」。
+  新增 `agent_sid_of` 拆键并校验平台前缀，`set_workspace` 也兼容复合键作为防御；补真实分派链路单测。
+- **P1 空间目录迁移部分失败回滚**：`update_with_ops` 逐条迁移若部分失败，过去直接报错但已成功会话
+  已写回平台原始数据，空间仍指向旧目录 → 下一次读取自动登记出幽灵 / 重复空间。现在逐条回滚已成功项
+  到原目录，回滚失败也如实列出。
+- **P1 合并重复空间不再复活重复**：`merge_duplicates_in_store` 过去仅软删冗余空间并保留
+  `cascaded_sessions`，回收站点「恢复」即复活重叠目录；现在合并时直接移除冗余空间定义（合并前整文件
+  备份可回滚），`run_delete(restore=true)` 拒绝与活跃空间目录 / 名称重叠的恢复，
+  `run_purge` 拒绝彻底删除与活跃空间目录重叠的空间（避免回收站里的冗余空间误删活跃空间会话）；
+  前端确认文案同步。
+- **P1 软删空间有会话删不掉时保留空间**：`run_delete(restore=false)` 过去无论成败都置 `deleted_at`，
+  残留活跃会话变成「空间在回收站、会话无可见空间可归属」的隐形孤儿；现在仅在全部活跃归属会话都移入
+  回收站后才标记删除，前端 `remove` 有 `failed` 时抛错提示可重试。
+- **P2 前后端目录归一跨平台一致**：`norm_dir` 去掉 `#[cfg(windows)]`，无条件统一 `\`、去尾分隔符、
+  转小写，与前端 `folderKey` 跨平台同口径，避免 macOS / Linux 构建下判断撕裂。
+- **P2 编辑会话避免部分生效**：`ToolSessionsPage` / `AgentSessionsPage` 调整保存顺序，先做高风险的
+  工作目录迁移，成功后再写标题 / 置顶。
+- **P2 所属空间下拉去重**：`SessionOwnershipFields` 按 `folderKey` 去重同目录选项，与
+  `matchSpaceByWorkspace` 取第一个匹配空间同口径，消除重复空间下的死选项。
+- 文档同步：`docs/SPACE_CRUD.md`、`AGENTS.md`、前端确认与提示文案全部按上述语义更新。
+- 回归基线：`cargo test --lib` 179 通过、`cargo check --all-targets` 通过、`npx tsc --noEmit` 通过、
+  `npx vitest run` 70 通过、`npm run build` 通过。
+
+### 修复（编辑空间目录导致幽灵 / 重复空间，严重 bug）
+
+- **根因**：`tool_spaces::update` 过去只改 `Space.folders`、不动会话数据（沿用「编辑空间不改会话」旧约定），
+  导致改目录后旧目录仍残留归属会话；`adopt_orphan_spaces` 下次读取又将其自动登记成新空间，
+  加上并发 `tool_spaces_list` 竞态（同一毫秒各读一份旧 store 再写回），出现多条同名同目录的空间与
+  「发现 2 个重复的空间」告警，且空间下的会话没有跟着更新。
+- **空间目录变更连带迁移会话**：`tool_spaces::update_with_ops` 按 `norm_dir` 比较新旧目录集合，
+  把失去归属的活跃会话逐条调用 `tool_sessions::migrate_workspace` / `agent_sessions::set_workspace`
+  迁移到新目录（真正写回平台原始存储，改写前会话模块各自备份）；新目录为空且仍有归属会话、或任一会话
+  迁移失败时报错并保持空间定义原状；全部成功才保存空间目录并返回
+  `cascade: { action: "update", sessions }`，前端提示「N 条会话已同步迁移到新目录」。仅改名 / 置顶 /
+  大小写或分隔符变化不触发迁移。
+- **杜绝幽灵与并发重复登记**：`scan_platform_dirs` 只统计活跃会话所在目录（仅剩回收站会话的旧目录不复活），
+  目录展示路径按字典序固定以保证自动登记名称稳定；`tool-spaces.json` 全部读-改-写入口由 `STORE_LOCK`
+  串行执行；`merge_duplicates` 与前端 `countDuplicateSpaces` 改为按「同名或绑定同一目录」连通分组合并，
+  一键合并可清理已有的同名 / 同目录重复空间。
+- 单测：Rust 新增 `update_with_ops_*`（迁移、失败回滚、空目标拒绝、仅改名不迁移）与
+  `merge_duplicates_in_store_merges_same_dir_different_names` 共 4 项；前端新增同目录不同名重复检测与
+  底部说明用例。当前基线：后端 173 通过、前端 70 通过。
+
+### 优化（空间模型统一：所有平台与 WorkBuddy 同样可 CRUD）
+
+- **未归属任何空间的会话目录自动登记为真实空间**：`tool_spaces::build_view` 读取时经 `adopt_orphan_spaces`
+  把还没归属任何空间的会话目录（tool 平台 `workspace` / agent 平台 `projectDir`）自动写成 `tool-spaces.json`
+  里的空间（名称取目录名、只绑定该目录），与手动新建的空间同权：可编辑 / 置顶 / 删除 / 恢复 / 合并，列表每行都有
+  「编辑 / 删除」按钮，不再有只读的「自动」分组（`sourceKind` 恒为 `manual`、`totals.auto` 恒为 `0`）。
+  判定已登记包含回收站里的空间，避免软删空间后目录被重新登记；彻底删除空间硬删会话后不会再生成。
+- **「编辑会话 → 所属空间」与空间管理同源**：`toolSessionAdapter` / `agentSessionAdapter` 取全部活跃空间
+  （不再只取 `sourceKind === "manual"` 的手动空间），VS Code 插件等平台编辑会话时能直接看到并选中空间管理里
+  的空间；`workbuddySpaceRow` / `toolSpaceRow` 统一去掉只读「自动」徽章逻辑，空间行全部可编辑。
+- 前端单测同步：工具 / Agent 会话适配器活跃空间口径、空间排序（置顶 → 最近更新）、置顶切换调用
+  `tool_space_update`、`toolSpaceRow` 全部可编辑；后端新增 `adopt_orphan_spaces_*` 两项单测（幂等、已归属 /
+  回收站空间不重复登记、目录移出后重新登记）。
+
+### 优化（P1 → P2 → P3 优化落地）
+
+- **P1 工具平台账号页并入公共视图 + WorkBuddy 空间置顶对齐**：
+  - 新增 `toolAccountAdapter.ts`（`toolAccountList` / `isCurrentToolAccount` / `toolSwitchDisabledReason`）与
+    `ToolAccountsPanel.tsx`，CodeBuddy IDE / CLI / VS Code 插件账号页改用 `AccountsView`（与 WorkBuddy 账号页同一套布局），
+    删除独立 `ToolPlatformPanel.tsx`；`AccountRow` 新增 `switchDisabledReason`（加密凭据 / 未检测到客户端 / 未检测到
+    VS Code 数据目录时禁用切换并展示原因），`mappers.ts` 新增 `toolAccountRow`。
+  - WorkBuddy 空间编辑弹窗新增「置顶空间」开关（`space_update` patch 可选 `pinned`，不传保持原值，后端
+    `spaces::update` / `update_conn` 持久化 `spaces.pinned`）；`workbuddySpaceRow` 徽章统一为「置顶」（与工具平台空间一致）。
+- **P2 空间删除 / 恢复 / 彻底删除级联落库 + 工具会话搜索与过滤后端化**：
+  - WorkBuddy 空间软删时把受影响的会话 id 记入 `~/.nexum/space-cascade.json`；恢复空间按记录回填 `space_id`
+    （删空间前就已单独改派的会话不抢回）；彻底删除先备份整库，连带硬删归属会话（含已在回收站的）后再移除空间行。
+    `space_delete` / `space_restore` / `space_purge` 返回 `cascade` 及 `clearedSessions / restoredSessions / deletedSessions`，
+    `workbuddySpaceAdapter` 的提示与确认文案同步为「会话本身不会被删除；恢复空间时自动回到该空间」「彻底删除会连带其下
+    归属会话（含回收站）」。
+  - `tool_sessions::list_query`（查询词 + 分页 + 目录过滤）与 `agent_sessions::list_for_dirs`（空间目录过滤）下沉到后端；
+    搜索 / 分页结果保留全量口径 `accounts` 与 `countsByUid`（页签计数不受搜索词影响）。`ToolSpacesPage` 空间详情会话列表
+    直接按空间目录向后端过滤，`ToolSessionsPage` 增加 250ms 搜索防抖（对齐 WorkBuddy）。
+- **P3 会话标题原生写回（写回工具原始存储，而不是只改 Nexum 本地）**：
+  - 新增 `agent_sessions::set_title`（命令 `agent_session_set_title`）：13 个有原生标题字段的工具真正写回各自存储——
+    Claude Code / Qoder CLI 追加或清除 JSONL `custom-title` 记录、Codex 改写 `session_index.jsonl` 的 `thread_name`
+    （无记录时追加）、Copilot CLI 改 `workspace.yaml` 的 `name`、OpenCode / OpenClaw / Hermes / MiniMax Code / ZCode 改
+    SQLite `title` / 标签列（及 OpenCode / Hermes 旧版 JSON / JSONL）、Pi / Oh My Pi 追加 `session_info.name`、Kimi 改
+    `state.json.title`、Grok Build 改 `summary.json.generated_title`。改写前备份到 `~/.nexum/backups/agent-sessions/`
+    （Codex 额外备份 `session_index.jsonl`），返回 `{ native, customTitle, steps, backup }`；清空标题时移除 / 清空原生
+    标题字段恢复默认标题；写回成功后清除旧本地覆盖层。底层 SQLite 0 行 / 表缺列必须报错。
+  - 3 个无标题字段的工具（Gemini CLI / DeepSeek Harness / Antigravity）与旧版 OpenClaw JSONL 退回
+    `~/.nexum/agent-sessions-state.json` 本地覆盖层（`native: false` + 原因说明）。
+  - 能力契约新增 `titleWrite: "native" | "overlay"`：后端 `providers.rs::platforms_payload`（由
+    `agent_sessions::title_write_mode` 派生），前端 `platformManifest.ts::agentTitleWriteMode`；`AgentSessionsPage`
+    按能力决定调 `agent_session_set_title` 还是本地 `agent_session_update`，并更新页内说明文案。
+  - 重复逻辑下沉：新增 `SessionOwnershipFields.tsx`（「所属空间」下拉；空间绑定多个工作目录时各目录合并为
+    「空间名 · 目录名」选项），工具平台会话页与 AI 工具会话页共用（`agy` 提示通过 props 注入）。
+  - 编辑会话弹窗对齐 WorkBuddy：工具平台与 AI 工具的「编辑会话」只保留 会话标题 / 所属空间 / 置顶会话，
+    移除工作目录路径输入、选择目录按钮、路径探测 / 迁移校验复选框与长说明，保存时按所属空间对应的目录
+    静默调用迁移 / 改目录写回。
+- **测试与回归**：新增 `set_title_native_writeback_jsonl_tools_and_overlay_fallback`（8 类原生/覆盖层写回与清除返默认）、
+  `set_title_native_writeback_sqlite_tools_and_missing_row_errors`（SQLite 写回 / 0 行报错）、
+  `agent_tools_declare_title_write_mode`；前端新增工具账号适配器、`toolAccountRow`、WorkBuddy 空间级联提示与确认文案、
+  工具会话搜索透传 / 全量计数、`agentTitleWriteMode` 用例。当轮基线：后端单测 167 通过、前端 69 通过（随后空间模型统一后后端 169 通过）；
+  `npx tsc --noEmit`、`cargo check --all-targets`、`npm run build` 通过。
 
 ### 重构
 
+- **平台接入审计修复（P0 → P2）**：
+  - **文档同步（P0）**：重写 `docs/PLATFORMS.md`（21 个平台条目 / 20 个会话来源现状、前端复用层 + 后端模块分层、
+    平台注册表字段、能力矩阵、图标回退策略、五步接入流程、全部平台数据位置表）；修正 `README.md` 支持状态表里
+    「AI 工具账号切换与配置管理仍规划中」的矛盾表述，改为真实规划项（Cursor 接入 / 跨平台记录迁移 / 结构化阅读等）。
+  - **能力矩阵如实（P1）**：`providers.rs` 为 19 个工具 / agent 平台补齐「空间管理（工作目录归属 / 级联会话）」，
+    为 15 个 AI 工具补「修改工作目录（改写原始会话存储）」，Antigravity 标为不支持；OpenClaw / Hermes /
+    DeepSeek Harness / ZCode 实无恢复命令，把「复制恢复命令」由 `true` 改为 `false`；新增能力矩阵一致性单测。
+  - **虚拟回收站文案对齐（P1）**：新增 `agentSessionAdapter.ts::agentTrashMode`（`file` / `virtual` / `mixed`），
+    OpenCode / OpenClaw / Hermes 为混合、MiniMax Code / ZCode 为纯虚拟回收站；删除 / 彻底删除确认弹窗、成功提示与
+    `AgentSessionsPage` 底部说明不再把 SQLite 虚拟回收站写成「移动文件到 `~/.nexum/trash/`」。
+  - **Antigravity 空间页禁用（P1）**：`ToolSpacesPage` 对 `agy` 用 `blockedNotice` 说明会话不保存工作目录、空间管理不可用，
+    并隐藏「新建空间」按钮，避免空转。
+  - **写回失败不再静默成功（P1）**：SQLite 工具（OpenCode / OpenClaw / Hermes / MiniMax Code / ZCode）在列缺失或
+    0 行命中、文件型工具在 0 条字段命中 / 缺关键文件时一律返回明确错误；`OpenCode` 旧版 JSON 缺 `directory`、
+    缺 `summary.json`、缺 `transcript_events` 表同样报错。
+  - **改目录搬移先预检再落盘（P2）**：Claude Code / Qoder CLI 在改写 JSONL 前预检目标桶主文件与同名侧目录冲突；
+    Gemini CLI 在创建新桶 / 写 `.project_root` 前预检目标聊天文件冲突；搬移中途失败会回滚已搬文件。
+  - **补齐测试（P2）**：新增 `tool_sessions::tests::codebuddy_ide_segment_list_update_delete_restore_and_migrate`
+    （CodeBuddyIDE 目录段 list / 正文 / 编辑 / 软删恢复 / 迁移）、`set_workspace_prechecks_move_conflicts_before_writing`、
+    `set_workspace_fails_when_no_underlying_field_or_row_updated`、`capability_matrix_matches_space_workspace_and_resume_reality`；
+    前端补虚拟 / 混合 / 文件型回收站文案与 monogram 回退用例。当轮后端单测 163、前端 62。
+  - 其它：更新 `platformManifest.ts` 注释、`PlatformSoon.tsx` 能力说明、`docs/SPACE_CRUD.md` 4.1 写回口径、
+    `docs/cc-switch-adaptation.md` 会话来源 / 恢复命令 / 空间管理状态。
 - **前端页面复用层（视图 + 平台适配器）**：账号 / 会话 / 空间三类管理页从「每个平台各写一套 JSX」收敛为
   「公共视图 + 平台适配器」，行为与后端接口保持不变：
   - 公共视图：`src/components/SessionsView.tsx`（工具平台 / AI 工具应用 / WorkBuddy 会话页共用）、
@@ -17,12 +172,45 @@
     （`useFeedback` / `useSelection`）、`ConfirmDialog.tsx`、`SessionEditDialog.tsx`，以及 `ui.tsx` 中的
     `TabButtons` / `BadgeList` / `smallSelect`；各页面内重复的本地 helper 已移除。
   - 账号管理：`AccountsPanel.tsx` 与 `AgentAccountsPanel.tsx` 改用同一套账号卡布局、空态与提示区
-    （`ToolPlatformPanel.tsx` 保持独立，仅复用基础 UI 组件）。
+    （`ToolPlatformPanel.tsx` 因带工具状态检测保持独立面板，但头部与账号行布局已对齐 `AccountsView`）。
   - 细节修正：会话 / 空间视图在切换平台或首次加载失败时不再闪现上一平台数据或空白虚线框；
     `SessionsView` / `SpacesView` 的 `BadgeList` 支持状态圆点徽章。
-- **前端单元测试（Vitest）**：`npm test` 运行 `tests/` 下 4 个测试文件（55 项）：`format.ts`、
-  `platformManifest.ts`（`folderKey` / `toolSourceOf` / 平台清单）、`adapters/mappers.ts` 行映射与 `cascadeHint`、
-  账号与会话 / 空间适配器的筛选、排序、自动回退与确认文案；`vitest.config.ts` 同步 `@` 路径别名。
+- **前端单元测试（Vitest）**：`npm test` 运行 `tests/` 下 5 个测试文件（v0.4.1 共 72 项）：`format.ts`、
+  `platformManifest.ts`（`folderKey` / `toolSourceOf` / 平台清单 / monogram 回退）、`adapters/mappers.ts` 行映射与 `cascadeHint`、
+  `matchSpaceByWorkspace`、账号与会话 / 空间适配器的筛选、排序、自动回退、重复空间统计与确认文案、虚拟回收站文案；`vitest.config.ts` 同步 `@` 路径别名。
+- **AI 工具应用会话 CRUD 对齐（工作目录 = 所属空间）**：16 个 agent 工具平台的「编辑会话」弹窗新增
+  「所属空间 / 空间内工作目录 / 工作目录」字段（与工具平台同一套 `SessionEditDialog` 布局与归属匹配），
+  保存时通过新命令 `agent_session_set_workspace`（`agent_sessions::set_workspace`）**真正改写各工具原始会话存储里的
+  工作目录字段**，不再只是改 Nexum 本地状态：
+  - 逐工具写回口径：Claude Code / Qoder CLI 改 JSONL 的 `cwd` / `relocatedCwd`；Codex 改 rollout JSONL 顶层与 `payload.cwd`；
+    Gemini CLI 按 `sha256(新目录)` 建新项目桶并写 `.project_root`；Copilot CLI 改 `workspace.yaml` 的 `cwd:` 与
+    `events.jsonl`；Pi / Oh My Pi 改会话头 `cwd`；OpenCode / ZCode 改 SQLite `session.directory`；OpenClaw 改
+    `transcript_events` 里的会话事件（含 zstd 解压重压）；Hermes / MiniMax Code 改 SQLite 列；Kimi Code 改 `state.json`；
+    DeepSeek Harness 改 `session*.jsonl[.zstd]` 头部；Grok Build 改 `summary.json`。
+  - 按目录分桶存放的 Claude Code / Qoder CLI / Gemini CLI 会把会话文件（含同名侧目录）搬到新目录对应的位置，
+    目标桶已有同名文件时报错不覆盖；改写前统一备份到 `~/.nexum/backups/agent-sessions/<时间>-<tool>-<sid>/`，
+    返回 `steps` 与 `backup`；目录经斜杠 / 大小写 / 尾斜杠归一后相同则直接返回 `unchanged: true`（不备份不改写）。
+  - Antigravity（`agy`）的会话记录不保存工作目录，字段禁用并提示「无法修改所属空间」，标题与置顶仍可改。
+  - `agentSessionAdapter` 列表附带活跃手动空间（`meta.spaces`，读取失败降级为空）供归属匹配；
+    新增依赖 `sha2`（Gemini CLI 项目桶命名）与 4 个后端单测（`set_workspace*`），前端适配器补 2 个用例。
+- **「迁移」并入「编辑会话 · 所属空间」**：工具平台不再有单独的「迁移」行按钮与迁移表单弹窗——它本质就是修改会话的
+  所属空间 / 工作目录。通用 `SessionEditDialog` 增加 `savedMessage`，工具平台在其内提供「所属空间 / 空间内工作目录 /
+  工作目录」字段（`matchSpaceByWorkspace` 用 `folderKey` 归一匹配活跃手动空间，选空间即填入目录，保留空目录空间标注），
+  保存时按需调 `toolSessionUpdate` + `toolSessionMigrateWorkspace` 真正写平台数据，迁移结果只作为成功后的只读结果弹窗。
+- **三平台视觉与布局统一对齐 WorkBuddy**：
+  - 新增 `AccountScope.tsx::ScopeBarShell`，会话 / 空间页的头部下方统一为同一行范围条（左范围选择 → 刷新图标按钮 → 右主操作），
+    WorkBuddy `ScopeBar` 内部复用；`SessionsView` / `SpacesView` 去掉 `searchFlex` / `showRefresh` / `confirmWidth` /
+    `renderRowActionsBefore` / `iconVariant` / `emptyIcon` / `pinAction` / `headerRight` 等平台差异参数，标题区不再自带刷新按钮。
+  - 工具平台会话页改用公共 `SessionsView` 标准头部（标题 + 会话数 / 回收站徽章 + 描述 + 范围条），Agent 平台会话页移除行内
+    「复制命令」（查看器内仍保留），统一标题 / 搜索占位 / 清空按钮 / 空态文案。
+  - 空间页：工具平台 `headerBadges` 改为「N 个空间 / 回收站 / N 个重复」，新增与后端 `merge_duplicates` 同口径的
+    `countDuplicateSpaces` 与 `duplicateNotice`（一键合并）、`duplicates`、`emptyActionLabel`；行内「置顶」移入「编辑空间」
+    弹窗的「置顶空间」开关（随 `toolSpaceUpdate` 提交），行操作统一为「编辑 / 删除」；空态补「新建空间」按钮；空间图标统一为
+    WorkBuddy 的描边方块样式；WorkBuddy 空间适配器补上搜索（`query`）与 `tabCounts`，三平台空间页都有搜索框与页签计数。
+  - 账号页：`ToolPlatformPanel` 合并为单张卡片，头部对齐 `AccountsView`（「我的账号 + N 个 + · 凭据仅保存在本机」+ 主/次操作），
+    账号行高亮沿用与 `AccountsView` 一致的当前账号描边 / 底色。
+  - `ToolPlatformPanel` 仍保留独立的工具状态区（CodeBuddy IDE / CLI / VS Code 插件的安装、登录与数据目录检测）；WorkBuddy 空间
+    `space_update` 后端无 `pinned` 参数，故其编辑弹窗暂不含置顶开关（工具平台空间自带 `pinned` 字段）。
 
 ### 构建与发布
 
@@ -124,9 +312,9 @@
     可稍后重试。
   - **合并重复空间**：冗余空间目录下独有的会话随目录并入自动归入保留空间，提示里新增 `movedSessions` 条数。
   - **批量失败逐条重试**：级联删除 / 恢复批量调用出错时逐条重试，隔离坏会话避免拖累整批。
-  - 新建 / 编辑空间（改名、加删目录、置顶）仍不改会话数据，归属按目录实时变化。
+  - 新建空间不碰会话数据；**编辑空间目录则连带把失去归属的活跃会话迁移到新目录**（详见上文「编辑空间目录导致幽灵 / 重复空间」修复），仅改名 / 置顶不触发迁移。
   - 页面确认弹窗与底部说明按新语义重写：删除 / 恢复 / 彻底删除空间会真正改写工作区对应平台的会话原始数据。
-  - 后端 `tool_spaces.rs` 新增 8 个内存桩单元测试（不碰真实平台数据），`cargo test --lib` 共 155 项通过。
+  - 后端 `tool_spaces.rs` 新增内存桩单元测试（不碰真实平台数据），v0.4.1 最终 `cargo test --lib` 共 188 项通过。
 
 ## [0.4.0] — 会话 / 空间 / 任务管理 · 重复空间合并
 

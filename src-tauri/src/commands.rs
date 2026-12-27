@@ -327,8 +327,9 @@ pub fn space_update(
     space_id: String,
     name: Option<String>,
     folders: Option<Vec<String>>,
+    pinned: Option<bool>,
 ) -> Result<Value, String> {
-    spaces::update(&variant, &space_id, name, folders)
+    spaces::update(&variant, &space_id, name, folders, pinned)
 }
 
 /// 软删除空间（`restore = false`，会话变为未分组）或恢复已删除空间（`restore = true`）。
@@ -467,8 +468,23 @@ pub async fn vscode_ext_switch(uid: String, restart: Option<bool>) -> Result<Val
 
 /// 列出某个工具平台的本地会话（只读，按最近消息时间倒序）。
 #[tauri::command]
-pub async fn tool_sessions_list(source: String) -> Result<Value, String> {
-    run_blocking(move || crate::tool_sessions::list(&source)).await
+pub async fn tool_sessions_list(
+    source: String,
+    query: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+    dirs: Option<Vec<String>>,
+) -> Result<Value, String> {
+    run_blocking(move || {
+        crate::tool_sessions::list_query(
+            &source,
+            query.as_deref(),
+            limit.map(|n| n as usize),
+            offset.map(|n| n as usize),
+            dirs.as_deref(),
+        )
+    })
+    .await
 }
 
 /// 只读查看某个工具平台会话的对话内容（默认最新一页，`before` 向前翻页）。
@@ -505,6 +521,21 @@ pub async fn tool_sessions_restore(source: String, ids: Vec<String>) -> Result<V
     run_blocking(move || crate::tool_sessions::restore(&source, &ids)).await
 }
 
+/// 工具平台会话去重预览（只读扫描正文指纹，不改写平台数据）。
+#[tauri::command]
+pub async fn tool_sessions_dedup_preview(
+    source: String,
+    uid: Option<String>,
+) -> Result<Value, String> {
+    run_blocking(move || crate::session_dedup::tool_preview(&source, uid.as_deref())).await
+}
+
+/// 工具平台会话去重执行：每组保留最新活跃一份，其余移入回收站（各平台软删前各自备份）。
+#[tauri::command]
+pub async fn tool_sessions_dedup_run(source: String, uid: Option<String>) -> Result<Value, String> {
+    run_blocking(move || crate::session_dedup::tool_run(&source, uid.as_deref())).await
+}
+
 /// 迁移会话的工作目录（真写平台原始数据：搬正文目录、改索引、改写数据库工作区列）。
 #[tauri::command]
 pub async fn tool_session_migrate_workspace(
@@ -527,8 +558,8 @@ pub fn tool_session_probe_workspace(path: String) -> Value {
 
 /// 列出某个应用（AI 工具）的会话（正常 + 回收站）；`tool` 为空时列出全部工具。
 #[tauri::command]
-pub async fn agent_sessions_list(tool: Option<String>) -> Result<Value, String> {
-    run_blocking(move || crate::agent_sessions::list_for(tool.as_deref())).await
+pub async fn agent_sessions_list(tool: Option<String>, dirs: Option<Vec<String>>) -> Result<Value, String> {
+    run_blocking(move || crate::agent_sessions::list_for_dirs(tool.as_deref(), dirs.as_deref())).await
 }
 
 /// 读取某条会话的正文（游标分页：默认最新一页，`before` 向前翻页）。
@@ -548,6 +579,22 @@ pub async fn agent_session_update(tool: String, sid: String, patch: Value) -> Re
     run_blocking(move || crate::agent_sessions::update(&tool, &sid, &patch)).await
 }
 
+/// 修改会话标题：有原生标题字段的工具写回其原始会话存储（先备份），其余落本地覆盖层。
+#[tauri::command]
+pub async fn agent_session_set_title(tool: String, sid: String, title: String) -> Result<Value, String> {
+    run_blocking(move || crate::agent_sessions::set_title(&tool, &sid, &title)).await
+}
+
+/// 修改会话的工作目录（= 所属空间）：真正改写该工具原始会话存储里的工作目录字段。
+#[tauri::command]
+pub async fn agent_session_set_workspace(
+    tool: String,
+    sid: String,
+    workspace: String,
+) -> Result<Value, String> {
+    run_blocking(move || crate::agent_sessions::set_workspace(&tool, &sid, &workspace)).await
+}
+
 /// 删除会话资产：软删移入回收站，或彻底删除（先备份）。
 #[tauri::command]
 pub async fn agent_sessions_delete(ids: Vec<String>, hard: Option<bool>) -> Result<Value, String> {
@@ -559,6 +606,18 @@ pub async fn agent_sessions_delete(ids: Vec<String>, hard: Option<bool>) -> Resu
 #[tauri::command]
 pub async fn agent_sessions_restore(ids: Vec<String>) -> Result<Value, String> {
     run_blocking(move || crate::agent_sessions::restore(&ids)).await
+}
+
+/// AI 工具会话去重预览（只读扫描正文指纹，不改写平台数据）。
+#[tauri::command]
+pub async fn agent_sessions_dedup_preview(tool: Option<String>) -> Result<Value, String> {
+    run_blocking(move || crate::session_dedup::agent_preview(tool.as_deref())).await
+}
+
+/// AI 工具会话去重执行：每组保留最新活跃一份，其余移入回收站（各平台软删前各自备份）。
+#[tauri::command]
+pub async fn agent_sessions_dedup_run(tool: Option<String>) -> Result<Value, String> {
+    run_blocking(move || crate::session_dedup::agent_run(tool.as_deref())).await
 }
 
 // ---------------------------------------------------------------------------

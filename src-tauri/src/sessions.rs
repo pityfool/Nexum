@@ -563,7 +563,8 @@ fn set_deleted_conn(conn: &Connection, ids: &[String], restore: bool, now: i64) 
 }
 
 /// 彻底删除（在已开启的事务里）：清掉依赖记录与会话行。
-fn purge_conn(conn: &Connection, ids: &[String]) -> Result<usize, String> {
+/// 空间级联彻底删除（`spaces::purge`）复用本函数，确保一致的清理口径。
+pub(crate) fn purge_conn(conn: &Connection, ids: &[String]) -> Result<usize, String> {
     let ids = clean_ids(ids);
     if ids.is_empty() {
         return Err("请先选择会话".to_string());

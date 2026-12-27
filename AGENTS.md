@@ -9,9 +9,9 @@ Nexum 是 Tauri v2 桌面应用（Rust 后端 `src-tauri/` + React/TS 前端 `sr
 `docs/cc-switch-adaptation.md`、`CHANGELOG.md`。
 
 ```bash
-cd src-tauri && cargo test --lib          # 后端单测（当前基线 ≥ 155 passed）
+cd src-tauri && cargo test --lib          # 后端单测（当前基线 ≥ 173 passed）
 cd src-tauri && cargo check --all-targets # 后端全目标编译告警检查
-npm test                                  # 前端单测（Vitest：tests/*.test.ts，当前基线 55 passed）
+npm test                                  # 前端单测（Vitest：tests/*.test.ts，当前基线 70 passed）
 npx tsc --noEmit                          # 前端类型检查
 npm run build                             # 前端构建
 ```
@@ -30,22 +30,51 @@ npm run build                             # 前端构建
 对工具 / AI Agent 平台的空间执行 CRUD，**默认作用于该空间下的全部归属会话**：
 
 - 归属判定：会话工作目录（tool 平台 `workspace` / agent 平台 `projectDir`）经 `norm_dir` 归一后与空间
-  `folders` 归一集合**精确匹配**；前端对应 `platformManifest.ts::folderKey`。
-- 软删空间 → 空间进回收站 + 目录下活跃会话移入各平台回收站，被连带移入的 id 记入 `Space::cascaded_sessions`。
-- 恢复空间 → 清空间 `deleted_at` + 只恢复 `cascaded_sessions` 中仍 deleted 的会话；恢复失败的留在清单里可重试；
+  `folders` 归一集合**精确匹配**；后端 `norm_dir` 与前端 `platformManifest.ts::folderKey` **跨平台完全一致**
+  （统一 `\`、去尾分隔符、转小写，不加 `#[cfg(windows)]` 条件），避免非 Windows 构建下前后端口径撕裂。
+- 会话 id 口径：tool 平台为 5 段复合键，agent 平台为 `tool|sid`。`delete` / `restore` / 会话列表用复合键，
+  而 `agent_sessions::set_workspace` 用纯 sid；`migrate_session` 必须 `split_once('|')` 并校验平台前缀
+  （`set_workspace` 也兼容复合键作为防御），否则 16 个 agent 平台编辑空间目录会 100% 迁移失败。
+- 软删空间 → 目录下活跃会话全部移入各平台回收站后才置 `deleted_at`，被连带移入的 id 记入
+  `Space::cascaded_sessions`；有活跃会话删不掉时**保留空间定义**便于重试，避免隐形孤儿会话。
+- 恢复空间 → 拒绝与活跃空间目录 / 名称重叠的恢复（防止合并后遗留项 / 重复空间复活），其余清空间
+  `deleted_at` + 只恢复 `cascaded_sessions` 中仍 deleted 的会话；恢复失败的留在清单里可重试；
   删空间前就已单独删除的会话不复活。
-- 彻底删除空间 → 先备份空间状态文件，再对目录下**全部**归属会话（活跃 + 回收站）硬删（各会话模块内部再各自备份），
-  全部干净才移除空间定义；有残留保留空间以便重试。
-- 合并重复空间 → 同名（忽略大小写）且目录重叠 / 均空的活跃空间合并，冗余目录并入保留空间、冗余空间软删，
-  会话不改数据（随目录自动归入），返回 `movedSessions`。
-- 新建 / 编辑空间（改名、加删目录、置顶）**不改会话数据**，归属随目录集合实时变化。
-- 返回口径：删除 / 恢复 / 彻底删除在列表视图上附 `cascade: { action, sessions, failed[], backup }`；
+- 彻底删除空间 → 先拒绝与活跃空间目录重叠的清理（避免回收站里的冗余空间误删活跃空间会话），再备份空间状态文件，
+  对目录下**全部**归属会话（活跃 + 回收站）硬删（各会话模块内部再各自备份），全部干净才移除空间定义；
+  有残留保留空间以便重试。例外：已在回收站、目录被活跃空间占用且 `cascaded_sessions` 为空的历史冗余定义，
+  **仅移除这条定义、不删任何会话**，保证旧版合并遗留的回收站条目仍可清理。
+- 回收站空间的 `sessionCount` / `folderViews[].sessions` 只显示 `cascaded_sessions` 条数，不得显示活跃目录的会话数
+  （那些会话属于重叠的活跃空间，否则界面会误以为彻底删除会删掉它们）；改名只改 `name`，绝不置 `deleted_at`。
+- 合并重复空间 → 同名（忽略大小写）或绑定同一归一目录的活跃空间按连通分组合并，冗余目录并入保留空间、
+  **冗余空间定义直接移除**（合并前整文件备份，可从备份回滚；不软删进回收站以免恢复时复活重复），
+  会话不改数据（随目录自动归入），返回 `movedSessions`。前端 `countDuplicateSpaces` 同口径。
+- **编辑空间目录 = 连带迁移空间下的归属会话**：`update_with_ops` 比较新旧 `folders` 的 `norm_dir` 集合，
+  把因移除旧目录而失去归属的活跃会话逐条写回新目录（目标取第一个新增目录，否则第一个目录；走
+  `tool_sessions::migrate_workspace` / `agent_sessions::set_workspace`，改写前会话模块各自备份）。
+  全部成功才保存空间定义；有失败或新目录为空且有归属会话时报错并保持空间原状，**部分失败时逐条回滚
+  已成功迁移的会话到原目录**（回滚也失败如实列出），返回
+  `cascade: { action: "update", sessions, failed[], backup }` 供前端提示「N 条会话已同步迁移到新目录」。
+  千万不要再写成「编辑空间只改 folders、不动会话」，否则旧目录残留会话会被 `adopt_orphan_spaces`
+  二次登记成幽灵 / 重复空间。仅改名 / 置顶 / 大小写或分隔符变化不触发迁移。
+- 空间模型与 WorkBuddy 对齐（**没有只读的「自动」分组**）：未归属任何活跃空间的会话目录在 `list` 时由
+  `adopt_orphan_spaces` 自动登记为真实空间（名称取目录名，落盘 `tool-spaces.json`），与手动空间完全同权
+  （编辑 / 置顶 / 删除 / 恢复），并进入「编辑会话 → 所属空间」下拉（适配器取全部活跃空间，不按 `sourceKind` 过滤）。
+  判断目录是否「已登记」时要包含**回收站里的空间**，避免删空间后同一目录被重新登记；
+  `scan_platform_dirs` 只统计**活跃会话**所在目录（仅剩回收站会话的旧目录不会复活成幽灵空间）。
+  所有 `tool-spaces.json` 读-改-写入口都在 `STORE_LOCK` 内串行执行，避免并发 `tool_spaces_list` 重复登记同目录空间。
+- 返回口径：删除 / 恢复 / 彻底删除 / 编辑在列表视图上附 `cascade: { action, sessions, failed[], backup }`；
   合并返回 `{ ok, mergedGroups, mergedSpaces, movedSessions, backup }`。
-- 级联实现统一在 `src-tauri/src/tool_spaces.rs`（`SessionOps` 抽象 + `run_delete` / `run_purge` 纯内存函数，
-  便于注入内存桩单测）；批量会话操作失败时逐条重试隔离坏会话。
-- 前端 `src/components/ToolSpacesPage.tsx` 必须展示 `cascade.sessions` / `cascade.failed` / `movedSessions`，
-  确认弹窗与底部说明不得再写「不会改动平台会话数据」。
+- 级联实现统一在 `src-tauri/src/tool_spaces.rs`（`SessionOps` 抽象 + `update_with_ops` / `run_delete` /
+  `run_purge` / `merge_duplicates_in_store` 纯内存函数，便于注入内存桩单测）；批量会话操作失败时逐条重试隔离坏会话。
+- 前端 `src/lib/adapters/toolSpaceAdapter.ts` + `src/components/ToolSpacesPage.tsx` 必须展示
+  `cascade.sessions` / `cascade.failed` / `movedSessions`，`remove` / `purge` 有 `failed` 时抛错提示
+  （空间定义被保留可重试），确认弹窗与底部说明不得再写「不会改动平台会话数据」。
 - 修改或新增空间级操作时**补单测**（`tool_spaces.rs::tests` 的 `FakeSessions` 内存桩，不碰真实平台数据）。
+- WorkBuddy（`spaces.rs`，数据库实体）同口径：空间 `pinned` 随 `space_update` patch 可选持久化（不传保持原值）；
+  软删空间把 `sessions.space_id` 置空并把受影响的会话 id 记入 `~/.nexum/space-cascade.json`，恢复空间时回填；
+  彻底删除先备份整库，连带硬删归属会话（含已在回收站的）后再删空间行；`delete / restore / purge` 返回都附 `cascade`
+  与 `clearedSessions / restoredSessions / deletedSessions`，前端 `workbuddySpaceAdapter` 据此生成提示。
 
 ## 平台适配分层
 
@@ -59,6 +88,12 @@ npm run build                             # 前端构建
 - 前端平台清单镜像：`src/lib/platformManifest.ts`（`isAgentToolPlatform`、`toolSourceOf`、`folderKey`），
   后端 `providers.rs` 增删平台时需同步。
 - 后端命令在 `src-tauri/src/commands.rs` 注册，前端封装在 `src/lib/api.ts`，返回类型要与后端 JSON 字段同步。
+- **能力矩阵必须如实**（`providers.rs::tests::capability_matrix_matches_space_workspace_and_resume_reality` 守护）：
+  19 个工具 / agent 平台声明「空间管理」；15 个 agent 工具声明「修改工作目录」，Antigravity 标 `false`；
+  只有扫描结果真有 `resumeCommand` 的工具才声明「复制恢复命令 = true」（OpenClaw / Hermes / DeepSeek Harness /
+  ZCode 没有可复制命令，标 `false`）。新增能力或修改实现时同步更新 `capabilities` 与测试。
+- **官方图标未收录时统一走双字母回退**：`brand.tsx::PLATFORM_LOGO` 没有素材时不伪造 logo，只填
+  `platformManifest.ts::monogram`（Pi / Oh My Pi / Kimi Code / Grok Build 即如此），`PlatformGlyph` 自动渲染缩写块。
 
 ## 前端页面复用层（视图 + 适配器）
 
@@ -69,11 +104,64 @@ npm run build                             # 前端构建
 - 平台适配器：`src/lib/adapters/*Adapter.ts` 封装各平台的数据映射、增删改查调用与全部提示 / 确认 / 空态文案；
   纯映射函数放 `src/lib/adapters/mappers.ts`，统一行模型见 `src/lib/adapters/types.ts`。
   新增平台时写一个新适配器并复用对应视图，不要在页面里重新拼一套列表。
-- 页面（`*Page.tsx` / `*Panel.tsx`）只保留平台特有的状态与插槽（如批量分配、去重弹窗、迁移弹窗、账号详情 / 切换弹窗），
+- 页面（`*Page.tsx` / `*Panel.tsx`）只保留平台特有的状态与插槽（如批量分配、账号详情 / 切换弹窗），
   通用操作句柄通过视图的 `helpers` / `feedback` 传入。
+- 工具平台（CodeBuddy IDE / CLI / VS Code 插件）账号页复用 `AccountsView`：`ToolAccountsPanel.tsx` +
+  `toolAccountAdapter.ts`（`isCurrentToolAccount` / `toolSwitchDisabledReason` / `toolAccountList`），
+  不再用独立的 `ToolPlatformPanel`；禁用切换原因通过 `AccountRow.switchDisabledReason` 注入，
+  状态卡与只读账号详情弹窗走 `renderAfter` / `renderExtra` 插槽。`mappers.ts::toolAccountRow` 负责行映射。
+- **视觉与布局以 WorkBuddy 页为唯一基准**：所有平台的会话 / 空间 / 账号页共用同一套头部（标题 + 统计徽章 + 描述 +
+  右侧主/次操作）、同一行范围条（`AccountScope.tsx::ScopeBarShell`：左范围选择 → 刷新图标按钮 → 右主操作）、
+  同一搜索 / 筛选 / 页签区与行内操作（会话 `置顶 / 编辑 / 删除`，空间 `编辑 / 删除`）。
+  不要给视图再加 `showRefresh` / `searchFlex` / `iconVariant` / `emptyIcon` / `pinAction` / `headerRight` /
+  `confirmWidth` / `renderRowActionsBefore` 这类平台差异参数，也不要让页面自己拼头部或范围条。
+- **「迁移」不是独立功能**：它就是「修改会话所属空间」。编辑会话弹窗的字段与 WorkBuddy 对齐（会话标题 / 所属空间 /
+  置顶会话），不放「工作目录」路径输入、选择按钮或迁移复选框。工具平台在通用 `SessionEditDialog` 里只选
+  所属空间（`SessionOwnershipFields.tsx`；空间绑定多个目录时各目录按「空间名 · 目录名」作为该空间下的独立选项），
+  保存时内部调 `toolSessionMigrateWorkspace` 真写平台数据，迁移结果只作为成功后的只读结果弹窗；不要再单独加
+  「迁移」按钮或迁移表单弹窗。
+- **编辑会话归属字段公共组件**：`SessionOwnershipFields.tsx`（仅「所属空间」下拉，多目录空间合并进同一选项列表），
+  工具平台 `ToolSessionsPage` 与 AI 工具 `AgentSessionsPage` 共用；`agy` 禁用提示等差异通过 props / children 注入，
+  不要在两处各拼一套，也不要再恢复工作目录输入框。
+- **CRUD 同样对齐（工作目录 = 所属空间）**：agent 平台（16 工具）会话在通用 `SessionEditDialog` 里同样只改
+  「所属空间」。重命名优先调 `agent_session_set_title`（`agent_sessions::set_title`）：
+  有原生标题字段的 13 个工具（Claude Code / Qoder CLI 的 JSONL `custom-title` 记录、Codex `session_index.jsonl`
+  的 `thread_name`、Copilot CLI `workspace.yaml` 的 `name`、OpenCode / OpenClaw / Hermes / MiniMax Code / ZCode 的
+  SQLite 列与旧版 JSON / JSONL、Pi / Oh My Pi 的 `session_info.name`、Kimi `state.json.title`、Grok Build
+  `summary.json.generated_title`）真正写回原始存储（先备份到 `~/.nexum/backups/agent-sessions/`，返回
+  `{ native, customTitle, steps, backup }`；`title` 留空清除原生标题、恢复默认标题）；没有标题字段的 3 个工具
+  （Gemini CLI / DeepSeek Harness / Antigravity）与旧版 OpenClaw JSONL 退回本地覆盖层（`native: false`，
+  `~/.nexum/agent-sessions-state.json`）。置顶仍只写本地 state（`agent_session_update`）。
+  能力契约 `titleWrite: "native" | "overlay"` 由 `agent_sessions::title_write_mode` 派生并输出在
+  `providers.rs::platforms_payload`，前端镜像 `platformManifest.ts::agentTitleWriteMode`；页面按它决定调用
+  `agent_session_set_title` 还是把 `title` 写进 `agent_session_update`。改工作目录调 `agent_session_set_workspace`
+  （`agent_sessions::set_workspace`）真正改写各工具原始存储里的工作目录字段（JSONL `cwd`、SQLite 列、`state.json`、
+  `workspace.yaml`、`summary.json` 等），改写前备份到 `~/.nexum/backups/agent-sessions/`，返回 `steps` / `backup`。
+  按目录分桶存放的工具（Claude Code / Qoder CLI 的 `projects/<slug>/`、Gemini CLI 的 `tmp/<sha256>/`）会把会话文件
+  一并搬到新桶，目标已存在同名文件则报错不覆盖。Antigravity（`agy`）会话不保存工作目录，字段禁用并提示。
+  适配器 meta 附带活跃空间 `spaces`（`agentSessionAdapter`，失败降级 `[]`）供 `matchSpaceByWorkspace` 归属匹配；
+  `SessionOwnershipFields` 按 `folderKey` 对选项去重（与 `matchSpaceByWorkspace` 同口径），避免重复空间产生死选项。
+  新增工具写回时在 `agent_sessions.rs::apply_workspace_change` 加分支并补单测（不碰真实用户目录）。
+  写回失败语义：SQLite 更新 0 行 / 列缺失、文件型 0 条字段命中或关键文件缺失都必须报错，不能静默成功；
+  按目录分桶的搬移（Claude / Qoder / Gemini）必须在改写和搬移前预检全部目标冲突，搬移失败回滚已搬文件。
+- **回收站文案按 `agentSessionAdapter.ts::agentTrashMode` 区分**：`file` 文件型（写「移动到 ~/.nexum/trash/」）、
+  `virtual` 纯 SQLite 虚拟回收站（MiniMax Code / ZCode：只在本地 state 标记，绝不写搬文件）、`mixed`
+  （OpenCode / OpenClaw / Hermes：SQLite 虚拟 + 旧版文件搬移）；确认弹窗、底部说明要与实际行为一致。
+- **Antigravity（`agy`）不保存工作目录**：会话编辑弹窗禁用所属空间 / 工作目录字段并提示；
+  `ToolSpacesPage` 以 `blockedNotice` 禁用空间管理并隐藏「新建空间」按钮，避免空转。
+- 工具平台空间置顶在 `SpaceEditDialog` 的开关里（随 `toolSpaceUpdate` 提交），不在列表行内单独放按钮；
+  重复空间统一用适配器给出的 `duplicateNotice` + `duplicates` 走「一键合并」，不在头部另加按钮。
+- **会话去重全平台统一**：三套会话管理页（`SessionsPage` / `ToolSessionsPage` / `AgentSessionsPage`）都在范围条右侧放
+  「去重」按钮，共用 `SessionDedupDialog` 弹窗（只读预览 → 确认后把多余副本移入回收站，可恢复）。
+  后端统一走 `session_dedup.rs`：复用各平台既有 `transcript` 按游标翻页取全量 `(role, text)` 消息序列算正文指纹，
+  相同指纹归为一组；缺正文的只在「标题（≥4 字符且非占位）+ 目录归一后完全一致」的缺正文会话之间保守归组，
+  绝不与有正文会话混并；每组保留最近活跃一份（平手按 id 稳定），其余交给既有 `tool_sessions::delete` /
+  `agent_sessions::delete`（`hard = false`）软删，执行前各平台自动备份、不修改正文。
+  工具平台按所选账号 `uid` 限定范围，Agent 平台按当前工具限定范围。新增平台无需重写解析 / 去重规则，
+  只要 `transcript` 与 `delete` 适配器接入即可。
 - 公共基础设施：`src/lib/format.ts`（`errText` / `formatTime` / `bytesText` / `shortPath` / `shortHash`）、
-  `src/lib/hooks.ts`（`useFeedback` / `useSelection`）、`ConfirmDialog.tsx`、`SessionEditDialog.tsx`，
-  `ui.tsx` 的 `TabButtons` / `BadgeList` / `smallSelect`；不要在各页面重复定义 `errText` / `folderKey` 等 helper。
+  `src/lib/hooks.ts`（`useFeedback` / `useSelection`）、`ConfirmDialog.tsx`、`SessionEditDialog.tsx`、
+  `SessionDedupDialog.tsx`，`ui.tsx` 的 `TabButtons` / `BadgeList` / `smallSelect`；不要在各页面重复定义 `errText` / `folderKey` 等 helper。
 - 前端单测用 Vitest（`npm test`），测试放 `tests/*.test.ts`，覆盖纯函数（`format.ts`、`platformManifest.ts`、
   `adapters/mappers.ts`）与适配器的筛选 / 排序 / 回退 / 确认文案；改动适配器逻辑时同步补测试。
 

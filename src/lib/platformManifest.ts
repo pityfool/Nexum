@@ -7,7 +7,7 @@
  *
  * 现在所有平台元数据都收敛到这里，其它模块只允许通过本文件导出的访问器取用：
  *   - `toolSourceOf(id)`            平台 id → 会话数据来源
- *   - `isAgentToolPlatform(id)`     是否属于 16 个 AI 工具（agent_sessions 引擎）
+ *   - `isAgentToolPlatform(id)`     是否属于 16 个 AI 工具（agent_sessions 引擎，账号 + 会话 + 空间管理）
  *   - `isToolPlatform(id)`          是否走 tool_sessions 的三个 CodeBuddy 来源
  *   - `TOOL_PLATFORM_IDS`           三个 CodeBuddy 平台 id（账号 + 会话管理）
  *   - `TOOL_PLATFORM_KEYS`          同上的状态缓存键
@@ -30,11 +30,17 @@ export interface PlatformMeta {
   sessionSource: string;
   /** 是否属于 16 个 AI 工具会话资产（走 `agent_sessions` 引擎）。 */
   agentTool: boolean;
-  /** 是否支持账号切换（三个 CodeBuddy 平台走专用状态接口）。 */
+  /** 是否支持账号切换（三个 CodeBuddy 平台走专用状态接口，AI 工具平台走账号档案快照）。 */
   accounts: boolean;
   /** 是否走 `tool_sessions` 引擎（VS Code 插件 / CodeBuddy IDE / CodeBuddy CLI）。 */
   toolSessions: boolean;
-  /** 侧栏双字母缩写（无官方 logo 时的回退）。 */
+  /**
+   * 会话标题写回方式（16 个 AI 工具平台）：
+   * - `native`：工具有可写的标题字段，重命名写回其原始存储（先备份）；
+   * - `overlay`：没有标题字段（标题由首条提问 / 目录名派生），只保存在 Nexum 本地覆盖层。
+   */
+  titleWrite?: "native" | "overlay";
+  /** 侧栏双字母缩写：无官方图标资源时的统一回退（`components/brand.tsx::PlatformGlyph`）。 */
   monogram: string;
 }
 
@@ -45,24 +51,24 @@ const CODEBUDDY_PLATFORMS: PlatformMeta[] = [
   { id: "vscode-codebuddy", name: "VS Code CodeBuddy 插件", sessionSource: "vscode-ext", agentTool: false, accounts: true, toolSessions: true, monogram: "VS" },
 ];
 
-/** 16 个 AI 工具平台（仅会话管理，走 `agent_sessions` 引擎）。 */
+/** 16 个 AI 工具平台（账号档案 + 会话 + 空间管理，走 `agent_sessions` 引擎）。 */
 const AGENT_PLATFORMS: PlatformMeta[] = [
-  { id: "claude-code", name: "Claude Code", dataPath: "~/.claude/projects/…", sessionSource: "claude-code", agentTool: true, accounts: true, toolSessions: false, monogram: "CL" },
-  { id: "codex", name: "Codex", dataPath: "~/.codex/sessions/…", sessionSource: "codex", agentTool: true, accounts: true, toolSessions: false, monogram: "CX" },
-  { id: "gemini-cli", name: "Gemini CLI", dataPath: "~/.gemini/tmp/…", sessionSource: "gemini-cli", agentTool: true, accounts: true, toolSessions: false, monogram: "GE" },
-  { id: "copilot-cli", name: "GitHub Copilot CLI", dataPath: "~/.copilot/session-state/…", sessionSource: "copilot-cli", agentTool: true, accounts: true, toolSessions: false, monogram: "GH" },
-  { id: "qoder-cli", name: "Qoder CLI", dataPath: "~/.qoder/projects/…、~/.qoder-cn/projects/…", sessionSource: "qoder-cli", agentTool: true, accounts: true, toolSessions: false, monogram: "QD" },
-  { id: "opencode", name: "OpenCode", dataPath: "~/.local/share/opencode/opencode.db、storage/session/…", sessionSource: "opencode", agentTool: true, accounts: true, toolSessions: false, monogram: "OC" },
-  { id: "openclaw", name: "OpenClaw", dataPath: "~/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite", sessionSource: "openclaw", agentTool: true, accounts: true, toolSessions: false, monogram: "OW" },
-  { id: "hermes", name: "Hermes", dataPath: "%LOCALAPPDATA%\\hermes\\state.db、~/.hermes/sessions/…", sessionSource: "hermes", agentTool: true, accounts: true, toolSessions: false, monogram: "HM" },
-  { id: "pi", name: "Pi", dataPath: "~/.pi/agent/sessions/…", sessionSource: "pi", agentTool: true, accounts: true, toolSessions: false, monogram: "PI" },
-  { id: "omp", name: "Oh My Pi", dataPath: "~/.omp/agent/sessions/…", sessionSource: "omp", agentTool: true, accounts: true, toolSessions: false, monogram: "OM" },
-  { id: "mcode", name: "MiniMax Code", dataPath: "~/.minimax/v2/sqlite/runtime-state.sqlite", sessionSource: "mcode", agentTool: true, accounts: true, toolSessions: false, monogram: "MC" },
-  { id: "kimi", name: "Kimi Code", dataPath: "~/.kimi-code/sessions/…", sessionSource: "kimi", agentTool: true, accounts: true, toolSessions: false, monogram: "KM" },
-  { id: "dsh", name: "DeepSeek Harness", dataPath: "~/.dsh/sessions/…/session[.vN].jsonl[.zstd]", sessionSource: "dsh", agentTool: true, accounts: true, toolSessions: false, monogram: "DS" },
-  { id: "agy", name: "Antigravity", dataPath: "~/.gemini/antigravity*/brain/…", sessionSource: "agy", agentTool: true, accounts: true, toolSessions: false, monogram: "AG" },
-  { id: "grokbuild", name: "Grok Build", dataPath: "~/.grok/sessions/…、~/.grok/archived_sessions/…", sessionSource: "grokbuild", agentTool: true, accounts: true, toolSessions: false, monogram: "GX" },
-  { id: "zcode", name: "ZCode", dataPath: "~/.zcode/cli/db/db.sqlite", sessionSource: "zcode", agentTool: true, accounts: true, toolSessions: false, monogram: "ZC" },
+  { id: "claude-code", name: "Claude Code", dataPath: "~/.claude/projects/…", sessionSource: "claude-code", agentTool: true, accounts: true, toolSessions: false, titleWrite: "native", monogram: "CL" },
+  { id: "codex", name: "Codex", dataPath: "~/.codex/sessions/…", sessionSource: "codex", agentTool: true, accounts: true, toolSessions: false, titleWrite: "native", monogram: "CX" },
+  { id: "gemini-cli", name: "Gemini CLI", dataPath: "~/.gemini/tmp/…", sessionSource: "gemini-cli", agentTool: true, accounts: true, toolSessions: false, titleWrite: "overlay", monogram: "GE" },
+  { id: "copilot-cli", name: "GitHub Copilot CLI", dataPath: "~/.copilot/session-state/…", sessionSource: "copilot-cli", agentTool: true, accounts: true, toolSessions: false, titleWrite: "native", monogram: "GH" },
+  { id: "qoder-cli", name: "Qoder CLI", dataPath: "~/.qoder/projects/…、~/.qoder-cn/projects/…", sessionSource: "qoder-cli", agentTool: true, accounts: true, toolSessions: false, titleWrite: "native", monogram: "QD" },
+  { id: "opencode", name: "OpenCode", dataPath: "~/.local/share/opencode/opencode.db、storage/session/…", sessionSource: "opencode", agentTool: true, accounts: true, toolSessions: false, titleWrite: "native", monogram: "OC" },
+  { id: "openclaw", name: "OpenClaw", dataPath: "~/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite", sessionSource: "openclaw", agentTool: true, accounts: true, toolSessions: false, titleWrite: "native", monogram: "OW" },
+  { id: "hermes", name: "Hermes", dataPath: "%LOCALAPPDATA%\\hermes\\state.db、~/.hermes/sessions/…", sessionSource: "hermes", agentTool: true, accounts: true, toolSessions: false, titleWrite: "native", monogram: "HM" },
+  { id: "pi", name: "Pi", dataPath: "~/.pi/agent/sessions/…", sessionSource: "pi", agentTool: true, accounts: true, toolSessions: false, titleWrite: "native", monogram: "PI" },
+  { id: "omp", name: "Oh My Pi", dataPath: "~/.omp/agent/sessions/…", sessionSource: "omp", agentTool: true, accounts: true, toolSessions: false, titleWrite: "native", monogram: "OM" },
+  { id: "mcode", name: "MiniMax Code", dataPath: "~/.minimax/v2/sqlite/runtime-state.sqlite", sessionSource: "mcode", agentTool: true, accounts: true, toolSessions: false, titleWrite: "native", monogram: "MC" },
+  { id: "kimi", name: "Kimi Code", dataPath: "~/.kimi-code/sessions/…", sessionSource: "kimi", agentTool: true, accounts: true, toolSessions: false, titleWrite: "native", monogram: "KM" },
+  { id: "dsh", name: "DeepSeek Harness", dataPath: "~/.dsh/sessions/…/session[.vN].jsonl[.zstd]", sessionSource: "dsh", agentTool: true, accounts: true, toolSessions: false, titleWrite: "overlay", monogram: "DS" },
+  { id: "agy", name: "Antigravity", dataPath: "~/.gemini/antigravity*/brain/…", sessionSource: "agy", agentTool: true, accounts: true, toolSessions: false, titleWrite: "overlay", monogram: "AG" },
+  { id: "grokbuild", name: "Grok Build", dataPath: "~/.grok/sessions/…、~/.grok/archived_sessions/…", sessionSource: "grokbuild", agentTool: true, accounts: true, toolSessions: false, titleWrite: "native", monogram: "GX" },
+  { id: "zcode", name: "ZCode", dataPath: "~/.zcode/cli/db/db.sqlite", sessionSource: "zcode", agentTool: true, accounts: true, toolSessions: false, titleWrite: "native", monogram: "ZC" },
 ];
 
 /** 其余平台（WorkBuddy 主库、Cursor 规划中），仅用于侧栏缩写回退。 */
@@ -107,6 +113,11 @@ export const TOOL_PLATFORM_IDS: readonly string[] = CODEBUDDY_PLATFORMS.map((p) 
 
 /** 三个 CodeBuddy 平台 id（供状态缓存按同一组键预取 / 刷新）。 */
 export const TOOL_PLATFORM_KEYS: readonly string[] = TOOL_PLATFORM_IDS;
+
+/** 该 AI 工具平台的会话标题写回方式（非 AI 工具平台 / 未知平台返回 overlay）。 */
+export function agentTitleWriteMode(platformId: string): "native" | "overlay" {
+  return BY_ID[platformId]?.titleWrite ?? "overlay";
+}
 
 /** 16 个 AI 工具平台 id。 */
 export const AGENT_TOOL_PLATFORM_IDS: readonly string[] = AGENT_PLATFORMS.map((p) => p.id);

@@ -7,9 +7,18 @@ import { toolSourceOf } from "@/lib/platformManifest";
 import { matchesQuery, toolSessionAccounts, toolSessionRow } from "./mappers";
 import type { SessionAdapter } from "./types";
 
-/** 工具会话列表附带的筛选元数据。 */
+/** 工具平台会话可选的所属空间（来自空间管理里仍然活跃的空间，与空间管理页同一份数据）。 */
+export interface ToolSessionSpace {
+  id: string;
+  name: string;
+  folders: string[];
+  pinned: boolean;
+}
+
+/** 工具会话列表附带的筛选 / 归属元数据。 */
 export interface ToolSessionMeta {
   accounts: { uid: string; label: string }[];
+  spaces: ToolSessionSpace[];
 }
 
 export function createToolSessionAdapter(platformId: string): SessionAdapter<ToolSessionItem> {
@@ -17,17 +26,36 @@ export function createToolSessionAdapter(platformId: string): SessionAdapter<Too
 
   return {
     async list({ query, tab, filters }) {
-      const r = await api.toolSessionsList(source);
+      // 空间列表用于「编辑会话 → 所属空间」：归属按工作目录匹配，与空间管理页同源。
+      const trimmedQuery = query.trim();
+      const [r, spaceRes] = await Promise.all([
+        trimmedQuery ? api.toolSessionsList(source, trimmedQuery) : api.toolSessionsList(source),
+        Promise.resolve().then(() => api.toolSpacesList(platformId)).catch(() => null),
+      ]);
+      const spaces: ToolSessionSpace[] = (spaceRes?.spaces ?? [])
+        .filter((s) => s.active && !s.deleted)
+        .map((s) => ({ id: s.id, name: s.name, folders: s.folders, pinned: s.pinned }));
       const sessions = r.sessions;
-      const accounts = toolSessionAccounts(sessions);
+      // 账号下拉与页签计数始终用全量口径（后端返回的 accounts / countsByUid），不受搜索词影响；
+      // 旧版后端或测试桩没有这些字段时回退到本地按当前返回列表计算。
+      const accounts = r.accounts ?? toolSessionAccounts(sessions);
       const uidFilter = filters.uid ?? "all";
       const scoped = sessions.filter((s) => uidFilter === "all" || s.uid === uidFilter);
 
       let active = 0;
       let deleted = 0;
-      for (const s of scoped) {
-        if (s.deletedAt !== null) deleted += 1;
-        else active += 1;
+      if (r.countsByUid) {
+        const entries =
+          uidFilter === "all" ? Object.values(r.countsByUid) : [r.countsByUid[uidFilter] ?? { active: 0, deleted: 0 }];
+        for (const c of entries) {
+          active += c.active;
+          deleted += c.deleted;
+        }
+      } else {
+        for (const s of scoped) {
+          if (s.deletedAt !== null) deleted += 1;
+          else active += 1;
+        }
       }
 
       const editable = sessions.some((s) => s.canEdit);
@@ -52,7 +80,7 @@ export function createToolSessionAdapter(platformId: string): SessionAdapter<Too
                 title: "本机没有找到这个工具的会话记录",
                 description: "在对应工具里开始一次对话后，会话会出现在这里；也可以确认该工具是否已在本机使用过。",
               };
-      const meta: ToolSessionMeta = { accounts };
+      const meta: ToolSessionMeta = { accounts, spaces };
 
       return {
         rows,

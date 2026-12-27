@@ -10,10 +10,10 @@ import {
   createWorkbuddySessionAdapter,
   type WorkbuddySessionMeta,
 } from "@/lib/adapters/workbuddySessionAdapter";
-import { formatTime } from "@/lib/format";
 import { useFeedback } from "@/lib/hooks";
-import { Badge, Button, Field, Modal, Notice, Spinner, TabButtons, inputStyle, smallSelect } from "./ui";
+import { Button, Field, TabButtons, inputStyle, smallSelect } from "./ui";
 import { ScopeBar, useAccountScope } from "./AccountScope";
+import { SessionDedupDialog } from "./SessionDedupDialog";
 import { SessionEditDialog } from "./SessionEditDialog";
 import { SessionViewer } from "./SessionViewer";
 import { SessionsView } from "./SessionsView";
@@ -143,10 +143,7 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
         description="按账号管理本机会话：重命名、置顶、调整所属空间与任务分组，删除后可随时从回收站恢复。"
         searchPlaceholder="搜索标题或目录…"
         loadingLabel="正在读取会话…"
-        searchFlex="1 1 180px"
         searchDebounceMs={250}
-        showRefresh={false}
-        confirmWidth={420}
         feedback={fb}
         tab={tab}
         onTabChange={setTab}
@@ -370,119 +367,16 @@ export function SessionsPage({ payload }: { payload: AccountsPayload }) {
           "点击会话标题或内容区可查看对话记录（只读）。修改会直接写入本机数据库；如果 WorkBuddy 正在运行，切换到对应账号或重启后即可看到效果。会话正文内容不会被修改。"
         }
         renderExtra={() => (
-          /* 会话去重 */
-          <Modal
+          <SessionDedupDialog
             open={dedupOpen}
-            onClose={() => {
-              if (!dedupRunning) setDedupOpen(false);
-            }}
-            title="会话去重"
-            subtitle="按会话正文内容识别「同一段对话的多份副本」，每组只保留最新活跃的一份，其余移入回收站"
-            width={580}
-            dismissible={!dedupRunning}
-            footer={
-              <>
-                <Button variant="soft" onClick={() => setDedupOpen(false)} disabled={dedupRunning}>
-                  取消
-                </Button>
-                <Button
-                  onClick={() => void runDedup()}
-                  disabled={dedupRunning || dedupLoading || !dedupData || dedupData.duplicates === 0}
-                >
-                  {dedupRunning ? <Spinner size={14} /> : <MergeIcon size={14} />}
-                  {dedupRunning
-                    ? "正在移入回收站…"
-                    : dedupData && dedupData.duplicates > 0
-                      ? `移入回收站 ${dedupData.duplicates} 条重复会话`
-                      : "无需去重"}
-                </Button>
-              </>
-            }
-          >
-            {dedupLoading ? (
-              <div
-                className="flex flex-col items-center gap-2 py-10 text-[12px]"
-                style={{ color: "var(--muted)" }}
-              >
-                <Spinner size={16} />
-                <span>正在扫描会话正文指纹，会话较多时需要几秒钟…</span>
-              </div>
-            ) : dedupData ? (
-              <div className="flex flex-col gap-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Badge tone="neutral">扫描 {dedupData.scanned} 条本地会话</Badge>
-                  <Badge tone={dedupData.groups > 0 ? "warn" : "neutral"}>{dedupData.groups} 组重复</Badge>
-                  <Badge tone={dedupData.duplicates > 0 ? "warn" : "neutral"}>
-                    可移入回收站 {dedupData.duplicates} 条
-                  </Badge>
-                  {dedupData.missingContent > 0 ? (
-                    <Badge tone="neutral">{dedupData.missingContent} 条缺正文，按标题保守判断</Badge>
-                  ) : null}
-                </div>
-
-                {dedupData.groups === 0 ? (
-                  <Notice tone="ok">没有发现重复会话：这个账号下的本地会话都是独立的，无需去重。</Notice>
-                ) : (
-                  <>
-                    <Notice tone="warn">
-                      <div className="flex flex-col gap-1">
-                        <span className="font-medium">
-                          发现 {dedupData.groups} 组重复会话（同一段对话保存了多份副本）
-                        </span>
-                        <span>
-                          每组只保留最近活跃的一份，其余 {dedupData.duplicates} 条会移入回收站 —— 不删除会话正文文件，
-                          之后可在「回收站」逐条恢复，想永久清理可在回收站里「彻底删除」；执行前会自动备份当前数据库。
-                          {dedupData.missingContent > 0
-                            ? " 缺少正文文件的会话只在「标题与目录完全相同」时才归为一组。"
-                            : ""}
-                        </span>
-                      </div>
-                    </Notice>
-                    <div className="flex max-h-[320px] flex-col gap-2 overflow-y-auto pr-0.5">
-                      {dedupData.items.map((g) => (
-                        <div
-                          key={g.keep.id}
-                          className="rounded-xl border px-3 py-2.5"
-                          style={{ borderColor: "var(--border)", background: "var(--panel-2)" }}
-                        >
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="min-w-0 truncate text-[13px] font-medium">{g.title}</span>
-                            <Badge tone="warn">{g.count} 份</Badge>
-                            <Badge tone="neutral">{g.reason === "content" ? "正文一致" : "标题一致"}</Badge>
-                            {g.cwdLabel ? (
-                              <span className="text-[11px]" style={{ color: "var(--muted)" }}>
-                                目录 · {g.cwdLabel}
-                              </span>
-                            ) : null}
-                          </div>
-                          <div className="mt-1.5 flex flex-col gap-1 text-[11.5px]">
-                            <div className="flex min-w-0 items-center gap-1.5">
-                              <Badge tone="ok">保留</Badge>
-                              <span className="min-w-0 flex-1 truncate">{g.keep.title}</span>
-                              <span className="shrink-0" style={{ color: "var(--muted)" }}>
-                                {formatTime(g.keep.lastActivityAt ?? g.keep.updatedAt)}
-                              </span>
-                            </div>
-                            {g.hide.map((h) => (
-                              <div
-                                key={h.id}
-                                className="flex min-w-0 items-center gap-1.5"
-                                style={{ color: "var(--muted)" }}
-                              >
-                                <Badge tone="neutral">移入回收站</Badge>
-                                <span className="min-w-0 flex-1 truncate">{h.title}</span>
-                                <span className="shrink-0">{formatTime(h.lastActivityAt ?? h.updatedAt)}</span>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </>
-                )}
-              </div>
-            ) : null}
-          </Modal>
+            loading={dedupLoading}
+            data={dedupData}
+            running={dedupRunning}
+            scopeLabel="这个账号下"
+            backupHint="执行前会自动备份当前数据库"
+            onClose={() => setDedupOpen(false)}
+            onRun={() => void runDedup()}
+          />
         )}
       />
     </>

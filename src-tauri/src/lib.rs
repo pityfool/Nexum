@@ -18,6 +18,7 @@ mod paths;
 mod process;
 mod providers;
 mod safe_storage;
+mod session_dedup;
 mod sessions;
 mod settings;
 mod spaces;
@@ -112,6 +113,8 @@ pub fn run() {
             commands::tool_session_update,
             commands::tool_sessions_delete,
             commands::tool_sessions_restore,
+            commands::tool_sessions_dedup_preview,
+            commands::tool_sessions_dedup_run,
             // 会话工作目录迁移（真写平台原始数据）
             commands::tool_session_migrate_workspace,
             commands::tool_session_probe_workspace,
@@ -119,8 +122,12 @@ pub fn run() {
             commands::agent_sessions_list,
             commands::agent_session_transcript,
             commands::agent_session_update,
+            commands::agent_session_set_title,
+            commands::agent_session_set_workspace,
             commands::agent_sessions_delete,
             commands::agent_sessions_restore,
+            commands::agent_sessions_dedup_preview,
+            commands::agent_sessions_dedup_run,
             // 通用 AI 工具账号管理
             commands::agent_accounts_list,
             commands::agent_account_capture,

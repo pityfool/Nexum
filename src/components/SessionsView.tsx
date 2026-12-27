@@ -28,7 +28,6 @@ export interface SessionsViewProps<T> {
   /** 搜索 / 筛选后的「清空」按钮（`active` 由页面按自己的筛选项判断）。 */
   clear?: { label: string; active?: boolean; onClear?: () => void };
   searchDebounceMs?: number;
-  searchFlex?: string;
   /** 受控页签（不传时由视图内部维护）。 */
   tab?: SessionTab;
   onTabChange?: (tab: SessionTab) => void;
@@ -36,10 +35,10 @@ export interface SessionsViewProps<T> {
   reloadKey?: number;
   /** 非空时列表区只显示该提示且不调用适配器（如账号档位下没有账号）。 */
   blockedNotice?: string | null;
-  /** 头部下方的范围条（如 WorkBuddy 的账号档位栏）。 */
-  renderScopeBar?: (h: SessionsViewHelpers & { loading: boolean }) => ReactNode;
-  showRefresh?: boolean;
-  confirmWidth?: number;
+  /** 头部下方的范围条（所有平台统一用 ScopeBarShell / ScopeBar，保持同一行布局）。 */
+  renderScopeBar?: (
+    h: SessionsViewHelpers & { loading: boolean; result: SessionListResult<T> | null }
+  ) => ReactNode;
   onFilterOverride?: (override: Record<string, string>) => void;
   /** 页面需要在自己的事件处理里显示提示时，可传入自己的 feedback 状态。 */
   feedback?: ReturnType<typeof useFeedback>;
@@ -50,8 +49,6 @@ export interface SessionsViewProps<T> {
     result: SessionListResult<T> | null
   ) => ReactNode;
   renderViewer?: (row: SessionRow<T>, onClose: () => void) => ReactNode;
-  renderRowActionsBefore?: (row: SessionRow<T>, h: SessionsViewHelpers) => ReactNode;
-  renderRowActionsAfter?: (row: SessionRow<T>, h: SessionsViewHelpers) => ReactNode;
   renderBatchExtra?: (
     h: SessionsViewHelpers & { tab: SessionTab; selectedIds: string[]; result: SessionListResult<T> | null }
   ) => ReactNode;
@@ -78,20 +75,15 @@ export function SessionsView<T>({
   renderFilters,
   clear,
   searchDebounceMs = 0,
-  searchFlex = "1 1 200px",
   tab: controlledTab,
   onTabChange,
   reloadKey,
   blockedNotice,
   renderScopeBar,
-  showRefresh = true,
-  confirmWidth = 440,
   onFilterOverride,
   feedback,
   renderEdit,
   renderViewer,
-  renderRowActionsBefore,
-  renderRowActionsAfter,
   renderBatchExtra,
   renderExtra,
 }: SessionsViewProps<T>) {
@@ -250,26 +242,9 @@ export function SessionsView<T>({
               {descriptionNode}
             </p>
           </div>
-          {showRefresh ? (
-            <Button
-              variant="soft"
-              onClick={() => void reload()}
-              disabled={loading || busy}
-              title="重新扫描本机会话"
-            >
-              {loading ? (
-                <>
-                  <Spinner size={13} />
-                  刷新中…
-                </>
-              ) : (
-                "刷新"
-              )}
-            </Button>
-          ) : null}
         </div>
 
-        {renderScopeBar?.({ ...helpers, loading })}
+        {renderScopeBar?.({ ...helpers, loading, result })}
 
         {/* 搜索与筛选 */}
         <div className="flex flex-wrap items-center gap-2">
@@ -278,7 +253,7 @@ export function SessionsView<T>({
             value={queryInput}
             onChange={(e) => setQueryInput(e.target.value)}
             placeholder={searchPlaceholder}
-            style={{ ...inputStyle, flex: searchFlex, minWidth: 160, padding: "7px 10px" }}
+            style={{ ...inputStyle, flex: "1 1 180px", minWidth: 160, padding: "7px 10px" }}
           />
           {renderFilters?.(result)}
           <TabButtons value={tab} onChange={(next) => {
@@ -430,7 +405,6 @@ export function SessionsView<T>({
                   <div className="flex shrink-0 flex-wrap items-center justify-end gap-0.5">
                     {!row.deleted ? (
                       <>
-                        {renderRowActionsBefore?.(row, helpers)}
                         <TextButton
                           onClick={() => void quickPin(row)}
                           disabled={busy}
@@ -441,7 +415,6 @@ export function SessionsView<T>({
                         <Button size="sm" variant="soft" onClick={() => setEditing(row)} disabled={busy}>
                           编辑
                         </Button>
-                        {renderRowActionsAfter?.(row, helpers)}
                         <TextButton
                           tone="danger"
                           disabled={busy}
@@ -495,7 +468,7 @@ export function SessionsView<T>({
         open={!!confirm}
         title={confirm?.kind === "purge" ? "彻底删除会话" : "移入回收站"}
         busy={busy}
-        width={confirmWidth}
+        width={420}
         confirmLabel={confirm?.kind === "purge" ? "确认彻底删除" : "确认移入回收站"}
         onCancel={() => setConfirm(null)}
         onConfirm={() => confirm && void doDelete(confirm.kind, confirm.ids)}

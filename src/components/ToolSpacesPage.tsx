@@ -9,17 +9,19 @@ import {
 import { createToolSpaceAdapter } from "@/lib/adapters/toolSpaceAdapter";
 import { errText, formatTime } from "@/lib/format";
 import { folderKey, isAgentToolPlatform, toolSourceOf } from "@/lib/platformManifest";
-import { Badge, Button, Field, Modal, Notice, Spinner, TextButton, inputStyle } from "./ui";
+import { Badge, Button, Field, Modal, Notice, Spinner, Switch, TextButton, inputStyle } from "./ui";
+import { ScopeBarShell } from "./AccountScope";
 import { SpacesView } from "./SpacesView";
 import { TranscriptViewer } from "./TranscriptViewer";
-import { FolderIcon, MergeIcon, PlusIcon } from "./icons";
+import { FolderIcon, PlusIcon } from "./icons";
 
 /**
  * 工具 / AI Agent 平台的空间管理（工作空间 = 一组工作目录）。
  *
- * 与 WorkBuddy 的真实数据库空间不同，这里的空间由 Nexum 依据会话的工作目录维护：
- * - 手动空间：用户新建 / 重命名 / 绑定多个目录 / 置顶 / 回收站；
- * - 自动分组：没绑定到任何空间的目录会实时聚合为只读分组展示（不可编辑、不可置顶）。
+ * 用户看到的模型与 WorkBuddy 一致：列表里的每一个空间都能编辑 / 置顶 / 删除 / 恢复。
+ * - 空间定义由 Nexum 持久化（~/.nexum/tool-spaces.json），按会话工作目录归属；
+ * - 还没归属任何空间的会话目录，后端会自动登记成一个真实空间（名称取目录名），
+ *   与用户新建的空间完全同权，也会出现在「编辑会话 → 所属空间」的下拉里；
  * - 空间级 CRUD 作用于该空间下的全部归属会话（约定见 docs/SPACE_CRUD.md）：
  *   软删空间连带把目录下的活跃会话移入各平台回收站；恢复空间只恢复这批被连带移入的会话；
  *   彻底删除空间先备份，再彻底删除其目录下全部归属会话（含回收站），全部成功才移除空间定义。
@@ -27,43 +29,46 @@ import { FolderIcon, MergeIcon, PlusIcon } from "./icons";
  */
 export function ToolSpacesPage({ platformId, platformName }: { platformId: string; platformName: string }) {
   const adapter = useMemo(() => createToolSpaceAdapter(platformId, platformName), [platformId, platformName]);
+  const noWorkspace = platformId === "agy";
 
   return (
     <SpacesView
       adapter={adapter}
-        title="空间管理"
-        description={`按会话所在的工作目录把 ${platformName} 的会话归到一起：新建空间、绑定目录、置顶、合并同名、回收站。删除 / 恢复 / 彻底删除空间会作用于空间下的全部归属会话；单条会话的增删改请到「会话管理」。`}
-        loadingLabel="正在读取空间…"
-        searchPlaceholder="搜索空间名 / 目录…"
-        iconVariant="soft"
-        emptyIcon
-        pinAction
-        detailTitle="点击查看空间内的会话"
-        headerRight={({ busy, loading, openCreate, askMerge }) => (
-          <div className="flex shrink-0 items-center gap-2">
-            <Button
-              variant="soft"
-              size="sm"
-              title="扫描同名且目录重叠的空间并合并"
-              onClick={askMerge}
-              disabled={busy || loading}
-            >
-              <MergeIcon size={15} />
-              合并重复
-            </Button>
-            <Button size="sm" onClick={openCreate} disabled={busy || loading}>
-              <PlusIcon size={15} />
-              新建空间
-            </Button>
-          </div>
-        )}
-        renderEdit={(row, close, saved, h) => (
+      title="空间管理"
+      description={
+        noWorkspace
+          ? `${platformName} 的会话记录不保存工作目录，无法按目录把会话归入空间。`
+          : `按会话所在的工作目录把 ${platformName} 的会话归到一起：新建空间、绑定目录、置顶、合并重复、回收站。未归属任何空间的会话目录会自动登记成一个空间，可像其它空间一样编辑 / 删除；编辑空间目录会把空间下的归属会话一起迁到新目录，删除 / 恢复 / 彻底删除空间也会作用于空间下的全部归属会话。单条会话的增删改请到「会话管理」。`
+      }
+      loadingLabel="正在读取空间…"
+      searchPlaceholder="搜索空间名 / 目录…"
+      detailTitle="点击查看空间详情与其中的会话"
+      blockedNotice={
+        noWorkspace
+          ? "Antigravity 的会话记录不保存工作目录，无法按目录归属会话，因此空间管理不可用；「会话管理」中仍可查看会话、改标题与置顶。"
+          : null
+      }
+      renderScopeBar={({ busy, loading, reload, openCreate }) => (
+        <ScopeBarShell
+          busy={loading || busy}
+          onRefresh={() => void reload()}
+          right={
+            noWorkspace ? undefined : (
+              <Button onClick={openCreate} disabled={busy || loading}>
+                <PlusIcon size={15} />
+                新建空间
+              </Button>
+            )
+          }
+        />
+      )}
+      renderEdit={(row, close, saved, h) => (
           <SpaceEditDialog
             key={row?.id ?? "new"}
             platformId={platformId}
             initial={row?.raw ?? null}
             onClose={close}
-            onSaved={() => saved(row ? "空间已更新" : "空间已创建")}
+            onSaved={(msg) => saved(msg ?? (row ? "空间已更新" : "空间已创建"))}
             onError={h.fail}
           />
         )}
@@ -85,11 +90,12 @@ function SpaceEditDialog({
   platformId: string;
   initial: ToolSpaceItem | null;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (msg?: string) => void;
   onError: (e: unknown) => void;
 }) {
   const [name, setName] = useState(initial?.name ?? "");
   const [folders, setFolders] = useState<string[]>(initial?.folders ?? []);
+  const [pinned, setPinned] = useState(initial?.pinned ?? false);
   const [busy, setBusy] = useState(false);
   const [picking, setPicking] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -139,11 +145,13 @@ function SpaceEditDialog({
     setLocalError(null);
     try {
       if (initial) {
-        await api.toolSpaceUpdate(platformId, initial.id, { name: n, folders });
+        const r = await api.toolSpaceUpdate(platformId, initial.id, { name: n, folders, pinned });
+        const moved = r.cascade?.sessions ?? 0;
+        onSaved(moved > 0 ? `空间已更新，${moved} 条会话已同步迁移到新目录` : "空间已更新");
       } else {
         await api.toolSpaceCreate(platformId, n, folders);
+        onSaved();
       }
-      onSaved();
     } catch (e) {
       onError(e);
       setLocalError(errText(e));
@@ -159,7 +167,7 @@ function SpaceEditDialog({
         if (!busy) onClose();
       }}
       title={initial ? "编辑空间" : "新建空间"}
-      subtitle="空间 = 一组工作目录；目录下已有的会话会自动归入这个空间"
+      subtitle="空间 = 一组工作目录；修改目录后，原目录下归属会话会一起迁移到新目录（改写前自动备份）"
       width={520}
       dismissible={!busy}
       footer={
@@ -220,6 +228,19 @@ function SpaceEditDialog({
           )}
         </div>
 
+        <div
+          className="flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5"
+          style={{ borderColor: "var(--border)", background: "var(--panel-2)" }}
+        >
+          <div>
+            <div className="text-[12.5px] font-medium">置顶空间</div>
+            <div className="text-[11.5px]" style={{ color: "var(--muted)" }}>
+              置顶后会排在空间列表最前面
+            </div>
+          </div>
+          <Switch checked={pinned} onChange={setPinned} disabled={busy} />
+        </div>
+
         {localError ? <Notice tone="danger">{localError}</Notice> : null}
       </div>
     </Modal>
@@ -245,8 +266,6 @@ function SpaceDetailDialog({
     null
   );
 
-  const folderKeys = useMemo(() => new Set(space.folders.map(folderKey)), [space.folders]);
-
   useEffect(() => {
     let alive = true;
     setLoading(true);
@@ -255,11 +274,12 @@ function SpaceDetailDialog({
       try {
         // 复用会话列表接口，按目录过滤出本空间的会话
         const isAgent = isAgentToolPlatform(platformId);
+        const folders = space.folders;
         if (isAgent) {
-          const r = await api.agentSessionsList(platformId);
+          const r = await api.agentSessionsList(platformId, folders);
           if (!alive) return;
           const list = r.sessions
-            .filter((s) => s.deletedAt === null && s.projectDir && folderKeys.has(folderKey(s.projectDir)))
+            .filter((s) => s.deletedAt === null)
             .map((s) => ({
               id: s.id,
               title: s.title,
@@ -269,10 +289,10 @@ function SpaceDetailDialog({
             }));
           setItems(list);
         } else {
-          const r = await api.toolSessionsList(toolSourceOf(platformId));
+          const r = await api.toolSessionsList(toolSourceOf(platformId), undefined, undefined, undefined, folders);
           if (!alive) return;
           const list = r.sessions
-            .filter((s) => s.deletedAt === null && s.workspace && folderKeys.has(folderKey(s.workspace)))
+            .filter((s) => s.deletedAt === null)
             .map((s) => ({
               id: s.id,
               title: s.title,
@@ -291,7 +311,7 @@ function SpaceDetailDialog({
     return () => {
       alive = false;
     };
-  }, [platformId, folderKeys]);
+  }, [platformId, space.folders]);
 
   return (
     <>

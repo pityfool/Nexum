@@ -158,6 +158,8 @@ export interface AccountRow<T = unknown> {
   meta: string[];
   /** 是否允许「切换」到该账号（当前账号与无凭据账号不允许）。 */
   canSwitch: boolean;
+  /** 切换按钮禁用原因（非空时按钮保留但禁用，并作为悬停提示）。 */
+  switchDisabledReason?: string | null;
 }
 
 export interface AccountAction {

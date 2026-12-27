@@ -12,7 +12,21 @@ import type {
   ToolSpaceItem,
 } from "@/lib/api";
 import { formatTime, shortHash } from "@/lib/format";
+import { folderKey } from "@/lib/platformManifest";
 import type { AccountRow, BadgeSpec, SessionRow, SpaceRow } from "./types";
+
+/** 按工作目录匹配所属空间（忽略大小写与路径分隔符差异；空目录不匹配）。 */
+export function matchSpaceByWorkspace<T extends { folders: string[] }>(
+  spaces: T[],
+  workspace: string | null | undefined
+): T | null {
+  const target = folderKey(workspace ?? "");
+  if (!target) return null;
+  for (const sp of spaces) {
+    if (sp.folders.some((f) => folderKey(f) === target)) return sp;
+  }
+  return null;
+}
 
 /** 不区分大小写的关键字匹配（空关键字恒为 true）。 */
 export function matchesQuery(values: (string | null | undefined)[], query: string): boolean {
@@ -114,7 +128,6 @@ export function workbuddySessionRow(s: SessionItem): SessionRow<SessionItem> {
 export function toolSpaceRow(s: ToolSpaceItem): SpaceRow<ToolSpaceItem> {
   const badges: BadgeSpec[] = [];
   if (s.pinned) badges.push({ label: "置顶", tone: "accent", icon: "pin" });
-  if (s.sourceKind === "auto") badges.push({ label: "自动", tone: "neutral" });
   if (s.deleted) badges.push({ label: "回收站", tone: "danger" });
 
   const meta = [
@@ -129,7 +142,8 @@ export function toolSpaceRow(s: ToolSpaceItem): SpaceRow<ToolSpaceItem> {
     name: s.name,
     pinned: s.pinned,
     deleted: s.deleted,
-    editable: s.sourceKind !== "auto",
+    // 未归属任何空间的会话目录会在后端自动登记为真实空间，所有空间行都可编辑 / 删除。
+    editable: true,
     badges,
     folders: null,
     meta,
@@ -141,7 +155,7 @@ export function workbuddySpaceRow(s: SpaceItem, canonicalName: string | null): S
   const badges: BadgeSpec[] = [{ label: `${s.sessionCount} 条会话`, tone: "neutral" }];
   if (s.duplicateOf) badges.push({ label: "重复", tone: "warn" });
   if (s.deleted) badges.push({ label: "回收站", tone: "danger" });
-  if (s.pinned) badges.push({ label: "已固定", tone: "accent" });
+  if (s.pinned) badges.push({ label: "置顶", tone: "accent", icon: "pin" });
 
   return {
     id: s.id,
@@ -191,6 +205,31 @@ export function workbuddyAccountRow(a: AccountItem): AccountRow<AccountItem> {
     subtitle,
     meta: a.note ? [a.note] : [],
     canSwitch: a.hasToken,
+  };
+}
+
+/** 工具平台账号行（版本 / 当前 / 加密凭据徽章；明文 token 才可切换）。 */
+export function toolAccountRow(
+  acc: AccountItem,
+  options: { current: boolean; targetLabel?: string | null; disabledReason?: string | null }
+): AccountRow<AccountItem> {
+  const badges: BadgeSpec[] = [
+    { label: acc.variant === "cn" ? "国内版" : "国际版", tone: acc.variant === "cn" ? "neutral" : "accent" },
+  ];
+  if (options.current) badges.push({ label: "当前", tone: "ok", dot: true });
+  if (!acc.plainToken) badges.push({ label: "加密凭据", tone: "warn" });
+
+  return {
+    id: acc.uid,
+    raw: acc,
+    name: acc.name,
+    avatarUrl: acc.avatarUrl,
+    isCurrent: options.current,
+    badges,
+    subtitle: acc.email || acc.phone || acc.note || acc.uid,
+    meta: options.targetLabel ? [`目标 ${options.targetLabel}`] : [],
+    canSwitch: !options.current,
+    switchDisabledReason: options.disabledReason ?? null,
   };
 }
 

@@ -149,6 +149,8 @@ export interface PlatformInfo {
   sessionSource: string;
   /** 是否属于 16 个 AI 工具会话资产（走 agent_sessions 引擎）。 */
   agentTool: boolean;
+  /** 会话标题写回方式：native = 写回工具原始存储；overlay = 仅本地覆盖层；非 agent 平台为 null。 */
+  titleWrite: "native" | "overlay" | null;
   variants: { id: string; label: string }[];
   capabilities: PlatformCapability[];
   locations: { label: string; path: string }[];
@@ -338,6 +340,19 @@ export interface DedupRunReport {
   backup?: string | null;
 }
 
+/** 工具平台 / AI Agent 平台的通用去重预览（与 WorkBuddy `DedupPreview` 主体同构）。 */
+export type SessionDedupPreview = Omit<DedupPreview, "variant" | "uid">;
+
+/** 通用去重执行报告（软删移入回收站，可恢复）。 */
+export interface SessionDedupRunReport {
+  ok: boolean;
+  scanned: number;
+  groups: number;
+  hidden: number;
+  failed: string[];
+  backup: string | null;
+}
+
 /* ============ 空间管理 ============ */
 
 export interface SpaceItem {
@@ -429,8 +444,8 @@ export interface ToolSpaceItem {
 
 /** 空间级 CRUD 操作（删除 / 恢复 / 彻底删除）对归属会话的级联结果（见 docs/SPACE_CRUD.md）。 */
 export interface ToolSpaceCascade {
-  action: "delete" | "restore" | "purge";
-  /** 实际被移入回收站 / 从回收站恢复 / 彻底删除的会话数。 */
+  action: "delete" | "restore" | "purge" | "update";
+  /** 实际被移入回收站 / 从回收站恢复 / 彻底删除 / 随空间目录变更迁移的会话数。 */
   sessions: number;
   /** 未能处理的会话或问题明细（为空表示全部成功）。 */
   failed: string[];
@@ -639,8 +654,13 @@ export interface ToolSessionsPayload {
   sourceLabel: string;
   found: boolean;
   root: string | null;
+  /** 未过滤的全量会话总数（区分「没有数据」与「没有匹配」）。 */
   total: number;
   sessions: ToolSessionItem[];
+  /** 全量口径的账号选项（不受搜索词 / 目录过滤影响）。 */
+  accounts?: { uid: string; label: string }[];
+  /** 全量口径的各账号正常 / 回收站计数（不受搜索词 / 目录过滤影响）。 */
+  countsByUid?: Record<string, { active: number; deleted: number }>;
 }
 
 /** 工作目录迁移结果（真写平台原始数据）。 */
@@ -725,6 +745,38 @@ export interface AgentSessionsDeleteResult {
   changed: number;
   failed: string[];
   /** 彻底删除前的备份目录（未触发备份时为 null）。 */
+  backup: string | null;
+}
+
+export interface AgentWorkspaceResult {
+  ok: boolean;
+  tool: string;
+  sid: string;
+  previousWorkspace: string;
+  workspace: string;
+  /** 目标目录与当前工作目录一致时为 true（未改写任何文件）。 */
+  unchanged: boolean;
+  /** 实际执行的改写步骤（每条为一句可读说明）。 */
+  steps: string[];
+  /** 改写前备份目录（未触发备份时为 null）。 */
+  backup: string | null;
+}
+
+export interface AgentTitleResult {
+  ok: boolean;
+  tool: string;
+  sid: string;
+  /** 写入后的标题（空串表示恢复默认标题）。 */
+  title: string;
+  /** true = 写回工具原始会话存储；false = 保存在 Nexum 本地覆盖层。 */
+  native: boolean;
+  /** 走本地覆盖层时的原因说明。 */
+  reason?: string;
+  /** 走本地覆盖层时保存的自定义标题。 */
+  customTitle: string | null;
+  /** 实际执行的改写步骤（每条为一句可读说明）。 */
+  steps: string[];
+  /** 改写前备份目录（未触发备份时为 null）。 */
   backup: string | null;
 }
 
@@ -895,14 +947,17 @@ export const api = {
   spaceUpdate: (
     variant: Variant,
     spaceId: string,
-    patch: { name?: string; folders?: string[] }
+    patch: { name?: string; folders?: string[]; pinned?: boolean }
   ) => invoke<{ ok: boolean; spaceId: string; name: string }>("space_update", { variant, spaceId, ...patch }),
   spaceDelete: (variant: Variant, spaceId: string) =>
-    invoke<{ ok: boolean; clearedSessions: number }>("space_delete", { variant, spaceId }),
+    invoke<{ ok: boolean; clearedSessions: number; cascade?: ToolSpaceCascade }>("space_delete", { variant, spaceId }),
   spaceRestore: (variant: Variant, spaceId: string) =>
-    invoke<{ ok: boolean }>("space_restore", { variant, spaceId }),
+    invoke<{ ok: boolean; restoredSessions?: number; cascade?: ToolSpaceCascade }>("space_restore", { variant, spaceId }),
   spacePurge: (variant: Variant, spaceId: string) =>
-    invoke<{ ok: boolean; backup: string }>("space_purge", { variant, spaceId }),
+    invoke<{ ok: boolean; backup: string; deletedSessions?: number; cascade?: ToolSpaceCascade }>(
+      "space_purge",
+      { variant, spaceId }
+    ),
   spacesMergeDuplicates: (variant: Variant, uid: string) =>
     invoke<MergeReport>("spaces_merge_duplicates", { variant, uid }),
 
@@ -942,8 +997,14 @@ export const api = {
     invoke<ToolSwitchResult>("vscode_ext_switch", { uid, restart }),
 
   // 其它工具平台会话
-  toolSessionsList: (source: string) =>
-    invoke<ToolSessionsPayload>("tool_sessions_list", { source }),
+  toolSessionsList: (source: string, query?: string, limit?: number, offset?: number, dirs?: string[]) => {
+    const args: Record<string, unknown> = { source };
+    if (query && query.trim()) args.query = query.trim();
+    if (limit !== undefined) args.limit = limit;
+    if (offset !== undefined) args.offset = offset;
+    if (dirs && dirs.length > 0) args.dirs = dirs;
+    return invoke<ToolSessionsPayload>("tool_sessions_list", args);
+  },
   toolSessionTranscript: (
     source: string,
     id: string,
@@ -965,6 +1026,12 @@ export const api = {
   /** 从回收站恢复扩展会话。 */
   toolSessionsRestore: (source: string, ids: string[]) =>
     invoke<{ ok: boolean; changed: number }>("tool_sessions_restore", { source, ids }),
+  /** 去重预览（只读扫描正文指纹）；传入 uid 时只扫描该账号。 */
+  toolSessionsDedupPreview: (source: string, uid?: string) =>
+    invoke<SessionDedupPreview>("tool_sessions_dedup_preview", { source, uid: uid ?? null }),
+  /** 去重执行：每组保留最新活跃一份，其余移入回收站（各平台软删前各自备份）。 */
+  toolSessionsDedupRun: (source: string, uid?: string) =>
+    invoke<SessionDedupRunReport>("tool_sessions_dedup_run", { source, uid: uid ?? null }),
   /** 迁移会话的工作目录（真写平台原始数据：搬正文目录 / 改索引 / 改写数据库工作区列）。 */
   toolSessionMigrateWorkspace: (source: string, id: string, workspace: string) =>
     invoke<WorkspaceMigrateResult>("tool_session_migrate_workspace", { source, id, workspace }),
@@ -974,8 +1041,11 @@ export const api = {
 
   // 通用 AI 工具会话管理（Claude Code / Codex / Gemini CLI / Copilot CLI / Qoder CLI）
   /** 列出某个工具的会话（正常 + 回收站）；不传 `tool` 时列出全部工具。 */
-  agentSessionsList: (tool?: string) =>
-    invoke<AgentSessionsPayload>("agent_sessions_list", { tool: tool ?? null }),
+  agentSessionsList: (tool?: string, dirs?: string[]) =>
+    invoke<AgentSessionsPayload>(
+      "agent_sessions_list",
+      dirs && dirs.length > 0 ? { tool: tool ?? null, dirs } : { tool: tool ?? null }
+    ),
   agentSessionTranscript: (
     tool: string,
     sid: string,
@@ -997,12 +1067,24 @@ export const api = {
       pinned: boolean;
       pinnedAt: number | null;
     }>("agent_session_update", { tool, sid, patch }),
+  /** 修改会话标题：有原生标题字段的工具写回其原始存储（先备份），其余落本地覆盖层；`title` 留空恢复默认标题。 */
+  agentSessionSetTitle: (tool: string, sid: string, title: string) =>
+    invoke<AgentTitleResult>("agent_session_set_title", { tool, sid, title }),
+  /** 修改会话的工作目录（= 所属空间）：真正改写工具原始会话存储里的工作目录字段。 */
+  agentSessionSetWorkspace: (tool: string, sid: string, workspace: string) =>
+    invoke<AgentWorkspaceResult>("agent_session_set_workspace", { tool, sid, workspace }),
   /** 删除会话：默认移入回收站，`hard` 为彻底删除（先备份再删除）。 */
   agentSessionsDelete: (ids: string[], hard = false) =>
     invoke<AgentSessionsDeleteResult>("agent_sessions_delete", { ids, hard }),
   /** 从回收站恢复会话。 */
   agentSessionsRestore: (ids: string[]) =>
     invoke<AgentSessionsRestoreResult>("agent_sessions_restore", { ids }),
+  /** 去重预览（只读扫描正文指纹）。 */
+  agentSessionsDedupPreview: (tool?: string) =>
+    invoke<SessionDedupPreview>("agent_sessions_dedup_preview", { tool: tool ?? null }),
+  /** 去重执行：每组保留最新活跃一份，其余移入回收站（各平台软删前各自备份）。 */
+  agentSessionsDedupRun: (tool?: string) =>
+    invoke<SessionDedupRunReport>("agent_sessions_dedup_run", { tool: tool ?? null }),
 
   // 通用 AI 工具账号管理（16 个会话来源）
   /** 列出某工具保存的账号档案、当前生效账号与账号相关文件清单。 */

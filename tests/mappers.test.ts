@@ -13,6 +13,8 @@ import {
   agentSessionRow,
   cascadeHint,
   matchesQuery,
+  matchSpaceByWorkspace,
+  toolAccountRow,
   toolSessionAccounts,
   toolSessionRow,
   toolSpaceRow,
@@ -270,16 +272,19 @@ describe("workbuddySessionRow", () => {
 });
 
 describe("toolSpaceRow", () => {
-  it("手动空间可编辑，自动分组的空间不可编辑", () => {
+  it("所有空间行都可编辑（没有只读的自动分组）", () => {
     const manual = toolSpaceRow(toolSpace());
     expect(manual.editable).toBe(true);
     expect(manual.folders).toBeNull();
     expect(manual.meta[0]).toBe("1 个目录 · 3 条会话");
     expect(manual.meta[1]).toBe("E:\\work\\proj");
+    // 未置顶 / 未删除时不带多余徽章（与 WorkBuddy 空间行结构一致）
+    expect(manual.badges).toEqual([]);
 
-    const auto = toolSpaceRow(toolSpace({ sourceKind: "auto" }));
-    expect(auto.editable).toBe(false);
-    expect(auto.badges.map((b) => b.label)).toContain("自动");
+    // 即使旧数据里带 sourceKind: "auto"，也按普通空间对待：可编辑且不显示只读「自动」徽章
+    const legacy = toolSpaceRow(toolSpace({ sourceKind: "auto" }));
+    expect(legacy.editable).toBe(true);
+    expect(legacy.badges.map((b) => b.label)).not.toContain("自动");
   });
 
   it("置顶 / 回收站徽章", () => {
@@ -366,5 +371,66 @@ describe("agentAccountRow", () => {
     const row = agentAccountRow(agentAccount({ summary: "", files: [] }));
     expect(row.subtitle).toBe("0 个配置文件");
     expect(row.canSwitch).toBe(true);
+  });
+});
+
+describe("matchSpaceByWorkspace", () => {
+  const spaces = [
+    { id: "sp1", name: "项目 A", folders: ["E:\\work\\a", "e:/work/a-2"] },
+    { id: "sp2", name: "项目 B", folders: ["E:\\work\\b\\"] },
+  ];
+
+  it("按工作目录匹配所属空间（忽略大小写与分隔符差异）", () => {
+    expect(matchSpaceByWorkspace(spaces, "e:/WORK/A")?.id).toBe("sp1");
+    expect(matchSpaceByWorkspace(spaces, "E:\\work\\a-2\\")?.id).toBe("sp1");
+    expect(matchSpaceByWorkspace(spaces, "E:\\work\\b")?.id).toBe("sp2");
+  });
+
+  it("空目录 / 文件目录 / 未绑定空间时返回 null", () => {
+    expect(matchSpaceByWorkspace(spaces, "")).toBeNull();
+    expect(matchSpaceByWorkspace(spaces, null)).toBeNull();
+    expect(matchSpaceByWorkspace(spaces, "E:\\work\\c")).toBeNull();
+    expect(matchSpaceByWorkspace(spaces, "E:\\work\\a\\子目录")).toBeNull();
+  });
+});
+
+describe("工具平台账号行", () => {
+  function account(patch: Partial<AccountItem> = {}): AccountItem {
+    return {
+      uid: "u1",
+      name: "账号一",
+      avatarUrl: null,
+      variant: "cn",
+      note: "",
+      email: "a@example.com",
+      phone: "",
+      source: "oauth",
+      isCurrent: false,
+      shortUid: "u1",
+      hasToken: true,
+      plainToken: true,
+      ...patch,
+    };
+  }
+
+  it("toolAccountRow 产出徽章、目标标签与切换禁用原因", () => {
+    const row = toolAccountRow(account(), {
+      current: true,
+      targetLabel: "CodeBuddy CN",
+      disabledReason: "未检测到 CodeBuddy CN 安装",
+    });
+    expect(row.id).toBe("u1");
+    expect(row.badges.map((b) => b.label)).toEqual(["国内版", "当前"]);
+    expect(row.subtitle).toBe("a@example.com");
+    expect(row.meta).toEqual(["目标 CodeBuddy CN"]);
+    expect(row.canSwitch).toBe(false);
+    expect(row.switchDisabledReason).toBe("未检测到 CodeBuddy CN 安装");
+
+    const enc = toolAccountRow(account({ variant: "ai", plainToken: false, email: "" }), { current: false });
+    expect(enc.badges.map((b) => b.label)).toEqual(["国际版", "加密凭据"]);
+    expect(enc.subtitle).toBe("u1");
+    expect(enc.meta).toEqual([]);
+    expect(enc.canSwitch).toBe(true);
+    expect(enc.switchDisabledReason).toBeNull();
   });
 });
