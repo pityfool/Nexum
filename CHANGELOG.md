@@ -2,6 +2,35 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布] — 插件 5.1 兼容与旧会话迁移
+
+### 新增（VS Code / CodeBuddy IDE 插件 5.1 catalog 兼容）
+
+- 插件 5.1.0 起会话索引迁到 `codebuddy.db.conversations`，正文改存
+  `~/.codebuddy/projects/<cwd编码>/<会话ID>.jsonl`（与 CodeBuddy CLI 共用目录）。
+  Nexum 统一兼容两代存储：列表补录仅在 db 中的会话、正文优先读 5.1 jsonl 再回退旧
+  `history/<ws>/<cid>/messages/*.json`，重命名 / 置顶 / 软删 / 恢复 / 彻底删除 / 改工作目录
+  都对 db-only 会话生效；彻底删除同时清理 5.1 jsonl，改工作目录连带搬移 jsonl 并重写每行 `cwd`。
+- 工具会话页在 `vscode-ext` / `codebuddy-ide` 下新增「迁移到 5.1」：把旧版 `history` 会话正文按
+  插件 `ide-main-craft-jsonl/34` 行结构转换成 jsonl（保留图片引用，过滤辅助消息），在 `codebuddy.db`
+  补目录记录并写入 `runtime_provider = cbc` + `conversation_runtime_sources`，然后**备份并彻底删除**
+  旧会话目录、索引条目、无正文无工作区的空壳索引与残留 `.index_bak.json` / 空工作区目录。
+  单条失败自动回滚该条新建的 jsonl、旧副本不动，可重复点击重试（幂等）。
+- 迁移同时自愈既有的 provider 错绑：对正文已在 jsonl、但 `runtime_provider` 仍为 `codebuddy-ide-4`
+  （插件会据此去旧 `history` 做 legacy 转换并报渲染失败）的目录行统一切到 `cbc`。
+  新增 Tauri 命令 `tool_sessions_migrate_to_v51`。
+- jsonl 生成严格对齐插件 5.1 自身的 `createHistoryProviderData` / `create*Record` /
+  `createConversationHistoryStream`：`providerData` 只写 5.1 认识的字段（含 `agent`、
+  `conversationRequestId`、`messageId`、`rawUsage` 等，不再原样塞旧 `extra`）；`createdAt`
+  的 ISO8601 字符串按真实毫秒解析并强制单调递增；`parentId` 逐行链式；assistant 文本行带
+  `status: "completed"`；`reasoning` 带 `rawContent`；`function_call_result` 带
+  `output: {type:"text",text}` 与 `providerData.toolResult`；每个请求收尾写 `acp-terminal-state`。
+  这修复了「列表能看到标题、点进去只剩用户提问不显示助手回复 / 工具调用」的渲染缺漏。
+- 修复 `cli_project_dir_name` 盘符未小写归一的问题，与插件生成的 `e-project-...` 目录名一致
+  （区分大小写的文件系统上也能正确读取正文）。
+- 回归基线：`cargo test --lib` 196 通过、`cargo check --all-targets` 通过、`npx tsc --noEmit` 通过、
+  `npx vitest run` 73 通过、`npm run build` 通过。
+
 ## [0.4.1] — 全平台会话去重 · 空间级联一致性修复
 
 ### 新增（全平台会话管理去重）

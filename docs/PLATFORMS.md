@@ -202,7 +202,7 @@ Pi、Oh My Pi、Kimi Code、Grok Build 暂无官方图标素材，**不在仓库
 |---|---|---|---|
 | WorkBuddy（国内版） | `~/.workbuddy`（登录态 `auth/workbuddy-desktop.info`） | `workbuddy.db` · `projects/*/*.jsonl` | 原生空间（数据库实体）；任务分组同库 |
 | WorkBuddy（国际版） | `~/.workbuddy-ai`（`auth/workbuddy-desktop-ai.info`） | 同上 | 同上 |
-| CodeBuddy IDE | `%APPDATA%\CodeBuddy CN` / `%APPDATA%\CodeBuddy`（`User\globalStorage\state.vscdb`，Safe Storage 加密） | `%LOCALAPPDATA%\CodeBuddyExtension\Data\<uid>\CodeBuddyIDE\`（历史索引 `index.json` + `codebuddy.db` + 会话消息目录） | 空间按工作目录归属（`tool-spaces.json`）；软删写 `codebuddy.db.deleted_at` |
+| CodeBuddy IDE | `%APPDATA%\CodeBuddy CN` / `%APPDATA%\CodeBuddy`（`User\globalStorage\state.vscdb`，Safe Storage 加密） | `%LOCALAPPDATA%\CodeBuddyExtension\Data\<uid>\CodeBuddyIDE\`（旧版 `history/<wsHash>/<cid>/messages/*.json` + `index.json`；插件 5.1 起为 `codebuddy.db` 索引 + `~/.codebuddy/projects/<cwd编码>/<cid>.jsonl` 正文） | 空间按工作目录归属（`tool-spaces.json`）；软删写 `codebuddy.db.deleted_at`，彻底删除同时清理 5.1 jsonl |
 | CodeBuddy CLI | `~/.codebuddy/settings.json`（`env.CODEBUDDY_AUTH_TOKEN`）、`~/.codebuddy-rotate/state.json`、`~/.codebuddy/local_storage` | `~/.codebuddy/projects/<编码 cwd>/<sid>.jsonl`、`<sid>/` 侧目录、`~/.codebuddy/file-history/<sid>/` | 软删移文件到 `~/.nexum/trash/tool-sessions-cli/` |
 | VS Code CodeBuddy 插件 | `%APPDATA%\Code`（`User\globalStorage\state.vscdb`，key `Tencent-Cloud.coding-copilot.new.accessToken`） | `%LOCALAPPDATA%\CodeBuddyExtension\Data\<uid>\VSCode\`（同 IDE 结构） | 同 IDE |
 | Claude Code | `~/.claude`（`.credentials.json` / `config.json` / `settings.json`，账号信息 `~/.claude.json`） | `~/.claude/projects/<project_slug>/<sid>.jsonl`（+ 同名侧目录） | 改工作目录搬桶；文件型回收站 |
@@ -240,3 +240,23 @@ Pi、Oh My Pi、Kimi Code、Grok Build 暂无官方图标素材，**不在仓库
   CLI 保留 `settings.json` 中除 `env.CODEBUDDY_AUTH_TOKEN` / 档位环境外的全部字段，写入失败会回滚。
 - **进程处理**：IDE / VS Code 运行中未勾选重启时拒绝写入；勾选后先优雅关闭（VS Code 绝不强杀，
   超时即报错并在编辑器由我们关闭时尽量重新打开）；CLI 关闭后写入并回读校验。
+
+### 插件 5.1（catalog）兼容与旧会话迁移
+
+- `vscode-ext` / `codebuddy-ide` 两源共用扩展数据根与 5.1 catalog：目录表 `conversations` 的
+  `workspace_key = "uri-v1:" + workspace_uri`，`workspace_uri` 形如 `file:///E%3A/project/...`；
+  `catalog_metadata.head_revision` 单调递增作为乐观锁 revision。
+- 正文目录名由 `cli_project_dir_name(cwd)` 生成（盘符小写、去掉 `:`，把 `\` / `/` 换 `-`），例如
+  `e:/project/qinglong/MyTask/chinaMobile` → `e-project-qinglong-MyTask-chinaMobile`，与插件一致。
+- **provider 语义**：`runtime_provider = 'cbc'` 才读 `~/.codebuddy/projects/<cwd>/<cid>.jsonl`；
+  `'codebuddy-ide-4'` 会让插件在打开会话时去旧 `history` 目录做 legacy 转换。凡迁移成 jsonl 的
+  会话必须写 `cbc` 并登记 `conversation_runtime_sources`，否则列表可见标题但点开正文报错。
+- 工具会话页的「迁移到 5.1」（`tool_sessions_migrate_to_v51`）会把旧 `history` 会话正文按
+  `ide-main-craft-jsonl/34` 行结构转成 jsonl、补 db 行、修正 provider 绑定，再备份并彻底删除
+  旧目录 / 索引条目 / 空壳索引 / 残留 `.index_bak.json` / 空工作区目录；幂等且单条失败回滚。
+  备份输出到 `~/.nexum/backups/tool-sessions/<时间戳>-v51-migrate/`。
+- 生成 jsonl 时须与插件 5.1 自带转换器同构：规范化 `providerData`（`agent` / `conversationRequestId`
+  / `messageId` / `rawUsage` / `toolResult`）、解析 ISO8601 时间戳并保证单调、`parentId` 链式、
+  assistant 带 `status: "completed"`、`reasoning` 带 `rawContent`、`function_call_result` 带
+  `output: {type:"text",text}`、每个请求收尾写 `acp-terminal-state`；缺少这些字段会导致插件
+  只渲染用户提问而不显示助手回复与工具调用。

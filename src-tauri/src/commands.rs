@@ -521,6 +521,14 @@ pub async fn tool_sessions_restore(source: String, ids: Vec<String>) -> Result<V
     run_blocking(move || crate::tool_sessions::restore(&source, &ids)).await
 }
 
+/// 把旧版扩展历史会话批量迁移到插件 5.1（catalog）存储：
+/// 正文转 `~/.codebuddy/projects/<cwd>/<cid>.jsonl` + 补 `codebuddy.db` 目录记录，
+/// 迁完备份并彻底删除旧 `history` 副本。
+#[tauri::command]
+pub async fn tool_sessions_migrate_to_v51(source: String) -> Result<Value, String> {
+    run_blocking(move || crate::tool_sessions::migrate_to_v51(&source)).await
+}
+
 /// 工具平台会话去重预览（只读扫描正文指纹，不改写平台数据）。
 #[tauri::command]
 pub async fn tool_sessions_dedup_preview(

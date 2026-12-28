@@ -340,6 +340,27 @@ export interface DedupRunReport {
   backup?: string | null;
 }
 
+/** 旧版扩展历史会话 → 插件 5.1（catalog）存储的批量迁移结果。 */
+export interface ToolV51MigrateResult {
+  ok: boolean;
+  source: string;
+  /** 本次完成迁移（写正文 / 补目录记录 / 清理旧副本）的会话数 */
+  migrated: number;
+  /** 其中「db 已有目录记录、旧正文已不存在、仅清理僵尸索引条目」的会话数 */
+  cleanedOnly: number;
+  /** 本次新写入 5.1 jsonl 正文的会话数 */
+  jsonlWritten: number;
+  /** 本次新补进 codebuddy.db 的目录记录数 */
+  rowsInserted: number;
+  /** 本次修正 5.1 jsonl 正文运行时绑定（runtime_provider -> cbc）的会话数 */
+  runtimeRepaired?: number;
+  /** 本次清理掉的旧 history 副本数（目录 + 索引条目） */
+  legacyCleaned: number;
+  skipped: { id: string; reason: string }[];
+  failed: { id: string; error: string }[];
+  backup?: string | null;
+}
+
 /** 工具平台 / AI Agent 平台的通用去重预览（与 WorkBuddy `DedupPreview` 主体同构）。 */
 export type SessionDedupPreview = Omit<DedupPreview, "variant" | "uid">;
 
@@ -1026,6 +1047,10 @@ export const api = {
   /** 从回收站恢复扩展会话。 */
   toolSessionsRestore: (source: string, ids: string[]) =>
     invoke<{ ok: boolean; changed: number }>("tool_sessions_restore", { source, ids }),
+  /** 把旧版扩展历史会话批量迁移到插件 5.1（catalog）存储：写 jsonl 正文 + 补 codebuddy.db 目录记录；
+   *  迁移成功后备份并彻底删除旧 history 副本。幂等，可重复调用。 */
+  toolSessionsMigrateToV51: (source: string) =>
+    invoke<ToolV51MigrateResult>("tool_sessions_migrate_to_v51", { source }),
   /** 去重预览（只读扫描正文指纹）；传入 uid 时只扫描该账号。 */
   toolSessionsDedupPreview: (source: string, uid?: string) =>
     invoke<SessionDedupPreview>("tool_sessions_dedup_preview", { source, uid: uid ?? null }),

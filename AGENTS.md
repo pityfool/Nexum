@@ -9,9 +9,9 @@ Nexum 是 Tauri v2 桌面应用（Rust 后端 `src-tauri/` + React/TS 前端 `sr
 `docs/cc-switch-adaptation.md`、`CHANGELOG.md`。
 
 ```bash
-cd src-tauri && cargo test --lib          # 后端单测（当前基线 ≥ 173 passed）
+cd src-tauri && cargo test --lib          # 后端单测（当前基线 195 passed）
 cd src-tauri && cargo check --all-targets # 后端全目标编译告警检查
-npm test                                  # 前端单测（Vitest：tests/*.test.ts，当前基线 70 passed）
+npm test                                  # 前端单测（Vitest：tests/*.test.ts，当前基线 73 passed）
 npx tsc --noEmit                          # 前端类型检查
 npm run build                             # 前端构建
 ```
@@ -24,6 +24,26 @@ npm run build                             # 前端构建
 - 平台无原生空间实体时，空间定义由 Nexum 维护（`~/.nexum/tool-spaces.json`），但这只是索引层；
   空间级操作必须级联落到平台会话模块（见下节）。
 - 不把「纳入空间」「只读打开」这类弱语义重新加回来；用户明确要求「会话管理 / 空间管理都是完整 CRUD」。
+
+## 插件 5.1（VS Code / CodeBuddy IDE）存储约定
+
+- 两代存储必须同时兼容：旧版 `<ext_root>/<uid>/<seg>/<ns>/history/<wsHash>/<cid>/messages/*.json`，
+  插件 5.1 的目录索引 `codebuddy.db.conversations` + 正文
+  `~/.codebuddy/projects/<cli_project_dir_name(cwd)>/<cid>.jsonl`。`cli_project_dir_name` 必须先按
+  `fs_path_norm` 把盘符小写、去尾分隔符，否则在区分大小写的文件系统上目录对不上插件。
+- **runtime_provider 决定正文读取方**：`cbc` → 读 5.1 jsonl；`codebuddy-ide-4` → 触发插件的
+  legacy materialization 去读旧 `history` 目录。凡是把正文转成 jsonl / 删除旧 history 副本的会话，
+  `conversations.runtime_provider` **必须为 `cbc`** 且登记 `conversation_runtime_sources`，
+  否则列表能显示标题但点开会报「legacy body materialization failed」。
+- 迁移引擎 `tool_sessions::migrate_to_v51` 幂等：先写 jsonl / 补 db 行，成功后再备份并删旧目录与索引；
+  单条失败回滚新写的 jsonl、保留旧副本；同时自愈已迁移/插件导入行的 provider 错绑。
+  任何写回前都备份 `codebuddy.db` 与被删目录。
+- **jsonl 行结构必须与插件 5.1 自身转换器同构**（`convert_ext_conv_to_jsonl`）：`providerData` 按插件
+  `createHistoryProviderData(extra)` 映射，绝不把旧 `extra` 原样塞进去；ISO8601 `createdAt` 解析成
+  毫秒并强制单调；`parentId` 逐行链式；assistant `message` 带 `status: "completed"` 与
+  `providerData.messageId`；`reasoning` 用 `rawContent`；`function_call_result` 同时写
+  `output: {type:"text",text}` 与 `providerData.toolResult`；每个请求结束写 `acp-terminal-state`。
+  否则插件侧会出现「标题可见、正文只显示用户提问、助手回复与工具调用丢失」。
 
 ## 空间级 CRUD 约定（必须遵守，细则见 `docs/SPACE_CRUD.md`）
 

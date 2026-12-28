@@ -164,7 +164,7 @@ pub fn cwd_label(cwd: &str) -> String {
 pub fn plan_with(members: Vec<DedupMember>, sigs: Vec<Option<String>>) -> DedupPlan {
     let mut kept: Vec<DedupMember> = Vec::with_capacity(members.len());
     let mut kept_sigs: Vec<Option<String>> = Vec::with_capacity(sigs.len());
-    for (m, sig) in members.into_iter().zip(sigs.into_iter()) {
+    for (m, sig) in members.into_iter().zip(sigs) {
         if sig.is_none() && m.title.trim().is_empty() {
             continue;
         }
@@ -523,7 +523,7 @@ mod tests {
 
     #[test]
     fn collect_messages_follows_pages_in_order() {
-        let pages = vec![
+        let pages = [
             json!({ "found": true, "hasMore": true, "nextCursor": 2, "messages": [
                 { "role": "user", "text": "第三句" }, { "role": "assistant", "text": "回答三" }
             ]}),

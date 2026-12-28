@@ -20,6 +20,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
+      - run: npm test
       - run: npm run build:desktop
 
   rust:
@@ -46,7 +47,7 @@ jobs:
         run: cargo test --all-features
       - name: cargo clippy
         working-directory: src-tauri
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --all-features -- -D warnings
 
   # 跨平台编译 + 测试校验：release 会在 macOS / Linux 上构建，这里提前在 PR / master
   # 上跑一遍，尽早发现只在非 Windows 平台暴露的编译或测试问题（如依赖 cfg 作用域、路径处理）。

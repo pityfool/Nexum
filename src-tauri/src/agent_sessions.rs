@@ -4440,10 +4440,13 @@ fn sha256_hex(text: &str) -> String {
 ///
 /// 先把目标桶的主文件 / 侧目录冲突全部预检完，再改写 JSONL、最后搬移；任何冲突都在写入前报错，
 /// 侧目录搬移失败时把已搬走的主文件搬回原处，避免留下半完成状态。
+/// 目标桶 / 目标文件 / 侧目录搬移计划。
+type MovePlan = (PathBuf, PathBuf, Option<(PathBuf, PathBuf)>);
+
 fn apply_claude_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
     let src = &s.read_path;
-    let mut move_plan: Option<(PathBuf, PathBuf, Option<(PathBuf, PathBuf)>)> = None;
+    let mut move_plan: Option<MovePlan> = None;
     if let Some(root) = src
         .ancestors()
         .find(|a| a.file_name().and_then(|n| n.to_str()) == Some("projects"))
@@ -6042,7 +6045,11 @@ mod tests {
         let side = tmp.path.join(".claude/projects/E--proj/sess-c");
         write_file(&side.join("keep.txt"), "side");
         let dest_bucket = tmp.path.join(".claude/projects").join(project_slug("E:/work/new"));
-        write_file(&dest_bucket.join("sess-c.jsonl"), "occupied");
+        // 冲突文件带不同 sessionId，避免扫描时与源会话产生同 sid 歧义（遍历顺序随文件系统变化）
+        write_file(
+            &dest_bucket.join("sess-c.jsonl"),
+            r#"{"type":"user","sessionId":"sess-occupied","cwd":"E:/work/other"}"#,
+        );
 
         let err = set_workspace_with_env(&env, "claude-code", "sess-c", "E:/work/new").unwrap_err();
         assert!(err.contains("已存在同名会话文件"), "err={err}");
@@ -7575,7 +7582,7 @@ CREATE TABLE part (message_id TEXT, session_id TEXT, sequence INTEGER, data TEXT
         assert!(fs::read_to_string(&claude).unwrap().contains("custom-title"));
         assert_eq!(find_item(&list_items(&env), "claude-code", "claude-t")["title"], "Claude 原生标题");
         // 原生写回成功后本地覆盖层被清空
-        assert!(load_state(&env.state_path).sessions.get("claude-code|claude-t").is_none());
+        assert!(!load_state(&env.state_path).sessions.contains_key("claude-code|claude-t"));
         let r = set_title_with_env(&env, "claude-code", "claude-t", "").unwrap();
         assert_eq!(r["native"], true);
         assert!(!fs::read_to_string(&claude).unwrap().contains("custom-title"));

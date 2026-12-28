@@ -10,6 +10,7 @@ import { useFeedback } from "@/lib/hooks";
 import { folderKey, toolSourceOf } from "@/lib/platformManifest";
 import { createToolSessionAdapter, type ToolSessionMeta } from "@/lib/adapters/toolSessionAdapter";
 import { ScopeBarShell } from "./AccountScope";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { MergeIcon } from "./icons";
 import { SessionDedupDialog } from "./SessionDedupDialog";
 import { SessionEditDialog } from "./SessionEditDialog";
@@ -43,12 +44,17 @@ export function ToolSessionsPage({ platformId }: { platformId: string }) {
   const [dedupData, setDedupData] = useState<SessionDedupPreview | null>(null);
   const [dedupRunning, setDedupRunning] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
+  // 旧会话 → 插件 5.1（catalog）格式迁移确认
+  const [v51Open, setV51Open] = useState(false);
+  const [v51Busy, setV51Busy] = useState(false);
+  const isExtSource = source === "vscode-ext" || source === "codebuddy-ide";
 
   useEffect(() => {
     setUidFilter("all");
     setMigrateResult(null);
     setDedupOpen(false);
     setDedupData(null);
+    setV51Open(false);
   }, [platformId]);
 
   const filters = useMemo(() => ({ uid: uidFilter }), [uidFilter]);
@@ -89,6 +95,33 @@ export function ToolSessionsPage({ platformId }: { platformId: string }) {
     }
   }
 
+  async function runV51Migrate() {
+    if (v51Busy) return;
+    setV51Busy(true);
+    try {
+      const r = await api.toolSessionsMigrateToV51(source);
+      setV51Open(false);
+      const parts: string[] = [];
+      if (r.migrated > 0) parts.push(`已把 ${r.migrated} 条旧会话迁到插件 5.1 格式`);
+      if (r.jsonlWritten > 0) parts.push(`新写正文 ${r.jsonlWritten} 条`);
+      if (r.rowsInserted > 0) parts.push(`补目录记录 ${r.rowsInserted} 条`);
+      if (r.runtimeRepaired && r.runtimeRepaired > 0)
+        parts.push(`修复 ${r.runtimeRepaired} 条 5.1 正文关联`);
+      if (r.legacyCleaned > 0) parts.push(`已备份并清除 ${r.legacyCleaned} 条旧副本`);
+      if (r.cleanedOnly > 0) parts.push(`其中 ${r.cleanedOnly} 条仅清理了旧索引残留`);
+      if (r.skipped.length > 0) parts.push(`${r.skipped.length} 条跳过（${r.skipped[0]?.reason ?? "无工作区信息"}）`);
+      if (r.failed.length > 0) parts.push(`${r.failed.length} 条失败（${r.failed[0]?.error ?? "未知错误"}）`);
+      const msg = parts.length > 0 ? parts.join("，") : "没有需要迁移的旧会话";
+      if (r.failed.length > 0) fb.fail(new Error(msg));
+      else fb.ok(msg);
+      setReloadKey((k) => k + 1);
+    } catch (e) {
+      fb.fail(e);
+    } finally {
+      setV51Busy(false);
+    }
+  }
+
   return (
     <SessionsView
       adapter={adapter}
@@ -123,15 +156,27 @@ export function ToolSessionsPage({ platformId }: { platformId: string }) {
               </select>
             }
             right={
-              <Button
-                variant="soft"
-                title="扫描重复会话（同一段对话的多份副本），把多余副本移入回收站"
-                onClick={() => void openDedup()}
-                disabled={busy || dedupLoading}
-              >
-                <MergeIcon size={15} />
-                去重
-              </Button>
+              <>
+                {isExtSource ? (
+                  <Button
+                    variant="soft"
+                    title="把旧版 history 索引里的会话迁到插件 5.1 的 codebuddy.db + jsonl 格式，迁完备份并删除旧副本"
+                    onClick={() => setV51Open(true)}
+                    disabled={busy || v51Busy}
+                  >
+                    迁移到 5.1
+                  </Button>
+                ) : null}
+                <Button
+                  variant="soft"
+                  title="扫描重复会话（同一段对话的多份副本），把多余副本移入回收站"
+                  onClick={() => void openDedup()}
+                  disabled={busy || dedupLoading}
+                >
+                  <MergeIcon size={15} />
+                  去重
+                </Button>
+              </>
             }
           />
         );
@@ -185,6 +230,40 @@ export function ToolSessionsPage({ platformId }: { platformId: string }) {
       }
       renderExtra={() => (
         <>
+          <ConfirmDialog
+            open={v51Open}
+            title="迁移旧会话到插件 5.1 格式"
+            busy={v51Busy}
+            confirmLabel="开始迁移"
+            busyLabel="正在迁移…"
+            variant="primary"
+            width={560}
+            onCancel={() => setV51Open(false)}
+            onConfirm={() => void runV51Migrate()}
+          >
+            <div className="flex flex-col gap-2 text-[12.5px] leading-relaxed">
+              <span>
+                把仍停留在旧版 <code>history/index.json</code> 里的会话，统一迁移到插件 5.1
+                的存储格式：
+              </span>
+              <span>
+                · 正文转成 <code>~/.codebuddy/projects/&lt;工作区&gt;/&lt;会话ID&gt;.jsonl</code>
+                （与当前插件导出的行结构一致）；
+              </span>
+              <span>
+                · 在 <code>codebuddy.db</code> 补齐会话目录记录并绑定 <code>runtime_provider = cbc</code>
+                （否则插件点开时会去旧 history 找正文并报错），含标题 / 自定义标题 / 置顶 /
+                回收站状态，递增 revision；
+              </span>
+              <span>
+                · 迁移成功后，<b>备份并彻底删除旧版 history 会话目录与索引条目</b>，避免两套数据长期并存。
+              </span>
+              <span style={{ color: "var(--muted)" }}>
+                执行前会自动备份 codebuddy.db 与将被清理的旧会话目录到
+                ~/.nexum/backups/tool-sessions/；单条失败不会删除该条的旧副本，可重复点击重试（幂等）。
+              </span>
+            </div>
+          </ConfirmDialog>
           <SessionDedupDialog
             open={dedupOpen}
             loading={dedupLoading}

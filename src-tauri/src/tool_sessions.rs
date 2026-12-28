@@ -49,13 +49,15 @@ pub const SOURCE_CODEBUDDY_CLI: &str = "codebuddy-cli";
 // 六类操作的具体实现。新增来源 = 加一行 + 若干实现函数，上层命令与校验逻辑零改动。
 // ---------------------------------------------------------------------------
 
+type TranscriptFn = fn(&str, &str, Option<usize>, Option<usize>) -> Result<Value, String>;
+
 struct ToolAdapter {
     source: &'static str,
     label: &'static str,
     /// 扩展类来源在扩展数据根下的目录段（`VSCode` / `CodeBuddyIDE`），CLI 来源为 None。
     segment: Option<&'static str>,
     list: fn(&str, &ToolEnv) -> Result<Value, String>,
-    transcript: fn(&str, &str, Option<usize>, Option<usize>) -> Result<Value, String>,
+    transcript: TranscriptFn,
     update: fn(&ToolEnv, &str, &str, &Value) -> Result<Value, String>,
     delete: fn(&ToolEnv, &str, &[String], bool) -> Result<Value, String>,
     restore: fn(&ToolEnv, &str, &[String]) -> Result<Value, String>,
@@ -439,6 +441,10 @@ struct ExtDbMeta {
     deleted_at: Option<i64>,
     archived_at: Option<i64>,
     revision: i64,
+    created_at: i64,
+    last_message_at: i64,
+    #[allow(dead_code)]
+    runtime_provider: String,
 }
 
 /// 读取扩展 `codebuddy.db` 的会话元数据：`convId -> ExtDbMeta`。
@@ -454,7 +460,8 @@ fn load_ext_db_meta(db: &Path) -> HashMap<String, ExtDbMeta> {
     };
     let full = conn.prepare(
         "SELECT id, workspace, workspace_display_name, title, custom_title, pinned, pinned_at, \
-         deleted_at, archived_at, revision FROM conversations",
+         deleted_at, archived_at, revision, created_at, last_message_at, runtime_provider \
+         FROM conversations",
     );
     if let Ok(mut stmt) = full {
         if let Ok(rows) = stmt.query_map([], |r| {
@@ -470,6 +477,11 @@ fn load_ext_db_meta(db: &Path) -> HashMap<String, ExtDbMeta> {
                     deleted_at: r.get::<_, Option<i64>>(7)?,
                     archived_at: r.get::<_, Option<i64>>(8)?,
                     revision: r.get::<_, i64>(9)?,
+                    created_at: r.get::<_, Option<i64>>(10)?.unwrap_or(0),
+                    last_message_at: r.get::<_, Option<i64>>(11)?.unwrap_or(0),
+                    runtime_provider: r
+                        .get::<_, Option<String>>(12)?
+                        .unwrap_or_else(|| EXT_IDE_MAIN_RUNTIME_PROVIDER.to_string()),
                 },
             ))
         }) {
@@ -500,6 +512,9 @@ fn load_ext_db_meta(db: &Path) -> HashMap<String, ExtDbMeta> {
                         deleted_at: None,
                         archived_at: None,
                         revision: 0,
+                        created_at: 0,
+                        last_message_at: 0,
+                        runtime_provider: EXT_IDE_MAIN_RUNTIME_PROVIDER.to_string(),
                     },
                 );
             }
@@ -618,10 +633,15 @@ fn list_ext(source: &str, env: &ToolEnv) -> Result<Value, String> {
             "sessions": [],
         }));
     };
-    list_ext_at(source, root, &env.state_path)
+    list_ext_at(source, root, &env.cli_projects, &env.state_path)
 }
 
-fn list_ext_at(source: &str, root: &Path, state_path: &Path) -> Result<Value, String> {
+fn list_ext_at(
+    source: &str,
+    root: &Path,
+    cli_projects: &Path,
+    state_path: &Path,
+) -> Result<Value, String> {
     let segment = ext_segment(source).unwrap_or("VSCode");
     let state = load_local_state(state_path);
     let sessions_state = state.get("sessions").and_then(|v| v.as_object());
@@ -659,6 +679,12 @@ fn list_ext_at(source: &str, root: &Path, state_path: &Path) -> Result<Value, St
                 .filter(|p| p.is_dir())
                 .collect();
             ns_dirs.sort();
+            // 该账号下已有的命名空间目录（真实数据里 ns 就是 uid 本身）；db-only 会话复用第一个，
+            // 保证 session_key 与后续写操作（编辑 / 删除 / 迁移）在同一套定位规则下。
+            let ns_default = ns_dirs
+                .iter()
+                .find_map(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
+                .unwrap_or_else(|| uid.clone());
             for ns_dir in ns_dirs {
                 let ns = ns_dir
                     .file_name()
@@ -863,6 +889,127 @@ fn list_ext_at(source: &str, root: &Path, state_path: &Path) -> Result<Value, St
                             "canEdit": true,
                         }));
                     }
+                }
+            }
+
+            // 插件 5.1（catalog 版）会话：目录记录只在 `codebuddy.db`，正文在
+            // `~/.codebuddy/projects/<cwd 编码>/<convId>.jsonl`，旧版 `history` 索引里没有条目。
+            // 按 db 行补录，保证 5.1 会话在会话管理 / 空间归属 / 去重里统一可见。
+            if !db_meta.is_empty() {
+                let mut known_ids: HashSet<String> = sessions
+                    .iter()
+                    .filter(|s| s.get("uid").and_then(Value::as_str) == Some(uid.as_str()))
+                    .filter_map(|s| {
+                        s.get("convId").and_then(Value::as_str).map(str::to_string)
+                    })
+                    .collect();
+                let mut db_ids: Vec<&String> = db_meta.keys().collect();
+                db_ids.sort();
+                for conv_id in db_ids {
+                    if !known_ids.insert(conv_id.clone()) {
+                        continue;
+                    }
+                    let meta = &db_meta[conv_id];
+                    let Some(workspace) = meta
+                        .workspace
+                        .clone()
+                        .map(|w| w.trim().to_string())
+                        .filter(|w| !w.is_empty())
+                    else {
+                        continue;
+                    };
+                    let ws = ext_workspace_hash(&workspace);
+                    let ns = ns_default.clone();
+                    let session_key = composite_key(source, &uid, &ns, &ws, conv_id);
+                    let jsonl = ext_jsonl_path(cli_projects, &workspace, conv_id);
+                    let jsonl_exists = jsonl.is_file();
+                    let conv_dir = root
+                        .join(&uid)
+                        .join(segment)
+                        .join(&ns)
+                        .join("history")
+                        .join(&ws)
+                        .join(conv_id);
+                    let cli = if jsonl_exists {
+                        Some(scan_cli_session(&jsonl))
+                    } else {
+                        None
+                    };
+                    let (msg_count, first_line_title) = match &cli {
+                        Some(info) => (
+                            info.message_count,
+                            info.first_user_text
+                                .as_deref()
+                                .map(|t| truncate_chars(t.lines().next().unwrap_or(t), 60))
+                                .filter(|t| !t.is_empty()),
+                        ),
+                        None => {
+                            let (count, first_id) = read_conv_index(&conv_dir);
+                            let title = first_id
+                                .and_then(|mid| read_ext_message(&conv_dir, &mid))
+                                .map(|m| clean_ext_user_text(&m.text))
+                                .map(|t| {
+                                    let first = t.lines().next().unwrap_or(t.as_str()).to_string();
+                                    truncate_chars(&first, 60)
+                                })
+                                .filter(|t| !t.is_empty());
+                            (count, title)
+                        }
+                    };
+                    let custom_title = meta
+                        .custom_title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let db_title = meta
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let cli_title = cli.as_ref().and_then(|i| i.title.clone());
+                    let auto_title = db_title
+                        .or(cli_title)
+                        .or(first_line_title)
+                        .unwrap_or_else(|| "未命名会话".to_string());
+                    let title = custom_title.clone().unwrap_or_else(|| auto_title.clone());
+                    let mut created_at = meta.created_at;
+                    if created_at <= 0 {
+                        created_at = cli.as_ref().map(|i| i.created_at).unwrap_or(0);
+                    }
+                    let mut last_message_at = meta.last_message_at;
+                    if last_message_at <= 0 {
+                        last_message_at = cli.as_ref().map(|i| i.last_ts).unwrap_or(created_at);
+                    }
+                    if last_message_at <= 0 {
+                        last_message_at = created_at;
+                    }
+                    sessions.push(json!({
+                        "id": session_key,
+                        "convId": conv_id,
+                        "source": source,
+                        "uid": uid,
+                        "accountLabel": uid_label(&uid),
+                        "title": title,
+                        "rawTitle": auto_title,
+                        "customTitle": custom_title,
+                        "workspace": workspace,
+                        "cwdLabel": last_segment(&workspace),
+                        "workspaceHash": ws,
+                        "createdAt": created_at,
+                        "lastMessageAt": last_message_at,
+                        "messageCount": msg_count,
+                        "type": "craft",
+                        "model": Value::Null,
+                        "pinned": meta.pinned,
+                        "pinnedAt": meta.pinned_at,
+                        "deletedAt": meta.deleted_at,
+                        "archived": meta.archived_at.is_some(),
+                        "dbBacked": true,
+                        "dirExists": jsonl_exists || conv_dir.is_dir(),
+                        "canEdit": true,
+                    }));
                 }
             }
         }
@@ -1392,6 +1539,8 @@ fn tool_transcript_payload(
 }
 
 /// 解析扩展会话正文（全量有效消息，分页交给 [`tool_transcript_payload`]）。
+/// 兼容两代存储：插件 5.1 的 `~/.codebuddy/projects/<cwd>/<convId>.jsonl` 优先；
+/// 老格式 `history/<ws>/<convId>/messages/*.json` 作为回退。
 fn transcript_ext(
     source: &str,
     uid: &str,
@@ -1405,12 +1554,14 @@ fn transcript_ext(
     let Some(root) = ext_data_root() else {
         return tool_transcript_payload(source, &session_id, false, Vec::new(), before, limit);
     };
-    transcript_ext_at(&root, source, uid, ns, ws, conv_id, before, limit)
+    let cli_projects = ToolEnv::real().cli_projects;
+    transcript_ext_at(&root, &cli_projects, source, uid, ns, ws, conv_id, before, limit)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn transcript_ext_at(
     root: &Path,
+    cli_projects: &Path,
     source: &str,
     uid: &str,
     ns: &str,
@@ -1420,6 +1571,14 @@ fn transcript_ext_at(
     limit: Option<usize>,
 ) -> Value {
     let session_id = composite_key(source, uid, ns, ws, conv_id);
+    // 5.1：正文已转为 jsonl（与 CLI 同一套解析器）；存在则优先，保证迁移前后展示一致。
+    if let Some(jsonl) = find_ext_jsonl(cli_projects, conv_id) {
+        let all = match std::fs::File::open(&jsonl) {
+            Ok(f) => crate::sessions::parse_transcript(BufReader::with_capacity(256 * 1024, f)),
+            Err(_) => Vec::new(),
+        };
+        return tool_transcript_payload(source, &session_id, true, all, before, limit);
+    }
     let segment = ext_segment(source).unwrap_or("VSCode");
     let conv_dir = root
         .join(uid)
@@ -1538,7 +1697,12 @@ pub fn transcript(
 // ---------------------------------------------------------------------------
 
 const EXT_UPDATED_BY: &str = "nexum";
+/// 旧版 history 目录会话：插件按此 provider 触发 legacy 转换读取旧目录正文。
 const EXT_IDE_MAIN_RUNTIME_PROVIDER: &str = "codebuddy-ide-4";
+/// 插件 5.1 的 jsonl 正文（`~/.codebuddy/projects/<cwd>/<cid>.jsonl`）对应 `cbc`。
+/// 若把 jsonl 正文的会话写成 `codebuddy-ide-4`，插件点开时会去旧 history 做
+/// legacy materialization 而失败，列表能显示标题但正文渲染报错。
+const EXT_V51_JSONL_RUNTIME_PROVIDER: &str = "cbc";
 const MAX_EXT_TITLE_CHARS: usize = 120;
 const MAX_CLI_TITLE_CHARS: usize = 200;
 
@@ -1654,6 +1818,35 @@ fn ext_index_path(root: &Path, source: &str, key: &ExtKey) -> Result<PathBuf, St
     Ok(ext_ws_dir(root, source, key)?.join("index.json"))
 }
 
+/// 插件 5.1（catalog 版）正文路径：`~/.codebuddy/projects/<cwd 编码>/<convId>.jsonl`。
+/// 与 CodeBuddy CLI 共用同一套 projects 根目录与目录命名规则（`cli_project_dir_name`）。
+fn ext_jsonl_path(cli_projects: &Path, workspace: &str, conv_id: &str) -> PathBuf {
+    cli_projects
+        .join(cli_project_dir_name(workspace))
+        .join(format!("{conv_id}.jsonl"))
+}
+
+/// 按 convId 在 `~/.codebuddy/projects` 下查找 5.1 正文文件（不依赖是否知道工作区路径）。
+fn find_ext_jsonl(cli_projects: &Path, conv_id: &str) -> Option<PathBuf> {
+    let file_name = format!("{conv_id}.jsonl");
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    let dirs = std::fs::read_dir(cli_projects).ok()?;
+    for d in dirs.flatten() {
+        let path = d.path().join(&file_name);
+        if !path.is_file() {
+            continue;
+        }
+        let mtime = path
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+            best = Some((mtime, path));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 /// 历史索引与正文里能拿到的会话信息（用于列表兜底与补建目录记录）。
 struct ExtConvCtx {
     name: String,
@@ -1680,6 +1873,41 @@ fn inspect_ext_conv(root: &Path, source: &str, key: &ExtKey) -> Result<ExtConvCt
         .cloned();
     let conv_dir_exists = conv_dir.is_dir();
     if entry.is_none() && !conv_dir.join("index.json").is_file() {
+        // 插件 5.1（catalog 版）的会话只落在 `codebuddy.db` + `~/.codebuddy/projects/<cwd>/<cid>.jsonl`，
+        // 历史目录下没有索引条目也没有正文目录；这里用目录记录兜底，让重命名 / 删除 / 迁移等写操作照常可用。
+        if let Ok(dbp) = ext_db_path(root, source, &key.uid) {
+            if dbp.is_file() {
+                let flags =
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                if let Ok(conn) = Connection::open_with_flags(&dbp, flags) {
+                    if let Ok(Some(row)) = fetch_ext_row(&conn, &key.uid, &key.conv_id) {
+                        let workspace = row
+                            .workspace
+                            .clone()
+                            .filter(|w| !w.trim().is_empty())
+                            .or_else(|| decode_ns_workspace(&key.ns));
+                        let name = row
+                            .custom_title
+                            .clone()
+                            .or_else(|| row.title.clone())
+                            .unwrap_or_default();
+                        let created_at = row.created_at;
+                        let mut last_message_at = row.last_message_at;
+                        if last_message_at <= 0 {
+                            last_message_at = created_at;
+                        }
+                        return Ok(ExtConvCtx {
+                            name,
+                            created_at,
+                            last_message_at,
+                            kind: "craft".to_string(),
+                            workspace,
+                            conv_dir_exists: false,
+                        });
+                    }
+                }
+            }
+        }
         return Err("会话不存在：扩展历史目录中没有找到这条会话".to_string());
     }
     let idx_name = entry
@@ -1738,7 +1966,8 @@ fn fetch_ext_row(conn: &Connection, uid: &str, conv_id: &str) -> Result<Option<E
     let mut stmt = conn
         .prepare(
             "SELECT workspace, workspace_display_name, title, custom_title, pinned, pinned_at, \
-             deleted_at, archived_at, revision FROM conversations \
+             deleted_at, archived_at, revision, created_at, last_message_at, runtime_provider \
+             FROM conversations \
              WHERE id = ?1 AND user_id = ?2 LIMIT 1",
         )
         .map_err(db_err)?;
@@ -1754,6 +1983,12 @@ fn fetch_ext_row(conn: &Connection, uid: &str, conv_id: &str) -> Result<Option<E
             deleted_at: r.get(6).map_err(db_err)?,
             archived_at: r.get(7).map_err(db_err)?,
             revision: r.get(8).map_err(db_err)?,
+            created_at: r.get::<_, Option<i64>>(9).map_err(db_err)?.unwrap_or(0),
+            last_message_at: r.get::<_, Option<i64>>(10).map_err(db_err)?.unwrap_or(0),
+            runtime_provider: r
+                .get::<_, Option<String>>(11)
+                .map_err(db_err)?
+                .unwrap_or_else(|| EXT_IDE_MAIN_RUNTIME_PROVIDER.to_string()),
         })),
         None => Ok(None),
     }
@@ -2430,9 +2665,11 @@ fn hard_delete_ext(
         let state_entry_exists = state_get(&state, "sessions", &session_key)
             .map(|v| v.as_object().map(|o| !o.is_empty()).unwrap_or(false))
             .unwrap_or(false);
+        let jsonl = find_ext_jsonl(&env.cli_projects, &key.conv_id);
         if ctx.is_err()
             && !dbp.is_file()
             && !conv_dir.is_dir()
+            && jsonl.is_none()
             && !state_entry_exists
         {
             return Err("会话不存在：扩展历史目录中没有找到这条会话".to_string());
@@ -2494,6 +2731,30 @@ fn hard_delete_ext(
                 }
                 Ok(_) => warnings.push(format!("会话 {} 的本地历史路径不是普通目录，已跳过", key.conv_id)),
                 Err(_) => {}
+            }
+        }
+        // 5.1 正文：`~/.codebuddy/projects/<cwd 编码>/<convId>.jsonl` 及其配套文件
+        if let Some(jsonl) = jsonl {
+            let dst = backup_dir.join("cli").join(format!("{}.jsonl", key.conv_id));
+            if let Err(e) = copy_path(&jsonl, &dst) {
+                warnings.push(format!("会话 {} 的 5.1 正文备份失败：{e}", key.conv_id));
+            }
+            match remove_path(&jsonl) {
+                Ok(()) => {
+                    files_removed += 1;
+                    existed = true;
+                }
+                Err(e) => warnings.push(format!("会话 {} 的 5.1 正文删除失败：{e}", key.conv_id)),
+            }
+            let rollback = jsonl.with_file_name(format!("{}.file-rollback.ndjson", key.conv_id));
+            if rollback.is_file() {
+                let _ = remove_path(&rollback);
+            }
+            if let Some(parent) = jsonl.parent() {
+                let side = parent.join(&key.conv_id);
+                if side.is_dir() {
+                    let _ = remove_path(&side);
+                }
             }
         }
         if existed {
@@ -3187,8 +3448,12 @@ fn fs_path_norm(workspace: &str) -> String {
 }
 
 /// CLI 项目目录名：cwd 去掉 `:`，`\` 与 `/` 换成 `-`。
+///
+/// 先按 `fs_path_norm` 归一（盘符转小写、去尾分隔符），与插件 5.1 实际写出的目录名
+/// （`e-project-...` 而非 `E-project-...`）保持一致；否则大写盘符的路径在区分大小写的
+/// 文件系统上会算出另一个项目目录，插件读不到迁移过去 / 改写后的正文。
 pub fn cli_project_dir_name(cwd: &str) -> String {
-    cwd.trim().replace(':', "").replace(['\\', '/'], "-")
+    fs_path_norm(cwd).replace(':', "").replace(['\\', '/'], "-")
 }
 
 /// 迁移结果。
@@ -3316,6 +3581,50 @@ fn migrate_ext(
         warnings.push("未找到旧会话正文目录，仅更新索引 / 数据库".to_string());
     }
 
+    // 2.2) 插件 5.1 正文：`~/.codebuddy/projects/<cwd编码>/<convId>.jsonl`。
+    //      换工作区时与 db 行一起搬到新工作区对应的项目目录，并逐行改写 cwd；
+    //      两代正文并存时（旧 history 目录 + 5.1 jsonl）两边都迁，保证任一读取方都能找到。
+    let mut jsonl_moved = false;
+    if let Some(old_jsonl) = find_ext_jsonl(&env.cli_projects, &key.conv_id) {
+        let new_proj_dir = env.cli_projects.join(cli_project_dir_name(new_ws));
+        let new_jsonl = new_proj_dir.join(format!("{}.jsonl", key.conv_id));
+        if old_jsonl != new_jsonl {
+            if new_jsonl.exists() {
+                return Err(format!(
+                    "目标工作区已存在同名 5.1 会话文件：{}",
+                    new_jsonl.display()
+                ));
+            }
+            let backup_cli = backup_dir.join("cli");
+            std::fs::create_dir_all(&backup_cli)
+                .map_err(|e| format!("创建迁移备份目录失败：{e}"))?;
+            copy_path(&old_jsonl, &backup_cli.join(format!("{}.jsonl", key.conv_id)))?;
+            std::fs::create_dir_all(&new_proj_dir)
+                .map_err(|e| format!("创建目标项目目录失败：{e}"))?;
+            rewrite_cli_cwd(&old_jsonl, &new_jsonl, new_ws)?;
+            let old_rollback = old_jsonl.with_file_name(format!(
+                "{}.file-rollback.ndjson",
+                key.conv_id
+            ));
+            if old_rollback.is_file() {
+                let _ = move_path(
+                    &old_rollback,
+                    &new_proj_dir.join(format!("{}.file-rollback.ndjson", key.conv_id)),
+                );
+            }
+            if let Some(old_parent) = old_jsonl.parent() {
+                let old_side = old_parent.join(&key.conv_id);
+                if old_side.is_dir() {
+                    let _ = copy_path(&old_side, &backup_cli.join(&key.conv_id));
+                    let _ = move_path(&old_side, &new_proj_dir.join(&key.conv_id));
+                }
+            }
+            let _ = remove_path(&old_jsonl);
+            jsonl_moved = true;
+            steps.push(format!("5.1 会话正文已迁到 {}", new_jsonl.display()));
+        }
+    }
+
     // 2.5) 清理其它哈希目录里残留的同一条索引条目。
     //      历史迁移（或旧版本只搬目录没删旧索引）会让同一条会话同时挂在旧、新两个哈希目录里，
     //      列表里就会出现两条（旧的那条还读不到正文 / 工作区），这里顺手清干净。
@@ -3390,7 +3699,8 @@ fn migrate_ext(
         || index_changed
         || stale_indexes_cleaned > 0
         || db_updated
-        || msg_files_rewritten > 0;
+        || msg_files_rewritten > 0
+        || jsonl_moved;
     Ok(json!({
         "ok": true,
         "changed": changed,
@@ -3404,6 +3714,1125 @@ fn migrate_ext(
         "steps": steps,
         "warnings": warnings,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// 旧版扩展历史会话 → 插件 5.1（catalog）格式的批量迁移
+// ---------------------------------------------------------------------------
+
+/// 解析旧消息时间戳（毫秒整数、毫秒字符串或 RFC3339/ISO8601 字符串）。
+fn ext_ts_ms(v: &Value, fallback: i64) -> i64 {
+    if let Some(n) = v.as_i64() {
+        return if n > 0 { n } else { fallback };
+    }
+    if let Some(n) = v.as_u64() {
+        let n = n.min(i64::MAX as u64) as i64;
+        return if n > 0 { n } else { fallback };
+    }
+    if let Some(s) = v.as_str() {
+        if let Ok(n) = s.parse::<i64>() {
+            return if n > 0 { n } else { fallback };
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+            let ms = dt.timestamp_millis();
+            return if ms > 0 { ms } else { fallback };
+        }
+    }
+    fallback
+}
+
+fn ext_json_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// 提取工具结果的可读文本，供 `output` 与 `providerData.toolResult` 使用。
+fn ext_tool_output_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Object(_) => {
+            if let Some(s) = ext_json_str(v, "text").or_else(|| ext_json_str(v, "content")) {
+                return s.to_string();
+            }
+            serde_json::to_string(v).unwrap_or_default()
+        }
+        _ => String::new(),
+    }
+}
+
+/// 对齐插件 5.1 的 `createHistoryProviderData(extra)`：只输出 5.1 认识的字段，
+/// 不把旧版 extra（含庞大的 toolStatus 等）原样塞进 providerData。
+fn ext_history_provider_data(extra: &Value, message_id: Option<&str>) -> Value {
+    let mut pd = serde_json::Map::new();
+    pd.insert("agent".into(), json!("codebuddy-ide-4.x"));
+    if let Some(rid) = ext_json_str(extra, "requestId") {
+        pd.insert("conversationRequestId".into(), json!(rid));
+        pd.insert("rootRequestId".into(), json!(rid));
+    }
+    if let Some(m) = ext_json_str(extra, "modelId") {
+        pd.insert("model".into(), json!(m));
+        pd.insert("requestModelId".into(), json!(m));
+    }
+    if let Some(mn) = ext_json_str(extra, "modelName") {
+        pd.insert("requestModelName".into(), json!(mn));
+    }
+    if let Some(tid) = ext_json_str(extra, "traceId") {
+        pd.insert("traceId".into(), json!(tid));
+    }
+    let usage = extra.get("usage").filter(|v| v.is_object());
+    let mid = message_id
+        .or_else(|| ext_json_str(extra, "messageId"))
+        .or_else(|| usage.and_then(|u| ext_json_str(u, "messageId")));
+    if let Some(mid) = mid {
+        pd.insert("messageId".into(), json!(mid));
+    }
+    let stats = usage
+        .and_then(|u| u.get("stats"))
+        .or_else(|| extra.get("statsSnapshot"));
+    if let Some(st) = stats.filter(|v| v.is_object()) {
+        let mut raw = serde_json::Map::new();
+        for (src, dst) in [
+            ("inputTokens", "prompt_tokens"),
+            ("outputTokens", "completion_tokens"),
+            ("cachedInputTokens", "prompt_cache_hit_tokens"),
+            ("cacheWriteTokens", "prompt_cache_write_tokens"),
+            ("cacheMissTokens", "prompt_cache_miss_tokens"),
+            ("thinkingTokens", "completion_thinking_tokens"),
+            ("credit", "credit"),
+        ] {
+            if let Some(v) = st.get(src) {
+                raw.insert(dst.into(), v.clone());
+            }
+        }
+        if let (Some(i), Some(o)) = (
+            st.get("inputTokens").and_then(Value::as_i64),
+            st.get("outputTokens").and_then(Value::as_i64),
+        ) {
+            raw.insert("total_tokens".into(), json!(i + o));
+        }
+        if !raw.is_empty() {
+            pd.insert("rawUsage".into(), Value::Object(raw));
+        }
+    }
+    for key in [
+        "agentMessageCount",
+        "lastStepInputTokens",
+        "lastStepOutputTokens",
+        "lastStepCachedInputTokens",
+    ] {
+        if let Some(v) = extra.get(key) {
+            pd.insert(key.into(), v.clone());
+        }
+    }
+    Value::Object(pd)
+}
+
+type ExtTurn = (String, String, i64); // requestId, lastRecordId, lastTimestamp
+
+fn push_ext_jsonl_row(
+    out: &mut Vec<String>,
+    prev_id: &mut Option<String>,
+    turn: &mut Option<ExtTurn>,
+    last_ts: &mut i64,
+    conv_id: &str,
+    cwd: &str,
+    mut row: Value,
+    ts: i64,
+) -> Result<String, String> {
+    // 旧版消息偶有毫秒级时间倒挂；强制单调以免插件按 timestamp 排序后打乱轮次
+    let ts = ts.max(*last_ts);
+    *last_ts = ts;
+    let id = row
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if let Some(prev) = prev_id.clone() {
+        row["parentId"] = json!(prev);
+    } else if let Some(obj) = row.as_object_mut() {
+        obj.remove("parentId");
+    }
+    row["sessionId"] = json!(conv_id);
+    row["cwd"] = json!(cwd);
+    row["timestamp"] = json!(ts);
+    let line = serde_json::to_string(&row).map_err(|e| format!("序列化 jsonl 行失败：{e}"))?;
+    out.push(line);
+    *prev_id = Some(id.clone());
+    if let Some(t) = turn.as_mut() {
+        t.1 = id.clone();
+        t.2 = ts;
+    }
+    Ok(id)
+}
+
+fn close_ext_jsonl_turn(
+    out: &mut Vec<String>,
+    prev_id: &mut Option<String>,
+    turn: &mut Option<ExtTurn>,
+    conv_id: &str,
+    cwd: &str,
+) -> Result<(), String> {
+    let Some((rid, last_id, ts)) = turn.take() else {
+        return Ok(());
+    };
+    let line = serde_json::to_string(&json!({
+        "type": "acp-terminal-state",
+        "id": format!("{rid}:acp-terminal-state"),
+        "parentId": last_id,
+        "timestamp": ts,
+        "requestId": rid,
+        "rootRequestId": rid,
+        "stopReason": "end_turn",
+        "providerData": { "skipRun": true, "acpTerminalState": true },
+        "sessionId": conv_id,
+        "cwd": cwd,
+    }))
+    .map_err(|e| format!("序列化 turn 结束标记失败：{e}"))?;
+    out.push(line);
+    *prev_id = Some(format!("{rid}:acp-terminal-state"));
+    Ok(())
+}
+
+/// 把旧版扩展历史会话（`history/<ws>/<convId>/messages/*.json` + `index.json`）
+/// 转换为插件 5.1 的 jsonl 正文（`~/.codebuddy/projects/<cwd编码>/<convId>.jsonl`）。
+///
+/// 字段结构严格对齐插件 5.1 自带的 `createHistoryProviderData` /
+/// `createMessageRecord` / `createReasoningRecord` / `createFunctionCallRecord` /
+/// `createFunctionCallResultRecord` / `createAcpTerminalStateRecord`，
+/// 保证插件侧能完整渲染用户提问、助手回复、推理与工具调用。返回写入的 `message` 行数。
+#[allow(clippy::too_many_arguments)]
+fn convert_ext_conv_to_jsonl(
+    conv_dir: &Path,
+    conv_id: &str,
+    workspace: &str,
+    title: &str,
+    created_at: i64,
+    target: &Path,
+) -> Result<usize, String> {
+    let index = read_json(&conv_dir.join("index.json"))
+        .ok_or_else(|| "旧会话缺少 index.json，无法转换正文".to_string())?;
+    let entries = index
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let cwd = fs_path_norm(workspace).replace('\\', "/");
+    let fallback_created = if created_at > 0 {
+        created_at
+    } else {
+        db::now_ms()
+    };
+    // 会话元信息/标题的时间戳取最早一条消息的时间，避免与正文时间倒挂
+    let created = entries
+        .iter()
+        .filter_map(|e| e.get("id").and_then(Value::as_str))
+        .filter_map(|mid| read_json(&conv_dir.join("messages").join(format!("{mid}.json"))))
+        .map(|o| ext_ts_ms(&o["createdAt"], 0))
+        .filter(|t| *t > 0)
+        .min()
+        .unwrap_or(fallback_created);
+    let mut out: Vec<String> = Vec::new();
+    let mut prev_id: Option<String> = None;
+    let mut turn: Option<ExtTurn> = None;
+    let mut last_ts = created;
+    out.push(
+        serde_json::to_string(&json!({
+            "type": "session-meta",
+            "id": format!("{conv_id}-session-meta"),
+            "sessionId": conv_id,
+            "timestamp": created,
+            "meta": {
+                "codebuddy.ai/hostKind": "codebuddy-ide-4.x",
+                "codebuddy.ai/converterVersion": "ide-main-craft-jsonl/34",
+            },
+            "cwd": cwd,
+        }))
+        .map_err(|e| format!("序列化会话元信息失败：{e}"))?,
+    );
+    if !title.trim().is_empty() {
+        out.push(
+            serde_json::to_string(&json!({
+                "type": "ai-title",
+                "id": format!("{conv_id}-ai-title"),
+                "timestamp": created,
+                "title": title.trim(),
+                "aiTitle": title.trim(),
+                "sessionId": conv_id,
+                "cwd": cwd,
+            }))
+            .map_err(|e| format!("序列化会话标题失败：{e}"))?,
+        );
+    }
+    let text_of = |c: &Value| -> String {
+        match c {
+            Value::String(s) => s.clone(),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            _ => String::new(),
+        }
+    };
+    let mut message_rows = 0usize;
+    for entry in &entries {
+        let Some(mid) = entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(outer) = read_json(&conv_dir.join("messages").join(format!("{mid}.json"))) else {
+            continue;
+        };
+        let extra = match outer.get("extra") {
+            Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+            Some(v) => v.clone(),
+            None => Value::Null,
+        };
+        if extra
+            .get("isHelperMessage")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let inner = match outer.get("message") {
+            Some(Value::String(s)) => match serde_json::from_str::<Value>(s) {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
+            Some(v @ Value::Object(_)) => v.clone(),
+            _ => continue,
+        };
+        let role = inner
+            .get("role")
+            .and_then(|v| v.as_str())
+            .or_else(|| outer.get("role").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_string();
+        let ts = ext_ts_ms(&outer["createdAt"], fallback_created);
+        let content = inner.get("content").cloned().unwrap_or(Value::Null);
+        match role.as_str() {
+            "user" => {
+                close_ext_jsonl_turn(&mut out, &mut prev_id, &mut turn, conv_id, &cwd)?;
+                let raw = text_of(&content);
+                let cleaned = clean_ext_user_text(&raw);
+                let mut blocks: Vec<Value> = Vec::new();
+                if !cleaned.is_empty() {
+                    blocks.push(json!({ "type": "input_text", "text": cleaned }));
+                }
+                if let Value::Array(arr) = &content {
+                    for b in arr {
+                        let ty = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        if ty.contains("image") {
+                            // 保留原始图片引用（codebuddy-asset://...），只把类型名对齐 5.1 的 input_image
+                            let mut img = b.clone();
+                            img["type"] = json!("input_image");
+                            blocks.push(img);
+                        }
+                    }
+                }
+                if blocks.is_empty() {
+                    continue;
+                }
+                let id = push_ext_jsonl_row(
+                    &mut out,
+                    &mut prev_id,
+                    &mut turn,
+                    &mut last_ts,
+                    conv_id,
+                    &cwd,
+                    json!({
+                        "id": mid,
+                        "type": "message",
+                        "role": "user",
+                        "content": blocks,
+                        "providerData": ext_history_provider_data(&extra, None),
+                    }),
+                    ts,
+                )?;
+                let rid = ext_json_str(&extra, "requestId").unwrap_or(mid).to_string();
+                turn = Some((rid, id, ts));
+                message_rows += 1;
+            }
+            "assistant" => {
+                let mut text_blocks: Vec<Value> = Vec::new();
+                let mut calls: Vec<Value> = Vec::new();
+                let mut reasonings: Vec<String> = Vec::new();
+                let mut tool_results: Vec<Value> = Vec::new();
+                match &content {
+                    Value::String(s) => {
+                        if !s.trim().is_empty() {
+                            text_blocks.push(json!({ "type": "output_text", "text": s.trim() }));
+                        }
+                    }
+                    Value::Array(arr) => {
+                        for b in arr {
+                            let ty = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                            match ty {
+                                "reasoning" => {
+                                    if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
+                                        if !t.trim().is_empty() {
+                                            reasonings.push(t.to_string());
+                                        }
+                                    }
+                                }
+                                "tool-call" => calls.push(b.clone()),
+                                "tool-result" => tool_results.push(b.clone()),
+                                _ => {
+                                    if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
+                                        if !t.trim().is_empty() {
+                                            text_blocks.push(json!({
+                                                "type": "output_text",
+                                                "text": t
+                                            }));
+                                        }
+                                    } else if ty.contains("image") {
+                                        let mut img = b.clone();
+                                        img["type"] = json!("input_image");
+                                        text_blocks.push(img);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if !text_blocks.is_empty() {
+                    push_ext_jsonl_row(
+                        &mut out,
+                        &mut prev_id,
+                        &mut turn,
+                        &mut last_ts,
+                        conv_id,
+                        &cwd,
+                        json!({
+                            "id": mid,
+                            "type": "message",
+                            "role": "assistant",
+                            "content": text_blocks,
+                            "providerData": ext_history_provider_data(&extra, Some(mid)),
+                            "status": "completed",
+                        }),
+                        ts,
+                    )?;
+                    message_rows += 1;
+                }
+                for (i, r) in reasonings.iter().enumerate() {
+                    push_ext_jsonl_row(
+                        &mut out,
+                        &mut prev_id,
+                        &mut turn,
+                        &mut last_ts,
+                        conv_id,
+                        &cwd,
+                        json!({
+                            "id": format!("{mid}:reasoning:{i}"),
+                            "type": "reasoning",
+                            "rawContent": [{ "type": "reasoning_text", "text": r }],
+                            "content": [],
+                            "providerData": ext_history_provider_data(&extra, None),
+                        }),
+                        ts,
+                    )?;
+                }
+                for (i, c) in calls.iter().enumerate() {
+                    let args = match c.get("args") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()),
+                        None => "{}".to_string(),
+                    };
+                    push_ext_jsonl_row(
+                        &mut out,
+                        &mut prev_id,
+                        &mut turn,
+                        &mut last_ts,
+                        conv_id,
+                        &cwd,
+                        json!({
+                            "id": format!("{mid}:call:{i}"),
+                            "type": "function_call",
+                            "callId": c.get("toolCallId").and_then(|v| v.as_str()).unwrap_or(""),
+                            "name": c.get("toolName").and_then(|v| v.as_str()).unwrap_or(""),
+                            "arguments": args,
+                            "providerData": ext_history_provider_data(&extra, None),
+                        }),
+                        ts,
+                    )?;
+                }
+                for (i, r) in tool_results.iter().enumerate() {
+                    let text = ext_tool_output_text(&r["result"]);
+                    let mut pd = ext_history_provider_data(&extra, None);
+                    pd["toolResult"] = json!({ "content": text });
+                    push_ext_jsonl_row(
+                        &mut out,
+                        &mut prev_id,
+                        &mut turn,
+                        &mut last_ts,
+                        conv_id,
+                        &cwd,
+                        json!({
+                            "id": format!("{mid}:result:{i}"),
+                            "type": "function_call_result",
+                            "name": r.get("toolName").and_then(|v| v.as_str()).unwrap_or(""),
+                            "callId": r.get("toolCallId").and_then(|v| v.as_str()).unwrap_or(""),
+                            "status": "completed",
+                            "output": { "type": "text", "text": text },
+                            "providerData": pd,
+                        }),
+                        ts,
+                    )?;
+                }
+            }
+            "tool" => {
+                let mut results: Vec<Value> = Vec::new();
+                if let Value::Array(arr) = &content {
+                    for b in arr {
+                        if b.get("type").and_then(|v| v.as_str()) == Some("tool-result") {
+                            results.push(b.clone());
+                        }
+                    }
+                }
+                if results.is_empty() {
+                    let raw = text_of(&content);
+                    if !raw.trim().is_empty() {
+                        results.push(json!({
+                            "toolCallId": "",
+                            "toolName": "",
+                            "result": raw.trim()
+                        }));
+                    }
+                }
+                for (i, r) in results.iter().enumerate() {
+                    let text = ext_tool_output_text(&r["result"]);
+                    let mut pd = ext_history_provider_data(&extra, None);
+                    pd["toolResult"] = json!({ "content": text });
+                    push_ext_jsonl_row(
+                        &mut out,
+                        &mut prev_id,
+                        &mut turn,
+                        &mut last_ts,
+                        conv_id,
+                        &cwd,
+                        json!({
+                            "id": if results.len() == 1 {
+                                mid.to_string()
+                            } else {
+                                format!("{mid}:result:{i}")
+                            },
+                            "type": "function_call_result",
+                            "name": r.get("toolName").and_then(|v| v.as_str()).unwrap_or(""),
+                            "callId": r.get("toolCallId").and_then(|v| v.as_str()).unwrap_or(""),
+                            "status": "completed",
+                            "output": { "type": "text", "text": text },
+                            "providerData": pd,
+                        }),
+                        ts,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+    }
+    close_ext_jsonl_turn(&mut out, &mut prev_id, &mut turn, conv_id, &cwd)?;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目标项目目录失败：{e}"))?;
+    }
+    let tmp = target.with_extension("jsonl.nexum-tmp");
+    {
+        let f = std::fs::File::create(&tmp).map_err(|e| format!("创建 jsonl 失败：{e}"))?;
+        let mut w = BufWriter::new(f);
+        for line in &out {
+            w.write_all(line.as_bytes())
+                .and_then(|_| w.write_all(b"\n"))
+                .map_err(|e| format!("写入 jsonl 失败：{e}"))?;
+        }
+        w.flush().map_err(|e| format!("刷新 jsonl 失败：{e}"))?;
+    }
+    std::fs::rename(&tmp, target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("保存 jsonl 失败：{e}")
+    })?;
+    Ok(message_rows)
+}
+
+/// 按插件 5.1 catalog 的列语义插入一条会话目录记录（与插件自带 legacy 导入器一致）。
+#[allow(clippy::too_many_arguments)]
+fn insert_ext_catalog_row(
+    conn: &Connection,
+    uid: &str,
+    conv_id: &str,
+    workspace: &str,
+    kind: &str,
+    title: &str,
+    custom_title: Option<&str>,
+    created_at: i64,
+    last_message_at: i64,
+    pinned: bool,
+    pinned_at: Option<i64>,
+    deleted_at: Option<i64>,
+) -> Result<(), String> {
+    let (wkey, wuri, wauth, wdisplay) = workspace_identity(workspace)?;
+    let now = db::now_ms();
+    let created = if created_at > 0 { created_at } else { now };
+    let last = if last_message_at > 0 {
+        last_message_at
+    } else {
+        created
+    };
+    let kind = if kind.trim().is_empty() {
+        "craft"
+    } else {
+        kind.trim()
+    };
+    let title = truncate_chars(title.trim(), MAX_EXT_TITLE_CHARS);
+    let custom = custom_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, MAX_EXT_TITLE_CHARS));
+    let rev = next_revision(conn)?;
+    conn.execute(
+        "INSERT INTO conversations (id, user_id, workspace, workspace_key, workspace_uri, \
+         workspace_authority, workspace_display_name, type, title, custom_title, created_at, \
+         last_message_at, pinned, pinned_at, deleted_at, status, is_playground, revision, \
+         updated_by, runtime_provider, runtime_session_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'Pending', 0, \
+         ?16, ?17, ?18, ?19)",
+        params![
+            conv_id,
+            uid,
+            workspace.trim(),
+            wkey,
+            wuri,
+            wauth,
+            wdisplay,
+            kind,
+            title,
+            custom,
+            created,
+            last,
+            i64::from(pinned),
+            pinned_at,
+            deleted_at,
+            rev,
+            EXT_UPDATED_BY,
+            EXT_V51_JSONL_RUNTIME_PROVIDER,
+            conv_id,
+        ],
+    )
+    .map_err(db_err)?;
+    // 与插件 5.1 原生 cbc 会话一致：登记 runtime source（表不存在时忽略，不阻塞迁移）
+    let _ = conn.execute(
+        "INSERT OR IGNORE INTO conversation_runtime_sources \
+         (user_id, authority, provider, runtime_session_id, conversation_id, registered_at) \
+         VALUES (?1, '', ?2, ?3, ?3, ?4)",
+        params![uid, EXT_V51_JSONL_RUNTIME_PROVIDER, conv_id, db::now_ms()],
+    );
+    Ok(())
+}
+
+/// 把旧版扩展历史会话批量迁移到插件 5.1 的 catalog 存储（`codebuddy.db` + jsonl 正文），
+/// 迁移成功后备份并彻底删除旧副本（`history/<ws>/<convId>` 目录与 `index.json` 条目）。
+pub fn migrate_to_v51(source: &str) -> Result<Value, String> {
+    let env = ToolEnv::real();
+    migrate_to_v51_with_env(&env, source.trim())
+}
+
+fn migrate_to_v51_with_env(env: &ToolEnv, source: &str) -> Result<Value, String> {
+    let root = env.ext_root()?;
+    let segment = ext_segment(source).ok_or_else(|| unsupported_source_error(source))?;
+    let backup_dir = env.new_backup_dir("v51-migrate");
+    std::fs::create_dir_all(&backup_dir).map_err(|e| format!("创建迁移备份目录失败：{e}"))?;
+    let mut state = load_local_state(&env.state_path);
+    let mut state_dirty = false;
+
+    let mut migrated = 0usize;
+    let mut cleaned_only = 0usize;
+    let mut jsonl_written = 0usize;
+    let mut rows_inserted = 0usize;
+    let mut legacy_cleaned = 0usize;
+    let mut skipped: Vec<Value> = Vec::new();
+    let mut failed: Vec<Value> = Vec::new();
+    let mut backed_up_uids: HashSet<String> = HashSet::new();
+    let mut inserted_ids: HashSet<String> = HashSet::new();
+    let mut backup_path: Option<String> = None;
+
+    let mut uid_dirs: Vec<PathBuf> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    uid_dirs.sort();
+
+    for uid_dir in uid_dirs {
+        let uid = uid_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        if uid.is_empty() || uid.eq_ignore_ascii_case("Public") {
+            continue;
+        }
+        let seg_dir = uid_dir.join(segment);
+        if !seg_dir.is_dir() {
+            continue;
+        }
+        let dbp = seg_dir.join("codebuddy.db");
+        let db_meta = load_ext_db_meta(&dbp);
+        let mut ns_dirs: Vec<PathBuf> = std::fs::read_dir(&seg_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        ns_dirs.sort();
+        for ns_dir in ns_dirs {
+            let ns = ns_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let history = ns_dir.join("history");
+            if !history.is_dir() {
+                continue;
+            }
+            let mut ws_dirs: Vec<PathBuf> = std::fs::read_dir(&history)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            ws_dirs.sort();
+            for ws_dir in ws_dirs {
+                let ws = ws_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let index_path = ws_dir.join("index.json");
+                let ws_backup = backup_dir.join("legacy").join(&uid).join(&ns).join(&ws);
+                let Some(index_doc) = read_json(&index_path) else {
+                    // 索引已不在、只残留插件索引备份或空壳的目录顺手回收（先备份再删）
+                    cleanup_empty_history_ws(&ws_dir, &ws_backup);
+                    continue;
+                };
+                let convs = index_doc
+                    .get("conversations")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if convs.is_empty() {
+                    cleanup_empty_history_ws(&ws_dir, &ws_backup);
+                    continue;
+                }
+                for conv in &convs {
+                    let Some(cid) = conv
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                    else {
+                        continue;
+                    };
+                    let idx_name = conv
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let idx_is_custom = conv.get("nameSource").and_then(|v| v.as_str())
+                        == Some("user")
+                        && !idx_name.is_empty();
+                    let created_at = parse_ts(conv.get("createdAt"));
+                    let last_message_at = parse_ts(conv.get("lastMessageAt")).max(created_at);
+                    let kind = conv
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("craft")
+                        .to_string();
+                    let conv_dir = ws_dir.join(&cid);
+                    let session_key = composite_key(source, &uid, &ns, &ws, &cid);
+                    let st = state_get(&state, "sessions", &session_key).cloned();
+                    let local_custom = st
+                        .as_ref()
+                        .and_then(|v| v.get("customTitle"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let local_pinned = st
+                        .as_ref()
+                        .and_then(|v| v.get("pinned"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let local_pinned_at = st
+                        .as_ref()
+                        .and_then(|v| v.get("pinnedAt"))
+                        .and_then(|v| v.as_i64());
+                    let local_deleted = st
+                        .as_ref()
+                        .and_then(|v| v.get("deletedAt"))
+                        .and_then(|v| v.as_i64());
+                    let meta_opt = db_meta.get(&cid);
+                    let hint_ws = || -> Option<String> {
+                        if !conv_dir.is_dir() {
+                            return None;
+                        }
+                        let (_count, first_id) = read_conv_index(&conv_dir);
+                        let mid = first_id?;
+                        let msg = read_ext_message(&conv_dir, &mid)?;
+                        extract_workspace_hint(&msg.text)
+                    };
+                    let workspace = meta_opt
+                        .and_then(|m| m.workspace.clone())
+                        .filter(|w| !w.trim().is_empty())
+                        .or_else(|| decode_ns_workspace(&ns))
+                        .or_else(hint_ws);
+                    let Some(workspace) = workspace else {
+                        // 没有工作区信息：若旧正文目录与 5.1 正文都不存在（如插件迁移中断
+                        // 留下的空壳条目），既打不开也无从迁移，直接清掉索引残留；
+                        // 正文还在的保守跳过，不动数据。
+                        let has_body =
+                            conv_dir.is_dir() || find_ext_jsonl(&env.cli_projects, &cid).is_some();
+                        if !has_body && meta_opt.is_none() {
+                            let key = ExtKey {
+                                uid: uid.clone(),
+                                ns: ns.clone(),
+                                ws: ws.clone(),
+                                conv_id: cid.clone(),
+                            };
+                            match remove_conv_entry_from_index(root, source, &key) {
+                                Ok(_) => {
+                                    cleaned_only += 1;
+                                    legacy_cleaned += 1;
+                                    if state_remove(&mut state, "sessions", &session_key) {
+                                        state_dirty = true;
+                                    }
+                                }
+                                Err(e) => failed.push(json!({ "id": cid, "error": e })),
+                            }
+                        } else {
+                            skipped.push(json!({
+                                "id": cid,
+                                "reason": "无法确定工作区路径（历史索引与消息里都没有）"
+                            }));
+                        }
+                        continue;
+                    };
+                    let db_custom = meta_opt
+                        .and_then(|m| m.custom_title.clone())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let db_title = meta_opt
+                        .and_then(|m| m.title.clone())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let custom_title = db_custom
+                        .or(local_custom)
+                        .or_else(|| idx_is_custom.then(|| idx_name.clone()));
+                    let auto_title = db_title.unwrap_or_else(|| idx_name.clone());
+                    let target_jsonl = ext_jsonl_path(&env.cli_projects, &workspace, &cid);
+                    let had_jsonl = target_jsonl.is_file();
+                    let had_row = meta_opt.is_some() || inserted_ids.contains(&cid);
+                    let key = ExtKey {
+                        uid: uid.clone(),
+                        ns: ns.clone(),
+                        ws: ws.clone(),
+                        conv_id: cid.clone(),
+                    };
+
+                    // 正文已两处都找不到、但 db 里已有目录记录：只清理僵尸索引条目（如插件迁移中断留下的）
+                    if !conv_dir.is_dir() && !had_jsonl {
+                        if !had_row {
+                            skipped.push(json!({
+                                "id": cid,
+                                "reason": "旧正文目录已不存在，也没有 5.1 正文文件"
+                            }));
+                            continue;
+                        }
+                        match remove_conv_entry_from_index(root, source, &key) {
+                            Ok(_) => {
+                                cleaned_only += 1;
+                                legacy_cleaned += 1;
+                                if state_remove(&mut state, "sessions", &session_key) {
+                                    state_dirty = true;
+                                }
+                            }
+                            Err(e) => failed.push(json!({ "id": cid, "error": e })),
+                        }
+                        continue;
+                    }
+
+                    let outcome: Result<(bool, bool), String> = (|| {
+                        let mut wrote = false;
+                        if !had_jsonl {
+                            convert_ext_conv_to_jsonl(
+                                &conv_dir,
+                                &cid,
+                                &workspace,
+                                &auto_title,
+                                created_at,
+                                &target_jsonl,
+                            )?;
+                            wrote = true;
+                        }
+                        let mut inserted = false;
+                        if !had_row {
+                            let conn = db::open_rw(&dbp)?;
+                            if backed_up_uids.insert(uid.clone()) {
+                                let p = backup_ext_db(root, source, &uid, &backup_dir)?;
+                                backup_path = Some(p.to_string_lossy().to_string());
+                            }
+                            db::in_transaction(&conn, || {
+                                insert_ext_catalog_row(
+                                    &conn,
+                                    &uid,
+                                    &cid,
+                                    &workspace,
+                                    &kind,
+                                    &auto_title,
+                                    custom_title.as_deref(),
+                                    created_at,
+                                    last_message_at,
+                                    local_pinned,
+                                    local_pinned_at,
+                                    local_deleted,
+                                )
+                            })?;
+                            inserted = true;
+                        }
+                        // 旧副本：先备份整个旧会话目录，再删除目录与索引条目
+                        if conv_dir.is_dir() {
+                            let dst = backup_dir
+                                .join("legacy")
+                                .join(&uid)
+                                .join(&ns)
+                                .join(&ws)
+                                .join(&cid);
+                            copy_path(&conv_dir, &dst)?;
+                            std::fs::remove_dir_all(&conv_dir)
+                                .map_err(|e| format!("删除旧会话目录失败：{e}"))?;
+                        }
+                        remove_conv_entry_from_index(root, source, &key)?;
+                        if state_remove(&mut state, "sessions", &session_key) {
+                            state_dirty = true;
+                        }
+                        Ok((wrote, inserted))
+                    })();
+
+                    match outcome {
+                        Ok((wrote, inserted)) => {
+                            migrated += 1;
+                            legacy_cleaned += 1;
+                            if wrote {
+                                jsonl_written += 1;
+                            }
+                            if inserted {
+                                rows_inserted += 1;
+                                inserted_ids.insert(cid.clone());
+                            }
+                        }
+                        Err(e) => {
+                            // 失败回滚：删掉本次新建的 jsonl，旧副本保持原样，下次可重试
+                            if !had_jsonl && target_jsonl.is_file() {
+                                let _ = std::fs::remove_file(&target_jsonl);
+                            }
+                            failed.push(json!({ "id": cid, "error": e }));
+                        }
+                    }
+                }
+                // 该工作区旧索引已清空且没有其它文件时回收空目录（避免旧 history 残留一堆空壳）
+                cleanup_empty_history_ws(&ws_dir, &ws_backup);
+            }
+        }
+    }
+
+    if state_dirty {
+        save_local_state(&env.state_path, &state)?;
+    }
+    // 自愈：已迁移 / 插件历史导入产生但正文已在 5.1 jsonl 的会话，若 provider 仍指向
+    // 旧版 history 目录，插件打开时会触发 legacy materialization 失败，统一切回 cbc。
+    let runtime_repaired = repair_v51_runtime_links(env, source);
+    Ok(json!({
+        "ok": failed.is_empty(),
+        "source": source,
+        "migrated": migrated,
+        "cleanedOnly": cleaned_only,
+        "jsonlWritten": jsonl_written,
+        "rowsInserted": rows_inserted,
+        "runtimeRepaired": runtime_repaired,
+        "legacyCleaned": legacy_cleaned,
+        "skipped": skipped,
+        "failed": failed,
+        "backup": backup_path.unwrap_or_else(|| backup_dir.to_string_lossy().to_string()),
+    }))
+}
+
+/// 旧工作区索引清空后回收目录：把插件自己的 `.index_bak.json`（索引备份，留着可能被
+/// 插件当成恢复源让已迁移的会话「复活」）复制到备份目录后删掉，再移除 index.json 与目录。
+/// 返回是否做了回收。
+fn cleanup_empty_history_ws(ws_dir: &Path, ws_backup_dir: &Path) -> bool {
+    if !ws_dir.is_dir() {
+        return false;
+    }
+    let index_path = ws_dir.join("index.json");
+    if index_path.is_file() {
+        let empty = read_json(&index_path)
+            .and_then(|d| {
+                d.get("conversations")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.is_empty())
+            })
+            .unwrap_or(false);
+        if !empty {
+            return false;
+        }
+        if std::fs::remove_file(&index_path).is_err() {
+            return false;
+        }
+    } else {
+        // 没有 index.json：只有目录里仅剩 `.index_bak.json` 才继续，避免误删仍存有
+        // 会话正文目录（无索引）的工作区
+        let only_bak = std::fs::read_dir(ws_dir)
+            .map(|rd| {
+                rd.flatten()
+                    .all(|e| e.file_name().to_string_lossy() == ".index_bak.json")
+            })
+            .unwrap_or(false);
+        if !only_bak {
+            return false;
+        }
+    }
+    let bak = ws_dir.join(".index_bak.json");
+    if bak.is_file() {
+        if std::fs::create_dir_all(ws_backup_dir).is_ok()
+            && copy_path(&bak, &ws_backup_dir.join(".index_bak.json")).is_ok()
+        {
+            let _ = std::fs::remove_file(&bak);
+        }
+    }
+    let _ = std::fs::remove_dir(ws_dir);
+    true
+}
+
+/// 修复已迁移会话的运行时绑定：插件 5.1 按 `runtime_provider` 选择正文读取方式——
+/// `codebuddy-ide-4` 会去旧版 `history/<ws>/<convId>/messages` 做 legacy 转换，
+/// 而 `cbc` 才读 `~/.codebuddy/projects/<cwd>/<convId>.jsonl`。
+/// 对正文已在 jsonl、但 provider 仍指向旧版的目录行（含插件自己 `ide-main-history-import`
+/// 写入的行）切到 `cbc` 并登记 `conversation_runtime_sources`。返回修复条数。
+fn repair_v51_runtime_links(env: &ToolEnv, source: &str) -> usize {
+    let Ok(root) = env.ext_root() else {
+        return 0;
+    };
+    let Some(segment) = ext_segment(source) else {
+        return 0;
+    };
+    let mut repaired = 0usize;
+    let mut uid_dirs: Vec<PathBuf> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    uid_dirs.sort();
+    for uid_dir in uid_dirs {
+        let uid = uid_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        if uid.is_empty() || uid.eq_ignore_ascii_case("Public") {
+            continue;
+        }
+        let dbp = uid_dir.join(segment).join("codebuddy.db");
+        if !dbp.is_file() {
+            continue;
+        }
+        // 只读挑出候选，避免长时间占用写锁
+        let candidates: Vec<String> = {
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let Ok(ro) = Connection::open_with_flags(&dbp, flags) else {
+                continue;
+            };
+            let Ok(mut stmt) = ro.prepare(
+                "SELECT id FROM conversations WHERE deleted_at IS NULL \
+                 AND (runtime_provider IS NULL OR runtime_provider <> ?1)",
+            ) else {
+                continue;
+            };
+            stmt.query(params![EXT_V51_JSONL_RUNTIME_PROVIDER])
+                .ok()
+                .map(|mut rows| {
+                    let mut ids = Vec::new();
+                    while let Ok(Some(r)) = rows.next() {
+                        if let Ok(id) = r.get::<_, String>(0) {
+                            ids.push(id);
+                        }
+                    }
+                    ids
+                })
+                .unwrap_or_default()
+        };
+        let with_jsonl: Vec<String> = candidates
+            .into_iter()
+            .filter(|cid| {
+                find_ext_jsonl(&env.cli_projects, cid)
+                    .map(|p| p.is_file())
+                    .unwrap_or(false)
+            })
+            .collect();
+        if with_jsonl.is_empty() {
+            continue;
+        }
+        let Ok(conn) = db::open_rw(&dbp) else {
+            continue;
+        };
+        for cid in with_jsonl {
+            let res = db::in_transaction(&conn, || {
+                let rev = next_revision(&conn)?;
+                conn.execute(
+                    "UPDATE conversations \
+                     SET runtime_provider = ?1, runtime_session_id = ?2, revision = ?3, \
+                         updated_by = ?4 \
+                     WHERE id = ?5 AND user_id = ?6 AND deleted_at IS NULL \
+                     AND (runtime_provider IS NULL OR runtime_provider <> ?1)",
+                    params![
+                        EXT_V51_JSONL_RUNTIME_PROVIDER,
+                        cid,
+                        rev,
+                        EXT_UPDATED_BY,
+                        cid,
+                        uid
+                    ],
+                )
+                .map_err(db_err)?;
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO conversation_runtime_sources \
+                     (user_id, authority, provider, runtime_session_id, conversation_id, registered_at) \
+                     VALUES (?1, '', ?2, ?3, ?3, ?4)",
+                    params![uid, EXT_V51_JSONL_RUNTIME_PROVIDER, cid, db::now_ms()],
+                );
+                Ok(())
+            });
+            if res.is_ok() {
+                repaired += 1;
+            }
+        }
+    }
+    repaired
 }
 
 /// 把一个 ws 的 `index.json` 里的会话条目取出（`want` 为空表示全部取出）。
@@ -4194,7 +5623,7 @@ mod tests {
         }
 
         fn list(&self) -> Value {
-            list_ext_at("vscode-ext", &self.root, &self.env.state_path).unwrap()
+            list_ext_at("vscode-ext", &self.root, &self.env.cli_projects, &self.env.state_path).unwrap()
         }
 
         fn session(&self, conv: &str) -> Value {
@@ -4220,9 +5649,9 @@ mod tests {
         std::fs::rename(&vscode_seg, &ide_seg).unwrap();
 
         // 目录段隔离：vscode-ext 读取不到 CodeBuddyIDE 段；codebuddy-ide 能列出全部会话
-        let vs_list = list_ext_at("vscode-ext", &fx.root, &fx.env.state_path).unwrap();
+        let vs_list = list_ext_at("vscode-ext", &fx.root, &fx.env.cli_projects, &fx.env.state_path).unwrap();
         assert!(vs_list["sessions"].as_array().unwrap().is_empty());
-        let ide_list = list_ext_at("codebuddy-ide", &fx.root, &fx.env.state_path).unwrap();
+        let ide_list = list_ext_at("codebuddy-ide", &fx.root, &fx.env.cli_projects, &fx.env.state_path).unwrap();
         let sessions = ide_list["sessions"].as_array().unwrap();
         assert_eq!(sessions.len(), 2);
         let s = sessions
@@ -4236,6 +5665,7 @@ mod tests {
         // 正文读取走 CodeBuddyIDE 目录段
         let page = transcript_ext_at(
             &fx.root,
+            &fx.env.cli_projects,
             "codebuddy-ide",
             fx.uid,
             fx.ns,
@@ -4271,7 +5701,7 @@ mod tests {
         assert_eq!(title.as_deref(), Some("IDE 新标题"));
         assert_eq!(pinned, 1);
         drop(conn);
-        let ide_list = list_ext_at("codebuddy-ide", &fx.root, &fx.env.state_path).unwrap();
+        let ide_list = list_ext_at("codebuddy-ide", &fx.root, &fx.env.cli_projects, &fx.env.state_path).unwrap();
         let s = ide_list["sessions"]
             .as_array()
             .unwrap()
@@ -4285,7 +5715,7 @@ mod tests {
         let r = delete_with_env(&fx.env, "codebuddy-ide", std::slice::from_ref(&key), false)
             .unwrap();
         assert_eq!(r["changed"], 1);
-        let r = restore_with_env(&fx.env, "codebuddy-ide", &[key.clone()]).unwrap();
+        let r = restore_with_env(&fx.env, "codebuddy-ide", std::slice::from_ref(&key)).unwrap();
         assert_eq!(r["changed"], 1);
 
         // 迁移工作区：目录搬到 CodeBuddyIDE 段下的新 hash 目录，数据库 workspace 列同步改写
@@ -4300,7 +5730,7 @@ mod tests {
             .join(fx.conv_a);
         assert!(new_dir.is_dir(), "应搬到 CodeBuddyIDE 段的新工作区目录");
         assert!(new_dir.join("messages").join("m1.json").is_file());
-        let ide_list = list_ext_at("codebuddy-ide", &fx.root, &fx.env.state_path).unwrap();
+        let ide_list = list_ext_at("codebuddy-ide", &fx.root, &fx.env.cli_projects, &fx.env.state_path).unwrap();
         let s = ide_list["sessions"]
             .as_array()
             .unwrap()
@@ -4545,7 +5975,7 @@ mod tests {
         .unwrap();
 
         // 首屏：默认只取最新一页，不含超长截断
-        let page = transcript_ext_at(&fx.root, "vscode-ext", fx.uid, fx.ns, fx.ws, "paginated01", None, Some(5));
+        let page = transcript_ext_at(&fx.root, &fx.env.cli_projects, "vscode-ext", fx.uid, fx.ns, fx.ws, "paginated01", None, Some(5));
         assert_eq!(page["totalMessages"], 130);
         assert_eq!(page["hasMore"], true);
         assert_eq!(page["nextCursor"], 125);
@@ -4556,7 +5986,7 @@ mod tests {
         assert_eq!(msgs[4]["text"].as_str().unwrap().chars().count(), 35_000);
 
         // 往前翻页
-        let older = transcript_ext_at(&fx.root, "vscode-ext", fx.uid, fx.ns, fx.ws, "paginated01", Some(125), Some(5));
+        let older = transcript_ext_at(&fx.root, &fx.env.cli_projects, "vscode-ext", fx.uid, fx.ns, fx.ws, "paginated01", Some(125), Some(5));
         assert_eq!(older["hasMore"], true);
         assert_eq!(older["nextCursor"], 120);
         assert_eq!(older["messages"][0]["seq"], 120);
@@ -5145,4 +6575,412 @@ mod tests {
             .iter()
             .all(|c| c["id"] != conv));
     }
+
+    // ---- 插件 5.1（catalog：codebuddy.db 索引 + ~/.codebuddy/projects jsonl 正文）兼容 ----
+
+    fn write_v51_jsonl(jsonl: &Path, cid: &str, cwd: &str, user: &str, assistant: &str) {
+        if let Some(p) = jsonl.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let lines = [
+            json!({"type":"session-meta","id":format!("{cid}-session-meta"),"sessionId":cid,"timestamp":1796135160155i64,"meta":{"codebuddy.ai/hostKind":"codebuddy-ide-4.x"},"cwd":cwd}),
+            json!({"id":"m1","timestamp":1796135161000i64,"type":"message","role":"user","content":[{"type":"input_text","text":user}],"sessionId":cid,"cwd":cwd}),
+            json!({"id":"m2","timestamp":1796135162000i64,"type":"message","role":"assistant","content":[{"type":"output_text","text":assistant}],"sessionId":cid,"cwd":cwd}),
+        ];
+        let body = lines
+            .iter()
+            .map(|l| serde_json::to_string(l).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(jsonl, format!("{body}\n")).unwrap();
+    }
+
+    #[test]
+    fn list_ext_includes_v51_db_only_sessions_with_jsonl_transcript() {
+        let fx = ExtFixture::new("v51-list");
+        let cid = "v51only0001";
+        let workspace = "e:/project/demo";
+        let jsonl = ext_jsonl_path(&fx.env.cli_projects, workspace, cid);
+        write_v51_jsonl(&jsonl, cid, "e:/project/demo", "你好 5.1", "这是 5.1 回复");
+        let conn = Connection::open(fx.db_path()).unwrap();
+        conn.execute(
+            "INSERT INTO conversations (id, user_id, workspace, workspace_key, workspace_uri, \
+             workspace_display_name, type, title, created_at, last_message_at, status, revision, \
+             updated_by, runtime_provider, runtime_session_id, discovery_empty) \
+             VALUES (?1, ?2, ?3, 'uri-v1:file:///E%3A/project/demo', 'file:///E%3A/project/demo', \
+             'demo', 'craft', '5.1 新会话', 1796135160155, 1796135162000, 'Pending', 3, 'ide', \
+             'codebuddy-ide-4', ?1, 0)",
+            params![cid, fx.uid, workspace],
+        )
+        .unwrap();
+        drop(conn);
+
+        let listed =
+            list_ext_at("vscode-ext", &fx.root, &fx.env.cli_projects, &fx.env.state_path).unwrap();
+        let list = listed["sessions"].as_array().unwrap();
+        let s = list
+            .iter()
+            .find(|x| x["convId"] == cid)
+            .expect("应列出只存在于 5.1 数据库的会话");
+        assert_eq!(s["title"], "5.1 新会话");
+        assert_eq!(s["workspace"], workspace);
+        assert_eq!(s["messageCount"], 2);
+        assert_eq!(s["dbBacked"], true);
+        let sid = s["id"].as_str().unwrap().to_string();
+        let parts: Vec<&str> = sid.split('|').collect();
+        assert_eq!(parts.len(), 5);
+        let page = transcript_ext_at(
+            &fx.root,
+            &fx.env.cli_projects,
+            "vscode-ext",
+            parts[1],
+            parts[2],
+            parts[3],
+            parts[4],
+            None,
+            None,
+        );
+        assert_eq!(page["found"], true);
+        assert_eq!(page["totalMessages"], 2);
+        assert!(serde_json::to_string(&page).unwrap().contains("这是 5.1 回复"));
+    }
+
+    #[test]
+    fn migrate_to_v51_converts_legacy_sessions_and_removes_old_copies() {
+        let fx = ExtFixture::new("v51-migrate");
+        let r = migrate_to_v51_with_env(&fx.env, "vscode-ext").unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["migrated"], 2, "{r}");
+        assert_eq!(r["jsonlWritten"], 2, "{r}");
+        assert_eq!(r["rowsInserted"], 1, "{r}");
+        assert_eq!(r["legacyCleaned"], 2, "{r}");
+        assert!(r["failed"].as_array().unwrap().is_empty());
+
+        // 1) 5.1 正文写入 ~/.codebuddy/projects/<cwd>/<cid>.jsonl
+        let jsonl = ext_jsonl_path(&fx.env.cli_projects, "e:/project/demo", fx.conv_legacy);
+        assert!(jsonl.is_file(), "应生成 5.1 正文文件: {}", jsonl.display());
+        let body = std::fs::read_to_string(&jsonl).unwrap();
+        assert!(body.contains("\"type\":\"session-meta\""), "{body}");
+        assert!(body.contains("\"sessionId\":\"convlegacy01\""), "{body}");
+        assert!(body.contains("你好 convlegacy01"), "{body}");
+        assert!(!body.contains("<user_info>"), "用户提示块应被清洗: {body}");
+
+        // 2) db 补了缺失行，字段符合 5.1 catalog 语义（cbc 才会读 jsonl 正文）
+        let row = fx.row(fx.conv_legacy).expect("旧会话应补进 codebuddy.db");
+        assert_eq!(row.workspace.as_deref(), Some("e:/project/demo"));
+        assert_eq!(row.title.as_deref(), Some("旧会话"));
+        assert_eq!(row.runtime_provider, EXT_V51_JSONL_RUNTIME_PROVIDER);
+        assert_eq!(r["runtimeRepaired"], 0, "{r}");
+        let src_count: i64 = Connection::open(fx.db_path())
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM conversation_runtime_sources WHERE conversation_id = ?1 \
+                 AND provider = ?2 AND runtime_session_id = ?1",
+                params![fx.conv_legacy, EXT_V51_JSONL_RUNTIME_PROVIDER],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(src_count, 1, "应登记 5.1 runtime source");
+
+        // 3) 旧副本已彻底删除（目录 + 索引条目 + 空工作区目录回收）
+        assert!(!fx.ws_dir().join(fx.conv_legacy).exists());
+        assert!(!fx.ws_dir().join(fx.conv_a).exists());
+        assert!(
+            !fx.ws_dir().join("index.json").exists(),
+            "索引清空后应连同空工作区目录一起回收"
+        );
+
+        // 4) 备份仍在
+        let backups = std::fs::read_dir(&fx.env.backup_root).unwrap().count();
+        assert!(backups >= 1, "迁移前应创建备份目录");
+
+        // 5) 幂等：再跑一次没有可迁移的旧会话
+        let again = migrate_to_v51_with_env(&fx.env, "vscode-ext").unwrap();
+        assert_eq!(again["migrated"], 0, "{again}");
+        assert_eq!(again["jsonlWritten"], 0, "{again}");
+        assert_eq!(again["rowsInserted"], 0, "{again}");
+    }
+
+    #[test]
+    fn hard_delete_ext_removes_v51_jsonl_body() {
+        let fx = ExtFixture::new("v51-hard-delete");
+        let jsonl = ext_jsonl_path(&fx.env.cli_projects, "e:/project/demo", fx.conv_a);
+        write_v51_jsonl(&jsonl, fx.conv_a, "e:/project/demo", "你好 conv_a", "回复");
+        let r = delete_with_env(&fx.env, "vscode-ext", &[fx.key(fx.conv_a)], true).unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(!jsonl.exists(), "彻底删除应同时清理 5.1 jsonl 正文");
+        assert!(fx.row(fx.conv_a).is_none());
+    }
+
+    #[test]
+    fn migrate_ext_moves_v51_jsonl_and_rewrites_cwd() {
+        let fx = ExtFixture::new("v51-migrate-ext");
+        let old_jsonl = ext_jsonl_path(&fx.env.cli_projects, "e:/project/demo", fx.conv_a);
+        write_v51_jsonl(&old_jsonl, fx.conv_a, "e:/project/demo", "你好", "回复");
+        let new_ws = "e:/project/other";
+        let r = migrate_ext(&fx.env, "vscode-ext", &fx.key(fx.conv_a), new_ws).unwrap();
+        assert_eq!(r["changed"], true, "{r}");
+        let new_jsonl = ext_jsonl_path(&fx.env.cli_projects, new_ws, fx.conv_a);
+        assert!(new_jsonl.is_file(), "5.1 正文应随工作区迁移: {r}");
+        assert!(!old_jsonl.exists());
+        let body = std::fs::read_to_string(&new_jsonl).unwrap();
+        assert!(body.contains("e:/project/other"), "{body}");
+        assert!(!body.contains("e:/project/demo"), "{body}");
+        assert_eq!(
+            fx.row(fx.conv_a).unwrap().workspace.as_deref(),
+            Some(new_ws)
+        );
+    }
+
+    #[test]
+    fn migrate_to_v51_cleans_orphan_index_entry_without_workspace_or_body() {
+        let fx = ExtFixture::new("v51-orphan");
+        let seg = fx.seg_dir();
+        // 另一个命名空间下只留一条空壳索引：无正文目录、db 无行、ns 不是 base64 路径编码
+        let ws_dir = seg.join("ns-orphan").join("history").join("wshash");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let idx = json!({
+            "conversations": [{
+                "createdAt": "2026-12-01T14:26:00.155Z",
+                "id": "orphan0001",
+                "lastMessageAt": "2026-12-01T14:26:00.155Z",
+                "name": "空壳会话",
+                "type": "craft"
+            }],
+            "current": "orphan0001"
+        });
+        std::fs::write(
+            ws_dir.join("index.json"),
+            serde_json::to_string(&idx).unwrap(),
+        )
+        .unwrap();
+
+        let r = migrate_to_v51_with_env(&fx.env, "vscode-ext").unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["migrated"], 2, "{r}");
+        assert_eq!(r["cleanedOnly"], 1, "{r}");
+        assert!(r["skipped"].as_array().unwrap().is_empty(), "{r}");
+        assert!(
+            !ws_dir.join("index.json").exists(),
+            "无正文无工作区的空壳索引条目应被清理"
+        );
+        assert!(!ws_dir.exists(), "清空后的旧工作区目录应被回收");
+        assert!(fx.row("orphan0001").is_none(), "不应为空壳会话补 db 行");
+    }
+
+    #[test]
+    fn repair_v51_runtime_links_fixes_provider_only_when_jsonl_exists() {
+        let fx = ExtFixture::new("v51-repair");
+        let conn = Connection::open(fx.db_path()).unwrap();
+        for (cid, rev, title) in [
+            (fx.conv_a, 3, "正文已转成 5.1 jsonl"),
+            (fx.conv_legacy, 4, "正文仍在旧 history"),
+        ] {
+            conn.execute(
+                "DELETE FROM conversations WHERE id = ?1",
+                params![cid],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversations (id, user_id, workspace, workspace_key, workspace_uri, \
+                 workspace_display_name, type, title, created_at, last_message_at, status, \
+                 revision, updated_by, runtime_provider, runtime_session_id) \
+                 VALUES (?1, ?2, 'e:/project/demo', 'uri-v1:file:///E%3A/project/demo', \
+                 'file:///E%3A/project/demo', 'demo', 'craft', ?3, 1796135160155, \
+                 1796135162000, 'Pending', ?4, 'ide-main-history-import', 'codebuddy-ide-4', ?1)",
+                params![cid, fx.uid, title, rev],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let jsonl = ext_jsonl_path(&fx.env.cli_projects, "e:/project/demo", fx.conv_a);
+        write_v51_jsonl(&jsonl, fx.conv_a, "e:/project/demo", "你好", "回复");
+
+        let fixed = repair_v51_runtime_links(&fx.env, "vscode-ext");
+        assert_eq!(fixed, 1, "只修复正文已在 5.1 jsonl 的行");
+        assert_eq!(
+            fx.row(fx.conv_a).unwrap().runtime_provider,
+            EXT_V51_JSONL_RUNTIME_PROVIDER
+        );
+        assert_eq!(
+            fx.row(fx.conv_legacy).unwrap().runtime_provider,
+            EXT_IDE_MAIN_RUNTIME_PROVIDER
+        );
+        let src_count: i64 = Connection::open(fx.db_path())
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM conversation_runtime_sources WHERE conversation_id = ?1 \
+                 AND provider = ?2 AND runtime_session_id = ?1",
+                params![fx.conv_a, EXT_V51_JSONL_RUNTIME_PROVIDER],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(src_count, 1, "应登记插件 5.1 runtime source");
+    }
+
+    #[test]
+    fn cli_project_dir_name_lowercases_drive_letter_like_plugin() {
+        assert_eq!(cli_project_dir_name("e:/project/demo"), "e-project-demo");
+        assert_eq!(
+            cli_project_dir_name("E:\\project\\qinglong\\MyTask\\chinaMobile"),
+            "e-project-qinglong-MyTask-chinaMobile"
+        );
+        assert_eq!(cli_project_dir_name("E:/project/demo/"), "e-project-demo");
+    }
+
+    #[test]
+    fn convert_ext_conv_to_jsonl_matches_v51_plugin_record_shape() {
+        let tmp = std::env::temp_dir().join(format!("nexum-v51-shape-{}", uuid::Uuid::new_v4()));
+        let conv_dir = tmp.join("conv");
+        let msg_dir = conv_dir.join("messages");
+        std::fs::create_dir_all(&msg_dir).unwrap();
+        let cid = "cidshape000000000000000000000001";
+
+        let extra = json!({
+            "requestId": "req-shape-1",
+            "modelId": "custom-local:demo",
+            "modelName": "Demo",
+            "traceId": "trace-shape-1",
+            "isHelperMessage": false,
+            "statsSnapshot": {
+                "inputTokens": 100,
+                "outputTokens": 20,
+                "thinkingTokens": 5
+            }
+        });
+        let write_msg = |id: &str, created: &str, role: &str, content: Value, ex: &Value| {
+            let inner = json!({ "role": role, "content": content });
+            let outer = json!({
+                "id": id,
+                "createdAt": created,
+                "role": role,
+                "extra": serde_json::to_string(ex).unwrap(),
+                "message": serde_json::to_string(&inner).unwrap(),
+            });
+            std::fs::write(
+                msg_dir.join(format!("{id}.json")),
+                serde_json::to_string(&outer).unwrap(),
+            )
+            .unwrap();
+        };
+        write_msg(
+            "u1",
+            "2026-12-17T04:05:37.811Z",
+            "user",
+            json!([{"type": "text", "text": "帮我看下日志"}]),
+            &extra,
+        );
+        write_msg(
+            "a1",
+            "2026-12-17T04:06:00.000Z",
+            "assistant",
+            json!([{"type": "reasoning", "text": "先定位"}, {"type": "tool-call", "toolCallId": "call-1", "toolName": "read_file", "args": {"path": "a.log"}}]),
+            &extra,
+        );
+        write_msg(
+            "t1",
+            "2026-12-17T04:06:01.000Z",
+            "tool",
+            json!([{"type": "tool-result", "toolCallId": "call-1", "toolName": "read_file", "result": "line1"}]),
+            &extra,
+        );
+        write_msg(
+            "a2",
+            "2026-12-17T04:07:00.000Z",
+            "assistant",
+            json!([{"type": "text", "text": "日志里没有 UA"}]),
+            &extra,
+        );
+        std::fs::write(
+            conv_dir.join("index.json"),
+            json!({
+                "messages": [
+                    {"id": "u1", "role": "user", "isComplete": true, "type": "text"},
+                    {"id": "a1", "role": "assistant", "isComplete": false, "type": "text"},
+                    {"id": "t1", "role": "tool", "isComplete": true, "type": "text"},
+                    {"id": "a2", "role": "assistant", "isComplete": false, "type": "text"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let target = tmp.join("projects").join("e-project-demo").join(format!("{cid}.jsonl"));
+        let n = convert_ext_conv_to_jsonl(&conv_dir, cid, "E:/project/demo", "测试会话", 0, &target)
+            .unwrap();
+        assert_eq!(n, 2);
+        let rows: Vec<Value> = std::fs::read_to_string(&target)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+
+        // 1) ISO 时间被真实解析且按时间递增（不再全部塌缩成同一时间戳）
+        let user = rows
+            .iter()
+            .find(|r| r["type"] == "message" && r["role"] == "user")
+            .unwrap();
+        assert_eq!(
+            user["timestamp"],
+            chrono::DateTime::parse_from_rfc3339("2026-12-17T04:05:37.811Z")
+                .unwrap()
+                .timestamp_millis()
+        );
+        assert_eq!(user["cwd"], "e:/project/demo");
+        assert!(user.get("parentId").is_none(), "首条消息不应带 parentId");
+        assert!(rows.windows(2).all(|w| w[0]["timestamp"].as_i64() <= w[1]["timestamp"].as_i64()));
+
+        // 2) providerData 对齐插件 5.1，而非塞入旧 extra
+        assert_eq!(user["providerData"]["agent"], "codebuddy-ide-4.x");
+        assert_eq!(user["providerData"]["conversationRequestId"], "req-shape-1");
+        assert_eq!(user["providerData"]["rootRequestId"], "req-shape-1");
+        assert_eq!(user["providerData"]["requestModelName"], "Demo");
+        assert!(user["providerData"].get("isHelperMessage").is_none());
+
+        // 3) assistant 文本行带 status/messageId/rawUsage，可被插件渲染
+        let assistant = rows
+            .iter()
+            .find(|r| r["type"] == "message" && r["role"] == "assistant")
+            .unwrap();
+        assert_eq!(assistant["status"], "completed");
+        assert_eq!(assistant["providerData"]["messageId"], "a2");
+        assert_eq!(assistant["providerData"]["rawUsage"]["total_tokens"], 120);
+        assert_eq!(assistant["content"][0]["type"], "output_text");
+
+        // 4) reasoning / tool-call / tool-result 结构对齐 5.1
+        let reasoning = rows.iter().find(|r| r["type"] == "reasoning").unwrap();
+        assert_eq!(reasoning["rawContent"][0]["text"], "先定位");
+        let call = rows.iter().find(|r| r["type"] == "function_call").unwrap();
+        assert_eq!(call["callId"], "call-1");
+        let result = rows.iter().find(|r| r["type"] == "function_call_result").unwrap();
+        assert_eq!(result["output"]["text"], "line1");
+        assert_eq!(result["providerData"]["toolResult"]["content"], "line1");
+
+        // 5) parentId 逐行链式 + 每个请求收尾的 acp-terminal-state
+        // session-meta / ai-title 为 bookkeeping 行，插件本身不写 parentId
+        for w in rows.windows(2) {
+            if w[1].get("parentId").is_some() {
+                assert_eq!(w[1]["parentId"], w[0]["id"], "parentId 应逐行链接");
+            }
+        }
+        let first_user_idx = rows
+            .iter()
+            .position(|r| r["type"] == "message" && r["role"] == "user")
+            .unwrap();
+        assert!(
+            rows.iter()
+                .skip(first_user_idx + 1)
+                .all(|r| r.get("parentId").is_some()),
+            "首条用户消息之后应链式 parentId"
+        );
+        let terminal = rows
+            .iter()
+            .find(|r| r["type"] == "acp-terminal-state")
+            .expect("请求结束应写 acp-terminal-state");
+        assert_eq!(terminal["providerData"]["skipRun"], true);
+        assert_eq!(terminal["stopReason"], "end_turn");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
 }

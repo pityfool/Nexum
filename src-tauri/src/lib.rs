@@ -113,6 +113,7 @@ pub fn run() {
             commands::tool_session_update,
             commands::tool_sessions_delete,
             commands::tool_sessions_restore,
+            commands::tool_sessions_migrate_to_v51,
             commands::tool_sessions_dedup_preview,
             commands::tool_sessions_dedup_run,
             // 会话工作目录迁移（真写平台原始数据）

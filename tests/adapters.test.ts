@@ -18,6 +18,7 @@ import type {
   ToolSpaceItem,
   ToolSpaceListPayload,
 } from "@/lib/api";
+import { api } from "@/lib/api";
 import { AGENT_CAPTURE_DISABLED_HINT, agentAccountList } from "@/lib/adapters/agentAccountAdapter";
 import {
   agentTrashMode,
@@ -1115,5 +1116,30 @@ describe("工具平台账号适配器（复用 AccountsView）", () => {
     expect(result.empty.title).toBe("账号库为空");
     expect(result.empty.description).toContain("WorkBuddy");
     expect(result.loadingLabel).toContain("账号");
+  });
+});
+
+describe("插件 5.1 迁移 API", () => {
+  beforeEach(() => invokeMock.mockReset());
+
+  it("透传 source 并返回迁移与 provider 修复统计", async () => {
+    const result = {
+      ok: true,
+      source: "vscode-ext",
+      migrated: 20,
+      cleanedOnly: 1,
+      jsonlWritten: 17,
+      rowsInserted: 14,
+      runtimeRepaired: 17,
+      legacyCleaned: 21,
+      skipped: [],
+      failed: [],
+      backup: "C:/backup",
+    };
+    invokeMock.mockResolvedValue(result);
+    await expect(api.toolSessionsMigrateToV51("vscode-ext")).resolves.toEqual(result);
+    expect(invokeMock).toHaveBeenCalledWith("tool_sessions_migrate_to_v51", {
+      source: "vscode-ext",
+    });
   });
 });

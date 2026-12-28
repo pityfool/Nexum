@@ -77,9 +77,11 @@ jobs:
       - name: Resolve release tag
         id: tag
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
@@ -95,6 +97,9 @@ jobs:
 
       - name: Typecheck
         run: npm run typecheck
+
+      - name: Frontend tests
+        run: npm test
 
       # tauri::generate_context!() 编译期需要前端产物（../dist），dist 被 .gitignore 忽略，先构建。
       - name: Build frontend asset (needed by tauri::generate_context!)

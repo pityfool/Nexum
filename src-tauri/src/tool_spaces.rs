@@ -725,13 +725,17 @@ fn migrate_session(platform_id: &str, session_id: &str, workspace: &str) -> Resu
     }
 }
 
+type DeleteOp<'a> = Box<dyn Fn(&[String], bool) -> CascadeResult + 'a>;
+type RestoreOp<'a> = Box<dyn Fn(&[String]) -> CascadeResult + 'a>;
+type MigrateOp<'a> = Box<dyn Fn(&str, &str) -> Result<Value, String> + 'a>;
+
 /// 空间级 CRUD 依赖的四件事：扫会话、删会话、恢复会话、迁移会话工作目录。
 /// 生产走平台会话模块；单元测试可注入内存桩，无需真实平台数据即可验证级联语义。
 struct SessionOps<'a> {
     scan: Box<dyn Fn() -> Result<Vec<SpaceSession>, String> + 'a>,
-    delete: Box<dyn Fn(&[String], bool) -> CascadeResult + 'a>,
-    restore: Box<dyn Fn(&[String]) -> CascadeResult + 'a>,
-    migrate: Box<dyn Fn(&str, &str) -> Result<Value, String> + 'a>,
+    delete: DeleteOp<'a>,
+    restore: RestoreOp<'a>,
+    migrate: MigrateOp<'a>,
 }
 
 fn real_session_ops(platform_id: &str) -> SessionOps<'_> {
@@ -1769,7 +1773,7 @@ mod tests {
 
         // 其它平台独立登记，不受影响。
         assert!(!adopt_orphan_spaces(&mut store, "other", &dirs(&[]), 789));
-        assert!(store.platforms.get("other").is_none());
+        assert!(!store.platforms.contains_key("other"));
     }
 
     #[test]
