@@ -253,8 +253,11 @@ Pi、Oh My Pi、Kimi Code、Grok Build 暂无官方图标素材，**不在仓库
   会话必须写 `cbc` 并登记 `conversation_runtime_sources`，否则列表可见标题但点开正文报错。
 - 工具会话页的「迁移到 5.1」（`tool_sessions_migrate_to_v51`）会把旧 `history` 会话正文按
   `ide-main-craft-jsonl/34` 行结构转成 jsonl、补 db 行、修正 provider 绑定，再备份并彻底删除
-  旧目录 / 索引条目 / 空壳索引 / 残留 `.index_bak.json` / 空工作区目录；幂等且单条失败回滚。
-  备份输出到 `~/.nexum/backups/tool-sessions/<时间戳>-v51-migrate/`。
+  旧目录 / 索引条目 / 空壳索引 / 残留 `.index_bak.json` / 空工作区目录；幂等且单条失败完整回滚
+  （撤销新建的 jsonl 与 db 行并从备份恢复旧副本）。备份输出到
+  `~/.nexum/backups/tool-sessions/<时间戳>-v51-migrate/`，返回值 `backup` 指向该目录。
+- 5.1 jsonl 与 CLI 共用根目录，列表、正文读取、彻底删除、工作区迁移与 provider 自愈都经
+  `resolve_ext_jsonl` 按 `(uid, workspace)` 精确定位；旧工作区目录仅在确认没有未索引正文时回收。
 - 生成 jsonl 时须与插件 5.1 自带转换器同构：规范化 `providerData`（`agent` / `conversationRequestId`
   / `messageId` / `rawUsage` / `toolResult`）、解析 ISO8601 时间戳并保证单调、`parentId` 链式、
   assistant 带 `status: "completed"`、`reasoning` 带 `rawContent`、`function_call_result` 带

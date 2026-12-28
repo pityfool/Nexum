@@ -21,6 +21,10 @@ npm run build                             # 前端构建
 - Nexum 不是只读查看器。会话 / 空间的删除、恢复、重命名、置顶、改目录、彻底删除都要真正写回
   **平台自己的原始存储**（文件 / SQLite / 扩展索引 / `state.vscdb` 等），不允许"只改 Nexum 自己的索引"。
 - **任何改写平台原始数据前必须先备份**，并把备份路径随返回值交给前端展示。
+  备份受设置 `backupBeforeWrite`（`~/.nexum/settings.json`，默认 `true`，设置页「数据与备份 → 操作前自动备份」开关）
+  统一控制：开启时所有保护性备份照常执行并创建备份目录；关闭时所有备份点统一跳过，不创建备份目录，
+  返回 `backup: null`，写操作本身仍照常执行。新增备份点必须走 `settings::backup_enabled()` 判定
+  （或 `db::backup_sqlite_if_enabled`），不得绕过开关直接写备份目录。
 - 平台无原生空间实体时，空间定义由 Nexum 维护（`~/.nexum/tool-spaces.json`），但这只是索引层；
   空间级操作必须级联落到平台会话模块（见下节）。
 - 不把「纳入空间」「只读打开」这类弱语义重新加回来；用户明确要求「会话管理 / 空间管理都是完整 CRUD」。
@@ -36,8 +40,15 @@ npm run build                             # 前端构建
   `conversations.runtime_provider` **必须为 `cbc`** 且登记 `conversation_runtime_sources`，
   否则列表能显示标题但点开会报「legacy body materialization failed」。
 - 迁移引擎 `tool_sessions::migrate_to_v51` 幂等：先写 jsonl / 补 db 行，成功后再备份并删旧目录与索引；
-  单条失败回滚新写的 jsonl、保留旧副本；同时自愈已迁移/插件导入行的 provider 错绑。
-  任何写回前都备份 `codebuddy.db` 与被删目录。
+  单条失败完整回滚（撤销本次新建 jsonl 与 db 行、从备份恢复旧副本），同时自愈已迁移 / 插件导入行的
+  provider 错绑。任何写回前都备份 `codebuddy.db` 与被删目录，结果 `backup` 返回整个备份目录。
+- **归属定位铁律**：5.1 jsonl 与 CLI 共用 `~/.codebuddy/projects`，所有按 `convId` 的读写 / 删除
+  必须经 `resolve_ext_jsonl` 校验 `(uid, workspace)`（工作区顺序由 `ext_workspace_of_conv` 统一给出），
+  绝不能仅凭裸 `convId` 全局匹配；批内去重 key 与列表去重 key 也必须带 `uid`。
+- `cleanup_empty_history_ws` 只在目录除 `index.json` / `.index_bak.json` 外完全为空时才能删索引，
+  且索引备份失败即中止；否则未索引的旧正文目录会在插件与 Nexum 两侧同时隐身。
+- `open_ext_write` 补建 db 行时按正文位置选择 provider（已有 jsonl → `cbc` + runtime source；
+  仅有旧 `history` → `codebuddy-ide-4`）；批量软删逐条容错并回报 `failed`，不得中断整批。
 - **jsonl 行结构必须与插件 5.1 自身转换器同构**（`convert_ext_conv_to_jsonl`）：`providerData` 按插件
   `createHistoryProviderData(extra)` 映射，绝不把旧 `extra` 原样塞进去；ISO8601 `createdAt` 解析成
   毫秒并强制单调；`parentId` 逐行链式；assistant `message` 带 `status: "completed"` 与

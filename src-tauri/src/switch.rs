@@ -166,7 +166,8 @@ fn run_inner(
         "sourceUid": source_uid,
         "appWasRunning": was_running,
         "launched": launched,
-        "backup": backup_dir.to_string_lossy().to_string(),
+        "backup": crate::settings::backup_enabled()
+            .then(|| backup_dir.to_string_lossy().to_string()),
         "authBackup": auth_backup.map(|p| p.to_string_lossy().to_string()),
         "targetStats": target_stats,
     });

@@ -260,7 +260,8 @@ export function ToolSessionsPage({ platformId }: { platformId: string }) {
               </span>
               <span style={{ color: "var(--muted)" }}>
                 执行前会自动备份 codebuddy.db 与将被清理的旧会话目录到
-                ~/.nexum/backups/tool-sessions/；单条失败不会删除该条的旧副本，可重复点击重试（幂等）。
+                ~/.nexum/backups/tool-sessions/；单条失败会回滚本次新建的正文与目录记录，
+                并从备份恢复旧副本，可重复点击重试（幂等）。
               </span>
             </div>
           </ConfirmDialog>

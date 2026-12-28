@@ -99,6 +99,18 @@ pub fn backup_sqlite(db: &Path, backup_root: &Path, dest_name: &str) -> Result<P
     Ok(dest)
 }
 
+/// 受「操作前自动备份」设置控制的 SQLite 快照：关闭时不创建目录、不产生备份。
+pub fn backup_sqlite_if_enabled(
+    db: &Path,
+    backup_root: &Path,
+    dest_name: &str,
+) -> Result<Option<PathBuf>, String> {
+    if !crate::settings::backup_enabled() {
+        return Ok(None);
+    }
+    backup_sqlite(db, backup_root, dest_name).map(Some)
+}
+
 /// 备份目录：`~/.nexum/backups/<kind>/<YYYYmmdd-HHMMSS>/`
 pub fn backup_dir(kind: &str) -> PathBuf {
     paths::home_dir()
@@ -226,5 +238,30 @@ mod tests {
         .unwrap();
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn backup_sqlite_if_enabled_respects_setting() {
+        let base = std::env::temp_dir().join(format!("nexum-db-backup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let db = base.join("src.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch("CREATE TABLE t (a TEXT)").unwrap();
+        }
+        let root = base.join("bak");
+        {
+            let _g = crate::settings::backup_override(false);
+            let out = backup_sqlite_if_enabled(&db, &root, "src.db").unwrap();
+            assert!(out.is_none());
+            assert!(!root.exists());
+        }
+        {
+            let _g = crate::settings::backup_override(true);
+            let out = backup_sqlite_if_enabled(&db, &root, "src.db").unwrap();
+            assert_eq!(out.as_deref(), Some(root.join("src.db").as_path()));
+            assert!(out.unwrap().is_file());
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

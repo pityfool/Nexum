@@ -163,6 +163,7 @@ export interface PlatformsPayload {
 export interface SettingsPayload {
   theme: Theme;
   checkUpdatesOnStart: boolean;
+  backupBeforeWrite: boolean;
   proxy: string;
   appVersion: string;
   repoUrl: string;
@@ -896,8 +897,9 @@ export const api = {
 
   // 设置 / 更新 / 打开外部资源
   getSettings: () => invoke<SettingsPayload>("get_settings"),
-  updateSettings: (patch: Partial<Pick<SettingsPayload, "theme" | "checkUpdatesOnStart" | "proxy">>) =>
-    invoke<SettingsPayload>("update_settings", { patch }),
+  updateSettings: (
+    patch: Partial<Pick<SettingsPayload, "theme" | "checkUpdatesOnStart" | "backupBeforeWrite" | "proxy">>
+  ) => invoke<SettingsPayload>("update_settings", { patch }),
   checkUpdate: () => invoke<UpdateInfo>("check_update"),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   openAppDir: (target?: "root" | "backups") =>

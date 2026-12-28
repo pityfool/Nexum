@@ -605,7 +605,7 @@ pub fn delete(variant: &str, ids: Vec<String>, hard: bool) -> Result<Value, Stri
         return Ok(json!({ "ok": true, "changed": changed, "hard": false }));
     }
     let backup_root = db::backup_dir("sessions");
-    let backup = db::backup_sqlite(&db_path, &backup_root, "workbuddy.db")?;
+    let backup = db::backup_sqlite_if_enabled(&db_path, &backup_root, "workbuddy.db")?;
     let conn = db::open_rw(&db_path)?;
     let changed = db::in_transaction(&conn, || purge_conn(&conn, &ids))?;
     drop(conn);
@@ -625,7 +625,7 @@ pub fn delete(variant: &str, ids: Vec<String>, hard: bool) -> Result<Value, Stri
         "ok": true,
         "changed": changed,
         "hard": true,
-        "backup": backup.to_string_lossy(),
+        "backup": backup.as_deref().map(|p| p.to_string_lossy().to_string()),
     }))
 }
 
@@ -739,7 +739,7 @@ pub fn dedup_run(variant: &str, uid: &str) -> Result<Value, String> {
         }));
     }
     let backup_root = db::backup_dir("dedup");
-    let backup = db::backup_sqlite(&db_path, &backup_root, "workbuddy.db")?;
+    let backup = db::backup_sqlite_if_enabled(&db_path, &backup_root, "workbuddy.db")?;
     let now = db::now_ms();
     let ids = plan.hide_ids();
     let hidden = db::in_transaction(&conn, || dedup::hide_ids_tx(&conn, &ids, now))?;
@@ -752,7 +752,7 @@ pub fn dedup_run(variant: &str, uid: &str) -> Result<Value, String> {
         "groups": plan.groups.len(),
         "hidden": hidden,
         "linkMembersRemoved": stripped,
-        "backup": backup.to_string_lossy().to_string(),
+        "backup": backup.as_deref().map(|p| p.to_string_lossy().to_string()),
     }))
 }
 

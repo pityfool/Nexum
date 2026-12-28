@@ -70,6 +70,9 @@ pub fn live_auth_snapshot(variant: Variant) -> Option<Value> {
 
 /// 备份当前认证文件到备份目录，返回备份路径。文件不存在返回 None。
 pub fn backup_auth_file(variant: Variant, backup_dir: &Path) -> Option<PathBuf> {
+    if !crate::settings::backup_enabled() {
+        return None;
+    }
     let path = variant.auth_file();
     if !path.is_file() {
         return None;

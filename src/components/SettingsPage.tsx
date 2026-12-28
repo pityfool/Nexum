@@ -34,7 +34,7 @@ export function SettingsPage({
 }: {
   settings: SettingsPayload;
   onChange: (
-    patch: Partial<Pick<SettingsPayload, "theme" | "checkUpdatesOnStart" | "proxy">>
+    patch: Partial<Pick<SettingsPayload, "theme" | "checkUpdatesOnStart" | "backupBeforeWrite" | "proxy">>
   ) => Promise<SettingsPayload | null>;
   onOpenUpdates: () => void;
 }) {
@@ -143,6 +143,21 @@ export function SettingsPage({
       {/* 数据 */}
       <Card className="flex flex-col gap-3">
         <SectionTitle icon={<DatabaseIcon size={16} />} title="数据与备份" desc="所有数据只保存在你的电脑上" />
+
+        <div className="flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <div className="text-[13px] font-medium">操作前自动备份</div>
+            <div className="mt-0.5 text-[11.5px]" style={{ color: "var(--muted)" }}>
+              开启后，删除、改名、迁移、去重等改动平台数据前会先备份到下方备份目录；关闭后不再备份，请自行确认风险
+            </div>
+          </div>
+          <Switch
+            checked={settings.backupBeforeWrite}
+            onChange={(v) => void onChange({ backupBeforeWrite: v })}
+          />
+        </div>
+
+        <div className="h-px" style={{ background: "var(--border)" }} />
 
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3 py-2.5" style={{ borderColor: "var(--border)" }}>
           <div className="min-w-0">

@@ -1143,3 +1143,29 @@ describe("插件 5.1 迁移 API", () => {
     });
   });
 });
+
+describe("设置 API", () => {
+  beforeEach(() => invokeMock.mockReset());
+
+  it("可开关操作前自动备份", async () => {
+    const result = {
+      theme: "system",
+      checkUpdatesOnStart: true,
+      backupBeforeWrite: false,
+      proxy: "",
+      appVersion: "0.4.1",
+      repoUrl: "https://github.com/pityfool/Nexum",
+      license: "MIT",
+      dataDir: "C:/data",
+      accountsFile: "C:/data/accounts.json",
+      backupsDir: "C:/data/backups",
+      backupCount: 1,
+      backupBytes: 100,
+    };
+    invokeMock.mockResolvedValue(result);
+    await expect(api.updateSettings({ backupBeforeWrite: false })).resolves.toEqual(result);
+    expect(invokeMock).toHaveBeenCalledWith("update_settings", {
+      patch: { backupBeforeWrite: false },
+    });
+  });
+});

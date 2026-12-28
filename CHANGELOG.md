@@ -4,6 +4,13 @@
 
 ## [未发布] — 插件 5.1 兼容与旧会话迁移
 
+### 新增（操作前自动备份开关）
+
+- 设置页「数据与备份」新增「操作前自动备份」开关（默认开启，存于 `~/.nexum/settings.json`
+  的 `backupBeforeWrite`）。开启时所有改动平台数据前的保护性备份照常执行；关闭后所有备份点统一跳过，
+  不创建备份目录、返回值 `backup` 为 `null`，写操作本身照常执行。覆盖 WorkBuddy 会话/空间/切换/迁移/去重、
+  工具账号切换、工具会话删除/改名/改工作目录/5.1 迁移与 Agent 会话改名/改工作目录/彻底删除。
+
 ### 新增（VS Code / CodeBuddy IDE 插件 5.1 catalog 兼容）
 
 - 插件 5.1.0 起会话索引迁到 `codebuddy.db.conversations`，正文改存
@@ -28,8 +35,18 @@
   这修复了「列表能看到标题、点进去只剩用户提问不显示助手回复 / 工具调用」的渲染缺漏。
 - 修复 `cli_project_dir_name` 盘符未小写归一的问题，与插件生成的 `e-project-...` 目录名一致
   （区分大小写的文件系统上也能正确读取正文）。
-- 回归基线：`cargo test --lib` 196 通过、`cargo check --all-targets` 通过、`npx tsc --noEmit` 通过、
-  `npx vitest run` 73 通过、`npm run build` 通过。
+- 复查修复 3 个 P0 数据风险：旧工作区索引为空但目录里仍有未索引正文时不再删 `index.json`
+  （且 `.index_bak.json` 备份失败即中止）；彻底删除 5.1 正文按 `(uid, workspace)` 归属精确定位，
+  不再仅凭 `convId` 误删同 cid 的 CLI / 其它工作区文件；批量迁移插入记录按 `(uid, convId)`
+  去重，避免跨账号同 cid 跳过补行却删除旧副本。
+- 复查修复 6 个 P1 问题：补建 db 行按正文位置决定 `runtime_provider`（有 jsonl 写 `cbc` 并登记
+  runtime source）；列表与正文读取统一经 `resolve_ext_jsonl` 按归属定位；provider 自愈只处理
+  本归属且非空合法的 jsonl、不覆盖 `updated_by` 且写前备份；改工作目录先预检 5.1 同名冲突再动旧目录，
+  失败清理新建正文；列表去重 key 带 `uid`；批量软删逐条容错并回报 `failed`。
+- 迁移失败完整回滚（撤销本次新建 jsonl 与 db 行、从备份恢复已删旧副本），结果 `backup`
+  返回整个备份目录；确认弹窗文案与回滚行为同步。
+- 回归基线：`cargo test --lib` 211 通过、`cargo check --all-targets` 通过、`npx tsc --noEmit` 通过、
+  `npx vitest run` 74 通过、`npm run build` 通过。
 
 ## [0.4.1] — 全平台会话去重 · 空间级联一致性修复
 

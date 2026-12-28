@@ -160,10 +160,12 @@ pub fn strip_hidden_members(hide: &[HideRow], backup_dir: &std::path::Path) -> R
     if !path.exists() {
         return Ok(0);
     }
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        let _ = std::fs::create_dir_all(backup_dir);
-        let dest = backup_dir.join("session_links.json");
-        let _ = crate::fsutil::durable_write_str(&dest, &text);
+    if crate::settings::backup_enabled() {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let _ = std::fs::create_dir_all(backup_dir);
+            let dest = backup_dir.join("session_links.json");
+            let _ = crate::fsutil::durable_write_str(&dest, &text);
+        }
     }
     let text = std::fs::read_to_string(&path).map_err(|e| format!("关联库读取失败：{e}"))?;
     let mut store: LinkStore = serde_json::from_str(&text)

@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use crate::accounts;
 use crate::auth;
-use crate::db::{self, backup_sqlite, column_exists, table_exists};
+use crate::db::{self, column_exists, table_exists};
 use crate::dedup;
 use crate::fsutil;
 use crate::links;
@@ -431,10 +431,12 @@ pub(crate) fn execute(
     backup_dir: &Path,
 ) -> Result<Value, String> {
     let db = db::workbuddy_db(v)?;
-    let db_backup = backup_sqlite(&db, backup_dir, "workbuddy.db")?;
+    let db_backup = db::backup_sqlite_if_enabled(&db, backup_dir, "workbuddy.db")?;
     let edge_db = paths::edge_sync_db(&v.data_root());
     let edge_backup = if edge_db.is_file() {
-        backup_sqlite(&edge_db, backup_dir, "edge-sync-mapping.db").ok()
+        db::backup_sqlite_if_enabled(&edge_db, backup_dir, "edge-sync-mapping.db")
+            .ok()
+            .flatten()
     } else {
         None
     };
@@ -500,30 +502,32 @@ pub(crate) fn execute(
     let dedup_stripped = dedup::strip_hidden_members(&all_hide_rows, backup_dir).unwrap_or(0);
 
     let consolidate = &outcome.consolidate;
-    let _ = fsutil::durable_write_str(
-        &backup_dir.join("migration-report.json"),
-        &serde_json::to_string_pretty(&json!({
-            "sourceUid": source_uid,
-            "targetUid": target_uid,
-            "variant": v.as_str(),
-            "accountsMerged": outcome.accounts_merged,
-            "mergedUids": owners,
-            "sessionsMoved": outcome.sessions_moved,
-            "cloudSkipped": outcome.cloud_skipped,
-            "spacesMoved": outcome.spaces_moved,
-            "spacesMerged": consolidate.merged_spaces,
-            "spacesMergeGroups": consolidate.merged_groups,
-            "spacesReassignedSessions": consolidate.moved_sessions,
-            "modelSwitchEventsMoved": outcome.events_moved,
-            "edgeMappingMoved": edge_moved,
-            "linkMembersRemoved": link_stripped,
-            "dedupHidden": outcome.hidden,
-            "dedupContentHidden": content_hidden,
-            "dedupLinkMembersRemoved": dedup_stripped,
-            "at": chrono::Local::now().to_rfc3339(),
-        }))
-        .unwrap_or_default(),
-    );
+    if crate::settings::backup_enabled() {
+        let _ = fsutil::durable_write_str(
+            &backup_dir.join("migration-report.json"),
+            &serde_json::to_string_pretty(&json!({
+                "sourceUid": source_uid,
+                "targetUid": target_uid,
+                "variant": v.as_str(),
+                "accountsMerged": outcome.accounts_merged,
+                "mergedUids": owners,
+                "sessionsMoved": outcome.sessions_moved,
+                "cloudSkipped": outcome.cloud_skipped,
+                "spacesMoved": outcome.spaces_moved,
+                "spacesMerged": consolidate.merged_spaces,
+                "spacesMergeGroups": consolidate.merged_groups,
+                "spacesReassignedSessions": consolidate.moved_sessions,
+                "modelSwitchEventsMoved": outcome.events_moved,
+                "edgeMappingMoved": edge_moved,
+                "linkMembersRemoved": link_stripped,
+                "dedupHidden": outcome.hidden,
+                "dedupContentHidden": content_hidden,
+                "dedupLinkMembersRemoved": dedup_stripped,
+                "at": chrono::Local::now().to_rfc3339(),
+            }))
+            .unwrap_or_default(),
+        );
+    }
 
     Ok(json!({
         "ok": true,
@@ -545,7 +549,7 @@ pub(crate) fn execute(
         "dedupHidden": outcome.hidden,
         "dedupContentHidden": content_hidden,
         "dedupLinkMembersRemoved": dedup_stripped,
-        "backup": db_backup.to_string_lossy().to_string(),
+        "backup": db_backup.as_deref().map(|p| p.to_string_lossy().to_string()),
         "edgeBackup": edge_backup.map(|p| p.to_string_lossy().to_string()),
     }))
 }

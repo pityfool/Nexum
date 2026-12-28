@@ -5152,6 +5152,9 @@ fn backup_dir_for(env: &AgentEnv, tool: &str, sid: &str) -> PathBuf {
 }
 
 fn backup_paths(dir: &Path, tool: &str, sid: &str, paths: &[PathBuf]) -> Result<Option<String>, String> {
+    if !crate::settings::backup_enabled() {
+        return Ok(None);
+    }
     let mut used: Vec<String> = Vec::new();
     let mut files: Vec<Value> = Vec::new();
     for path in paths {
@@ -7911,6 +7914,33 @@ CREATE TABLE part (message_id TEXT, session_id TEXT, sequence INTEGER, data TEXT
         assert!(err.contains("session_nodes.label"), "err={err}");
         // 清除不存在的原生标题记录：不报错，保持默认标题
         assert!(apply_zcode_title(&scanned("zcode", "missing", z_db), None).is_ok());
+    }
+
+    #[test]
+    fn backup_paths_respects_auto_backup_setting() {
+        let base = std::env::temp_dir().join(format!(
+            "nexum-agent-backup-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("session.jsonl");
+        std::fs::write(&src, "hello").unwrap();
+        let dir = base.join("bak");
+        {
+            let _g = crate::settings::backup_override(false);
+            assert_eq!(backup_paths(&dir, "codex", "s1", &[src.clone()]).unwrap(), None);
+            assert!(!dir.exists(), "关闭备份后不应创建备份目录");
+        }
+        {
+            let _g = crate::settings::backup_override(true);
+            assert_eq!(
+                backup_paths(&dir, "codex", "s1", &[src.clone()]).unwrap(),
+                Some(dir.to_string_lossy().to_string())
+            );
+            assert!(dir.join("manifest.json").is_file());
+            assert!(dir.join("session.jsonl").is_file());
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
 }

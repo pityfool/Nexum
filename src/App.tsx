@@ -135,7 +135,7 @@ export default function App() {
   }, []);
 
   async function changeSettings(
-    patch: Partial<Pick<SettingsPayload, "theme" | "checkUpdatesOnStart" | "proxy">>
+    patch: Partial<Pick<SettingsPayload, "theme" | "checkUpdatesOnStart" | "backupBeforeWrite" | "proxy">>
   ) {
     try {
       const next = await api.updateSettings(patch);

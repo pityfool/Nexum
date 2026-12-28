@@ -822,7 +822,7 @@ fn load_snapshot(snap_dir: &Path, acc: &AccountRecord) -> Result<Vec<Vec<u8>>, S
 
 /// 备份本机当前账号文件到 `~/.nexum/backups/tool-accounts/<tool>/<时间戳>/`。
 fn backup_live(ctx: &Ctx, tool: &str, live: &[LiveBlob]) -> Result<Option<PathBuf>, String> {
-    if live.is_empty() {
+    if live.is_empty() || !crate::settings::backup_enabled() {
         return Ok(None);
     }
     let root = ctx.backup_root(tool);
@@ -1127,7 +1127,7 @@ fn switch_ctx(ctx: &Ctx, tool: &str, id: &str) -> Result<Value, String> {
     let after = read_live(&resolved).map_err(|e| format!("{e}{}", suffix_backup(&backup_display)))?;
     if live_map(&after) != account_map(&acc) {
         return Err(format!(
-            "切换后校验不一致，可能有文件未能写入{}；可从备份目录恢复原配置后再试",
+            "切换后校验不一致，可能有文件未能写入{}；若有备份，可从备份目录恢复原配置后再试",
             suffix_backup(&backup_display)
         ));
     }

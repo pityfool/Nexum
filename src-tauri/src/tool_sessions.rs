@@ -681,9 +681,21 @@ fn list_ext_at(
             ns_dirs.sort();
             // 该账号下已有的命名空间目录（真实数据里 ns 就是 uid 本身）；db-only 会话复用第一个，
             // 保证 session_key 与后续写操作（编辑 / 删除 / 迁移）在同一套定位规则下。
+            // 优先选「非工作区路径编码」的命名空间（如 uid 本身），避免多 ns 并存时
+            // db-only 会话挂到 base64 工作区 ns，导致后续迁移重算 ns 出错。
             let ns_default = ns_dirs
                 .iter()
-                .find_map(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
+                .find_map(|p| {
+                    p.file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| decode_ns_workspace(s).is_none())
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    ns_dirs
+                        .iter()
+                        .find_map(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
+                })
                 .unwrap_or_else(|| uid.clone());
             for ns_dir in ns_dirs {
                 let ns = ns_dir
@@ -1028,7 +1040,8 @@ fn list_ext_at(
             s.get("dbBacked").and_then(Value::as_bool).unwrap_or(false),
         )
     }
-    let mut best: HashMap<String, Value> = HashMap::new();
+    // P1：去重 key 必须带 uid（与上方按 uid 过滤的 known_ids 同源），避免多账号同 cid 被合并
+    let mut best: HashMap<(String, String), Value> = HashMap::new();
     for s in sessions {
         let id = s
             .get("convId")
@@ -1038,10 +1051,15 @@ fn list_ext_at(
         if id.is_empty() {
             continue;
         }
-        match best.get(&id) {
+        let uid = s
+            .get("uid")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        match best.get(&(uid.clone(), id.clone())) {
             Some(prev) if rank(prev) >= rank(&s) => {}
             _ => {
-                best.insert(id, s);
+                best.insert((uid, id), s);
             }
         }
     }
@@ -1050,11 +1068,22 @@ fn list_ext_at(
     sessions.sort_by(|a, b| {
         let pa = a["pinned"].as_bool().unwrap_or(false);
         let pb = b["pinned"].as_bool().unwrap_or(false);
-        pb.cmp(&pa).then_with(|| {
-            let ta = a["lastMessageAt"].as_i64().unwrap_or(0);
-            let tb = b["lastMessageAt"].as_i64().unwrap_or(0);
-            tb.cmp(&ta)
-        })
+        pb.cmp(&pa)
+            .then_with(|| {
+                let ta = a["lastMessageAt"].as_i64().unwrap_or(0);
+                let tb = b["lastMessageAt"].as_i64().unwrap_or(0);
+                tb.cmp(&ta)
+            })
+            .then_with(|| {
+                a.get("uid")
+                    .and_then(Value::as_str)
+                    .cmp(&b.get("uid").and_then(Value::as_str))
+            })
+            .then_with(|| {
+                a.get("id")
+                    .and_then(Value::as_str)
+                    .cmp(&b.get("id").and_then(Value::as_str))
+            })
     });
     Ok(json!({
         "source": source,
@@ -1571,8 +1600,10 @@ fn transcript_ext_at(
     limit: Option<usize>,
 ) -> Value {
     let session_id = composite_key(source, uid, ns, ws, conv_id);
-    // 5.1：正文已转为 jsonl（与 CLI 同一套解析器）；存在则优先，保证迁移前后展示一致。
-    if let Some(jsonl) = find_ext_jsonl(cli_projects, conv_id) {
+    // 5.1：正文已转为 jsonl（与 CLI 同一套解析器）；与 list_ext_at 同源按归属精确命中，
+    // 避免同 cid 多份 jsonl（迁移残留 / 跨 uid / CLI 共享）串台。
+    let workspace = ext_workspace_of_conv(root, source, uid, ns, ws, conv_id);
+    if let Some(jsonl) = resolve_ext_jsonl(cli_projects, workspace.as_deref(), conv_id) {
         let all = match std::fs::File::open(&jsonl) {
             Ok(f) => crate::sessions::parse_transcript(BufReader::with_capacity(256 * 1024, f)),
             Err(_) => Vec::new(),
@@ -1826,7 +1857,72 @@ fn ext_jsonl_path(cli_projects: &Path, workspace: &str, conv_id: &str) -> PathBu
         .join(format!("{conv_id}.jsonl"))
 }
 
+/// 按 `uid / workspace` 归属精确定位一条扩展会话的 5.1 正文（P0：绝不允许仅凭 convId
+/// 删除或读取别的来源 / 账号 / 工作区的同名 jsonl）。优先精确路径；仅当候选所在项目目录
+/// 与预期目录名完全一致时才接受兜底命中（兼容插件写入的 cwd 写法差异）。
+fn resolve_ext_jsonl(
+    cli_projects: &Path,
+    workspace: Option<&str>,
+    conv_id: &str,
+) -> Option<PathBuf> {
+    let ws = workspace?.trim();
+    if ws.is_empty() || conv_id.is_empty() {
+        return None;
+    }
+    let expected = ext_jsonl_path(cli_projects, ws, conv_id);
+    if expected.is_file() {
+        return Some(expected);
+    }
+    let expected_dir = cli_project_dir_name(ws);
+    let candidate = find_ext_jsonl(cli_projects, conv_id)?;
+    let parent_ok = candidate
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(|n| n == expected_dir)
+        .unwrap_or(false);
+    parent_ok.then_some(candidate)
+}
+
+/// 与 `list_ext_at` / `inspect_ext_conv` / `migrate_to_v51` 同源的工作区判定顺序：
+/// db 行 `workspace` → 命名空间解码 → 首条用户消息的 `Workspace Folder:` 提示。
+fn ext_workspace_of_conv(
+    root: &Path,
+    source: &str,
+    uid: &str,
+    ns: &str,
+    ws: &str,
+    conv_id: &str,
+) -> Option<String> {
+    let db_ws = ext_db_path(root, source, uid)
+        .ok()
+        .filter(|p| p.is_file())
+        .and_then(|dbp| {
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            Connection::open_with_flags(dbp, flags).ok()
+        })
+        .and_then(|conn| fetch_ext_row(&conn, uid, conv_id).ok().flatten())
+        .and_then(|r| r.workspace);
+    db_ws
+        .filter(|w| !w.trim().is_empty())
+        .or_else(|| decode_ns_workspace(ns))
+        .or_else(|| {
+            let key = ExtKey {
+                uid: uid.to_string(),
+                ns: ns.to_string(),
+                ws: ws.to_string(),
+                conv_id: conv_id.to_string(),
+            };
+            let conv_dir = ext_conv_dir(root, source, &key).ok()?;
+            let (_count, first_id) = read_conv_index(&conv_dir);
+            let mid = first_id?;
+            let msg = read_ext_message(&conv_dir, &mid)?;
+            extract_workspace_hint(&msg.text)
+        })
+}
+
 /// 按 convId 在 `~/.codebuddy/projects` 下查找 5.1 正文文件（不依赖是否知道工作区路径）。
+/// 仅用于候选探测；所有读写归属敏感的场景必须经 `resolve_ext_jsonl` 校验。
 fn find_ext_jsonl(cli_projects: &Path, conv_id: &str) -> Option<PathBuf> {
     let file_name = format!("{conv_id}.jsonl");
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
@@ -2123,6 +2219,7 @@ fn ensure_ext_row(
     conn: &Connection,
     key: &ExtKey,
     ctx: &ExtConvCtx,
+    runtime_provider: &str,
 ) -> Result<ExtDbMeta, String> {
     if let Some(row) = fetch_ext_row(conn, &key.uid, &key.conv_id)? {
         return Ok(row);
@@ -2169,11 +2266,19 @@ fn ensure_ext_row(
             last,
             rev,
             EXT_UPDATED_BY,
-            EXT_IDE_MAIN_RUNTIME_PROVIDER,
+            runtime_provider,
             key.conv_id,
         ],
     )
     .map_err(db_err)?;
+    if runtime_provider == EXT_V51_JSONL_RUNTIME_PROVIDER {
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO conversation_runtime_sources \
+             (user_id, authority, provider, runtime_session_id, conversation_id, registered_at) \
+             VALUES (?1, '', ?2, ?3, ?3, ?4)",
+            params![key.uid, runtime_provider, key.conv_id, db::now_ms()],
+        );
+    }
     fetch_ext_row(conn, &key.uid, &key.conv_id)?
         .ok_or_else(|| "写入扩展会话目录后未能读回这条会话".to_string())
 }
@@ -2216,6 +2321,7 @@ fn open_ext_write(
     source: &str,
     key: &ExtKey,
     ctx: &ExtConvCtx,
+    cli_projects: &Path,
 ) -> Result<Option<(Connection, ExtDbMeta)>, String> {
     let dbp = ext_db_path(root, source, &key.uid)?;
     if !dbp.is_file() {
@@ -2236,7 +2342,13 @@ fn open_ext_write(
     if workspace_identity(workspace).is_err() {
         return Ok(None);
     }
-    let row = db::in_transaction(&conn, || ensure_ext_row(&conn, key, ctx))?;
+    // P1：正文已在 5.1 jsonl 时补建的行必须绑 `cbc`；仍只有旧 history 目录才绑 `codebuddy-ide-4`
+    let provider = if resolve_ext_jsonl(cli_projects, Some(workspace), &key.conv_id).is_some() {
+        EXT_V51_JSONL_RUNTIME_PROVIDER
+    } else {
+        EXT_IDE_MAIN_RUNTIME_PROVIDER
+    };
+    let row = db::in_transaction(&conn, || ensure_ext_row(&conn, key, ctx, provider))?;
     Ok(Some((conn, row)))
 }
 
@@ -2393,7 +2505,7 @@ fn update_ext_at(
         }
     }
     let ctx = inspect_ext_conv(root, source, &key)?;
-    if let Some((conn, row)) = open_ext_write(root, source, &key, &ctx)? {
+    if let Some((conn, row)) = open_ext_write(root, source, &key, &ctx, &env.cli_projects)? {
         let out = db::in_transaction(&conn, || {
             let mut row = row;
             let mut updated = 0usize;
@@ -2522,76 +2634,99 @@ fn soft_delete_ext(env: &ToolEnv, source: &str, keys: &[ExtKey]) -> Result<Value
     let mut state = load_local_state(&env.state_path);
     let mut state_dirty = false;
     let mut changed = 0usize;
+    let mut failed: Vec<String> = Vec::new();
     let now = now_or_epoch();
     for key in keys {
-        let ctx = inspect_ext_conv(root, source, key)?;
-        if let Some((conn, row)) = open_ext_write(root, source, key, &ctx)? {
-            if row.deleted_at.is_some() {
-                continue;
-            }
-            let did = db::in_transaction(&conn, || {
-                let rev = next_revision(&conn)?;
-                let changes = conn
-                    .execute(
-                        "UPDATE conversations SET deleted_at = ?1, revision = ?2, updated_by = ?3 \
-                         WHERE id = ?4 AND user_id = ?5 AND deleted_at IS NULL AND revision = ?6",
-                        params![now, rev, EXT_UPDATED_BY, key.conv_id, key.uid, row.revision],
-                    )
-                    .map_err(db_err)?;
-                if changes != 1 {
-                    return Err("会话已被其他程序修改，请刷新后重试".to_string());
+        // P1：逐条容错，单条异常不得中断整批导致「前面已改 db、本地状态未落盘」的部分生效
+        let one: Result<(), String> = (|| {
+            let ctx = inspect_ext_conv(root, source, key)?;
+            if let Some((conn, row)) = open_ext_write(root, source, key, &ctx, &env.cli_projects)? {
+                if row.deleted_at.is_some() {
+                    return Ok(());
                 }
-                Ok(true)
-            })?;
-            if did {
-                changed += 1;
+                let did = db::in_transaction(&conn, || {
+                    let rev = next_revision(&conn)?;
+                    let changes = conn
+                        .execute(
+                            "UPDATE conversations SET deleted_at = ?1, revision = ?2, updated_by = ?3 \
+                             WHERE id = ?4 AND user_id = ?5 AND deleted_at IS NULL AND revision = ?6",
+                            params![now, rev, EXT_UPDATED_BY, key.conv_id, key.uid, row.revision],
+                        )
+                        .map_err(db_err)?;
+                    if changes != 1 {
+                        return Err("会话已被其他程序修改，请刷新后重试".to_string());
+                    }
+                    Ok(true)
+                })?;
+                if did {
+                    changed += 1;
+                }
+                return Ok(());
             }
-            continue;
+            // 旧版仅索引会话：从历史索引摘除，原始条目暂存到本地状态
+            let session_key = composite_key(source, &key.uid, &key.ns, &key.ws, &key.conv_id);
+            let already_deleted = state_get(&state, "sessions", &session_key)
+                .and_then(|v| v.get("deletedAt"))
+                .and_then(|v| v.as_i64())
+                .is_some();
+            if already_deleted {
+                return Ok(());
+            }
+            let stash = remove_conv_entry_from_index(root, source, key)?;
+            let stash = stash.unwrap_or_else(|| {
+                json!({
+                    "id": key.conv_id,
+                    "name": ctx.name,
+                    "createdAt": ctx.created_at,
+                    "lastMessageAt": ctx.last_message_at,
+                    "type": ctx.kind,
+                })
+            });
+            let entry = state_entry(&mut state, "sessions", &session_key);
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("stash".to_string(), stash);
+                obj.insert("deletedAt".to_string(), json!(now));
+            }
+            state_dirty = true;
+            changed += 1;
+            Ok(())
+        })();
+        if let Err(e) = one {
+            failed.push(format!("{}: {}", key.conv_id, e));
         }
-        // 旧版仅索引会话：从历史索引摘除，原始条目暂存到本地状态
-        let session_key = composite_key(source, &key.uid, &key.ns, &key.ws, &key.conv_id);
-        let already_deleted = state_get(&state, "sessions", &session_key)
-            .and_then(|v| v.get("deletedAt"))
-            .and_then(|v| v.as_i64())
-            .is_some();
-        if already_deleted {
-            continue;
-        }
-        let stash = remove_conv_entry_from_index(root, source, key)?;
-        let stash = stash.unwrap_or_else(|| {
-            json!({
-                "id": key.conv_id,
-                "name": ctx.name,
-                "createdAt": ctx.created_at,
-                "lastMessageAt": ctx.last_message_at,
-                "type": ctx.kind,
-            })
-        });
-        let entry = state_entry(&mut state, "sessions", &session_key);
-        if let Some(obj) = entry.as_object_mut() {
-            obj.insert("stash".to_string(), stash);
-            obj.insert("deletedAt".to_string(), json!(now));
-        }
-        state_dirty = true;
-        changed += 1;
     }
     if state_dirty {
         save_local_state(&env.state_path, &state)?;
     }
-    Ok(json!({ "ok": true, "changed": changed }))
+    Ok(json!({
+        "ok": failed.is_empty(),
+        "changed": changed,
+        "failed": failed,
+    }))
 }
 
-fn backup_ext_db(root: &Path, source: &str, uid: &str, backup_dir: &Path) -> Result<PathBuf, String> {
+fn backup_ext_db(
+    root: &Path,
+    source: &str,
+    uid: &str,
+    backup_dir: &Path,
+) -> Result<Option<PathBuf>, String> {
+    if !crate::settings::backup_enabled() {
+        return Ok(None);
+    }
     let dbp = ext_db_path(root, source, uid)?;
     let name = format!("codebuddy-{uid}.db");
-    db::backup_sqlite(&dbp, backup_dir, &name)
+    db::backup_sqlite(&dbp, backup_dir, &name).map(Some)
 }
 
-fn backup_file(src: &Path, backup_dir: &Path, name: &str) -> Result<PathBuf, String> {
+fn backup_file(src: &Path, backup_dir: &Path, name: &str) -> Result<Option<PathBuf>, String> {
+    if !crate::settings::backup_enabled() {
+        return Ok(None);
+    }
     std::fs::create_dir_all(backup_dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
     let dest = backup_dir.join(name);
     std::fs::copy(src, &dest).map_err(|e| format!("备份文件失败：{e}"))?;
-    Ok(dest)
+    Ok(Some(dest))
 }
 
 /// 删除某条会话在各关联表里的记录（`conversation_runtime_sources` /
@@ -2665,7 +2800,22 @@ fn hard_delete_ext(
         let state_entry_exists = state_get(&state, "sessions", &session_key)
             .map(|v| v.as_object().map(|o| !o.is_empty()).unwrap_or(false))
             .unwrap_or(false);
-        let jsonl = find_ext_jsonl(&env.cli_projects, &key.conv_id);
+        // P0：5.1 正文必须按当前 uid / workspace 归属定位，防止同 cid 的 CLI 或其它工作区文件被误删
+        let db_workspace = if dbp.is_file() {
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            Connection::open_with_flags(&dbp, flags).ok()
+        } else {
+            None
+        }
+        .and_then(|conn| fetch_ext_row(&conn, &key.uid, &key.conv_id).ok().flatten())
+        .and_then(|row| row.workspace);
+        let jsonl = resolve_ext_jsonl(
+            &env.cli_projects,
+            db_workspace
+                .as_deref()
+                .or_else(|| ctx.as_ref().ok().and_then(|c| c.workspace.as_deref())),
+            &key.conv_id,
+        );
         if ctx.is_err()
             && !dbp.is_file()
             && !conv_dir.is_dir()
@@ -2679,8 +2829,9 @@ fn hard_delete_ext(
             let conn = db::open_rw(&dbp)?;
             if fetch_ext_row(&conn, &key.uid, &key.conv_id)?.is_some() {
                 if backed_up.insert(key.uid.clone()) {
-                    let path = backup_ext_db(root, source, &key.uid, backup_dir)?;
-                    backup_path = Some(path.to_string_lossy().to_string());
+                    if let Some(path) = backup_ext_db(root, source, &key.uid, backup_dir)? {
+                        backup_path = Some(path.to_string_lossy().to_string());
+                    }
                 }
                 db::in_transaction(&conn, || {
                     purge_ext_references(&conn, &key.uid, &key.conv_id)
@@ -2693,11 +2844,12 @@ fn hard_delete_ext(
         if index_path.is_file() {
             let name = format!("index-{}-{}.json", key.ws, key.conv_id);
             match backup_file(&index_path, backup_dir, &name) {
-                Ok(path) => {
+                Ok(Some(path)) => {
                     if backup_path.is_none() {
                         backup_path = Some(path.to_string_lossy().to_string());
                     }
                 }
+                Ok(None) => {}
                 Err(e) => warnings.push(format!("会话 {} 的历史索引备份失败：{e}", key.conv_id)),
             }
         }
@@ -2735,9 +2887,11 @@ fn hard_delete_ext(
         }
         // 5.1 正文：`~/.codebuddy/projects/<cwd 编码>/<convId>.jsonl` 及其配套文件
         if let Some(jsonl) = jsonl {
-            let dst = backup_dir.join("cli").join(format!("{}.jsonl", key.conv_id));
-            if let Err(e) = copy_path(&jsonl, &dst) {
-                warnings.push(format!("会话 {} 的 5.1 正文备份失败：{e}", key.conv_id));
+            if crate::settings::backup_enabled() {
+                let dst = backup_dir.join("cli").join(format!("{}.jsonl", key.conv_id));
+                if let Err(e) = copy_path(&jsonl, &dst) {
+                    warnings.push(format!("会话 {} 的 5.1 正文备份失败：{e}", key.conv_id));
+                }
             }
             match remove_path(&jsonl) {
                 Ok(()) => {
@@ -3113,9 +3267,11 @@ fn update_cli_at(env: &ToolEnv, session_key: &str, patch: &Value) -> Result<Valu
     let info = scan_cli_session(&file);
     let mut updated = 0usize;
     if let Some(next_title) = &title_patch {
-        // 修改前先备份原始 jsonl
-        let backup_dir = env.new_backup_dir("cli-rename");
-        backup_file(&file, &backup_dir, &format!("{}.jsonl", key.sid))?;
+        // 修改前先备份原始 jsonl（受全局自动备份开关控制）
+        if crate::settings::backup_enabled() {
+            let backup_dir = env.new_backup_dir("cli-rename");
+            let _ = backup_file(&file, &backup_dir, &format!("{}.jsonl", key.sid))?;
+        }
         match next_title {
             Some(title) => {
                 append_cli_custom_title(&file, &key.sid, title, info.cwd.as_deref())?
@@ -3321,6 +3477,7 @@ fn hard_delete_cli(env: &ToolEnv, keys: &[CliKey], backup_dir: &Path) -> Result<
     let mut files_removed = 0usize;
     let mut warnings: Vec<String> = Vec::new();
     let mut backup_path: Option<String> = None;
+    let do_backup = crate::settings::backup_enabled();
     for key in keys {
         let id = composite_key(SOURCE_CODEBUDDY_CLI, "", &key.proj, "", &key.sid);
         let trashed = state.get("cliTrash").and_then(|m| m.get(&id)).cloned();
@@ -3334,18 +3491,22 @@ fn hard_delete_cli(env: &ToolEnv, keys: &[CliKey], backup_dir: &Path) -> Result<
             }
             return Err("会话不存在：CLI 会话记录文件不存在".to_string());
         }
-        std::fs::create_dir_all(backup_dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
         let dest = backup_dir.join(format!("{}--{}", key.proj, key.sid));
-        if backup_path.is_none() {
-            backup_path = Some(dest.to_string_lossy().to_string());
+        if do_backup {
+            std::fs::create_dir_all(backup_dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
+            if backup_path.is_none() {
+                backup_path = Some(dest.to_string_lossy().to_string());
+            }
         }
         if let Some(t) = &trashed {
             let dir_name = t.get("dir").and_then(|v| v.as_str()).unwrap_or("");
             if !dir_name.is_empty() && safe_segment(dir_name) {
                 let trash_dir = env.cli_trash_root.join(dir_name);
                 if trash_dir.exists() {
-                    if let Err(e) = copy_path(&trash_dir, &dest) {
-                        warnings.push(format!("会话 {} 备份失败：{e}", key.sid));
+                    if do_backup {
+                        if let Err(e) = copy_path(&trash_dir, &dest) {
+                            warnings.push(format!("会话 {} 备份失败：{e}", key.sid));
+                        }
                     }
                     match remove_path(&trash_dir) {
                         Ok(()) => files_removed += 1,
@@ -3374,9 +3535,11 @@ fn hard_delete_cli(env: &ToolEnv, keys: &[CliKey], backup_dir: &Path) -> Result<
                 if std::fs::symlink_metadata(&src).is_err() {
                     continue;
                 }
-                let dst = dest.join(name);
-                if let Err(e) = copy_path(&src, &dst) {
-                    warnings.push(format!("会话 {} 的 {} 备份失败：{e}", key.sid, name));
+                if do_backup {
+                    let dst = dest.join(name);
+                    if let Err(e) = copy_path(&src, &dst) {
+                        warnings.push(format!("会话 {} 的 {} 备份失败：{e}", key.sid, name));
+                    }
                 }
                 match remove_path(&src) {
                     Ok(()) => files_removed += 1,
@@ -3517,18 +3680,46 @@ fn migrate_ext(
         .join(&new_hash);
     let new_conv_dir = new_ws_dir.join(&key.conv_id);
 
-    // 工作区未变化且目录也已经在目标哈希目录里，才直接返回。
-    // 注意：必须同时满足「目录一致」——否则用户第一次迁移落进了错误的哈希目录时，
-    // 再次迁移会因为「工作区没变」被提前挡回，永远修不好。
     let ctx = inspect_ext_conv(root, source, &key).ok();
     let old_workspace = ctx.as_ref().and_then(|c| c.workspace.clone());
-    if old_workspace
+
+    // P1：先按归属预检 5.1 正文目标冲突，避免在旧目录 / 索引已搬移后才报错造成半迁移
+    let jsonl_workspace = old_workspace.clone().or_else(|| {
+        ext_workspace_of_conv(root, source, &key.uid, &key.ns, &key.ws, &key.conv_id)
+    });
+    let old_jsonl = resolve_ext_jsonl(&env.cli_projects, jsonl_workspace.as_deref(), &key.conv_id);
+    let new_jsonl_path = env
+        .cli_projects
+        .join(cli_project_dir_name(new_ws))
+        .join(format!("{}.jsonl", key.conv_id));
+    if let Some(ref old) = old_jsonl {
+        if old != &new_jsonl_path && new_jsonl_path.exists() {
+            return Err(format!(
+                "目标工作区已存在同名 5.1 会话文件：{}",
+                new_jsonl_path.display()
+            ));
+        }
+    }
+
+    // 工作区、旧目录、ns 与 5.1 正文都已经在目标位置时，才直接返回。
+    // 注意：必须同时满足「目录一致 / ns 一致 / jsonl 一致」——否则第一次迁移落进
+    // 错误位置时，再次迁移会因为「工作区没变」被提前挡回，永远修不好（P2）。
+    let same_workspace = old_workspace
         .as_deref()
         .map(|w| fs_path_norm(w).eq_ignore_ascii_case(&fs_path_norm(new_ws)))
-        .unwrap_or(false)
-        && !ns_is_ws
-        && old_ws_dir == new_ws_dir
-    {
+        .unwrap_or(false);
+    let ns_ok = if ns_is_ws {
+        decode_ns_workspace(&key.ns)
+            .map(|w| fs_path_norm(&w).eq_ignore_ascii_case(&fs_path_norm(new_ws)))
+            .unwrap_or(false)
+    } else {
+        true
+    };
+    let jsonl_ok = old_jsonl
+        .as_deref()
+        .map(|p| p == new_jsonl_path)
+        .unwrap_or(true);
+    if same_workspace && ns_ok && jsonl_ok && old_ws_dir == new_ws_dir {
         return Ok(json!({
             "ok": true, "changed": false,
             "source": source, "sessionId": session_id,
@@ -3539,21 +3730,26 @@ fn migrate_ext(
         }));
     }
 
+    let do_backup = crate::settings::backup_enabled();
     let backup_dir = migrate_backup_dir(env);
-    std::fs::create_dir_all(&backup_dir).map_err(|e| format!("创建迁移备份目录失败：{e}"))?;
+    if do_backup {
+        std::fs::create_dir_all(&backup_dir).map_err(|e| format!("创建迁移备份目录失败：{e}"))?;
+    }
     let mut steps: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
     // 1) 备份数据库与会话正文目录
     let db_path = ext_db_path(root, source, &key.uid)?;
-    if db_path.is_file() {
-        backup_ext_db(root, source, &key.uid, &backup_dir)?;
-        steps.push("已备份 codebuddy.db".to_string());
-    }
-    if old_conv_dir.is_dir() {
-        let dst = backup_dir.join("conv").join(&key.conv_id);
-        copy_path(&old_conv_dir, &dst)?;
-        steps.push("已备份会话正文目录".to_string());
+    if do_backup {
+        if db_path.is_file() {
+            let _ = backup_ext_db(root, source, &key.uid, &backup_dir)?;
+            steps.push("已备份 codebuddy.db".to_string());
+        }
+        if old_conv_dir.is_dir() {
+            let dst = backup_dir.join("conv").join(&key.conv_id);
+            copy_path(&old_conv_dir, &dst)?;
+            steps.push("已备份会话正文目录".to_string());
+        }
     }
 
     // 2) 搬会话正文目录并合并历史索引（源=重命名后的哈希目录，目标=用户要迁到的新目录，
@@ -3585,7 +3781,7 @@ fn migrate_ext(
     //      换工作区时与 db 行一起搬到新工作区对应的项目目录，并逐行改写 cwd；
     //      两代正文并存时（旧 history 目录 + 5.1 jsonl）两边都迁，保证任一读取方都能找到。
     let mut jsonl_moved = false;
-    if let Some(old_jsonl) = find_ext_jsonl(&env.cli_projects, &key.conv_id) {
+    if let Some(old_jsonl) = old_jsonl {
         let new_proj_dir = env.cli_projects.join(cli_project_dir_name(new_ws));
         let new_jsonl = new_proj_dir.join(format!("{}.jsonl", key.conv_id));
         if old_jsonl != new_jsonl {
@@ -3596,12 +3792,17 @@ fn migrate_ext(
                 ));
             }
             let backup_cli = backup_dir.join("cli");
-            std::fs::create_dir_all(&backup_cli)
-                .map_err(|e| format!("创建迁移备份目录失败：{e}"))?;
-            copy_path(&old_jsonl, &backup_cli.join(format!("{}.jsonl", key.conv_id)))?;
+            if do_backup {
+                std::fs::create_dir_all(&backup_cli)
+                    .map_err(|e| format!("创建迁移备份目录失败：{e}"))?;
+                copy_path(&old_jsonl, &backup_cli.join(format!("{}.jsonl", key.conv_id)))?;
+            }
             std::fs::create_dir_all(&new_proj_dir)
                 .map_err(|e| format!("创建目标项目目录失败：{e}"))?;
-            rewrite_cli_cwd(&old_jsonl, &new_jsonl, new_ws)?;
+            if let Err(e) = rewrite_cli_cwd(&old_jsonl, &new_jsonl, new_ws) {
+                let _ = remove_path(&new_jsonl);
+                return Err(e);
+            }
             let old_rollback = old_jsonl.with_file_name(format!(
                 "{}.file-rollback.ndjson",
                 key.conv_id
@@ -3615,7 +3816,9 @@ fn migrate_ext(
             if let Some(old_parent) = old_jsonl.parent() {
                 let old_side = old_parent.join(&key.conv_id);
                 if old_side.is_dir() {
-                    let _ = copy_path(&old_side, &backup_cli.join(&key.conv_id));
+                    if do_backup {
+                        let _ = copy_path(&old_side, &backup_cli.join(&key.conv_id));
+                    }
                     let _ = move_path(&old_side, &new_proj_dir.join(&key.conv_id));
                 }
             }
@@ -3710,7 +3913,7 @@ fn migrate_ext(
         "to": new_ws,
         "oldDir": old_conv_dir.display().to_string(),
         "newDir": new_conv_dir.display().to_string(),
-        "backup": backup_dir.display().to_string(),
+        "backup": do_backup.then(|| backup_dir.display().to_string()),
         "steps": steps,
         "warnings": warnings,
     }))
@@ -4349,8 +4552,11 @@ pub fn migrate_to_v51(source: &str) -> Result<Value, String> {
 fn migrate_to_v51_with_env(env: &ToolEnv, source: &str) -> Result<Value, String> {
     let root = env.ext_root()?;
     let segment = ext_segment(source).ok_or_else(|| unsupported_source_error(source))?;
+    let do_backup = crate::settings::backup_enabled();
     let backup_dir = env.new_backup_dir("v51-migrate");
-    std::fs::create_dir_all(&backup_dir).map_err(|e| format!("创建迁移备份目录失败：{e}"))?;
+    if do_backup {
+        std::fs::create_dir_all(&backup_dir).map_err(|e| format!("创建迁移备份目录失败：{e}"))?;
+    }
     let mut state = load_local_state(&env.state_path);
     let mut state_dirty = false;
 
@@ -4362,8 +4568,8 @@ fn migrate_to_v51_with_env(env: &ToolEnv, source: &str) -> Result<Value, String>
     let mut skipped: Vec<Value> = Vec::new();
     let mut failed: Vec<Value> = Vec::new();
     let mut backed_up_uids: HashSet<String> = HashSet::new();
-    let mut inserted_ids: HashSet<String> = HashSet::new();
-    let mut backup_path: Option<String> = None;
+    // P0：按 (uid, convId) 去重，避免不同账号同 cid 时误判「已有 db 行」而跳过插入并删旧副本
+    let mut inserted_ids: HashSet<(String, String)> = HashSet::new();
 
     let mut uid_dirs: Vec<PathBuf> = std::fs::read_dir(root)
         .into_iter()
@@ -4422,10 +4628,17 @@ fn migrate_to_v51_with_env(env: &ToolEnv, source: &str) -> Result<Value, String>
                     .unwrap_or("")
                     .to_string();
                 let index_path = ws_dir.join("index.json");
-                let ws_backup = backup_dir.join("legacy").join(&uid).join(&ns).join(&ws);
+                let ws_backup = do_backup.then(|| {
+                    backup_dir.join("legacy").join(&uid).join(&ns).join(&ws)
+                });
                 let Some(index_doc) = read_json(&index_path) else {
                     // 索引已不在、只残留插件索引备份或空壳的目录顺手回收（先备份再删）
-                    cleanup_empty_history_ws(&ws_dir, &ws_backup);
+                    if !cleanup_empty_history_ws(&ws_dir, ws_backup.as_deref()) && ws_dir.is_dir() {
+                        skipped.push(json!({
+                            "id": format!("ws:{ws}"),
+                            "reason": "历史工作区索引已缺失，但目录里仍有未索引的正文，保守跳过"
+                        }));
+                    }
                     continue;
                 };
                 let convs = index_doc
@@ -4434,7 +4647,12 @@ fn migrate_to_v51_with_env(env: &ToolEnv, source: &str) -> Result<Value, String>
                     .cloned()
                     .unwrap_or_default();
                 if convs.is_empty() {
-                    cleanup_empty_history_ws(&ws_dir, &ws_backup);
+                    if !cleanup_empty_history_ws(&ws_dir, ws_backup.as_deref()) {
+                        skipped.push(json!({
+                            "id": format!("ws:{ws}"),
+                            "reason": "历史工作区索引为空，但目录里仍有未索引的正文，保守跳过"
+                        }));
+                    }
                     continue;
                 }
                 for conv in &convs {
@@ -4504,8 +4722,11 @@ fn migrate_to_v51_with_env(env: &ToolEnv, source: &str) -> Result<Value, String>
                         // 没有工作区信息：若旧正文目录与 5.1 正文都不存在（如插件迁移中断
                         // 留下的空壳条目），既打不开也无从迁移，直接清掉索引残留；
                         // 正文还在的保守跳过，不动数据。
-                        let has_body =
-                            conv_dir.is_dir() || find_ext_jsonl(&env.cli_projects, &cid).is_some();
+                        let jsonl_owned = ext_workspace_of_conv(root, source, &uid, &ns, &ws, &cid)
+                            .and_then(|w| {
+                                resolve_ext_jsonl(&env.cli_projects, Some(&w), &cid)
+                            });
+                        let has_body = conv_dir.is_dir() || jsonl_owned.is_some();
                         if !has_body && meta_opt.is_none() {
                             let key = ExtKey {
                                 uid: uid.clone(),
@@ -4545,7 +4766,8 @@ fn migrate_to_v51_with_env(env: &ToolEnv, source: &str) -> Result<Value, String>
                     let auto_title = db_title.unwrap_or_else(|| idx_name.clone());
                     let target_jsonl = ext_jsonl_path(&env.cli_projects, &workspace, &cid);
                     let had_jsonl = target_jsonl.is_file();
-                    let had_row = meta_opt.is_some() || inserted_ids.contains(&cid);
+                    let had_row = meta_opt.is_some()
+                        || inserted_ids.contains(&(uid.clone(), cid.clone()));
                     let key = ExtKey {
                         uid: uid.clone(),
                         ns: ns.clone(),
@@ -4575,6 +4797,9 @@ fn migrate_to_v51_with_env(env: &ToolEnv, source: &str) -> Result<Value, String>
                         continue;
                     }
 
+                    // P2：记录本条已完成的写入，失败时完整回滚（新 jsonl / 新 db 行 / 已删旧目录）
+                    let mut inserted_this_round = false;
+                    let mut copied_conv_backup: Option<PathBuf> = None;
                     let outcome: Result<(bool, bool), String> = (|| {
                         let mut wrote = false;
                         if !had_jsonl {
@@ -4592,8 +4817,7 @@ fn migrate_to_v51_with_env(env: &ToolEnv, source: &str) -> Result<Value, String>
                         if !had_row {
                             let conn = db::open_rw(&dbp)?;
                             if backed_up_uids.insert(uid.clone()) {
-                                let p = backup_ext_db(root, source, &uid, &backup_dir)?;
-                                backup_path = Some(p.to_string_lossy().to_string());
+                                backup_ext_db(root, source, &uid, &backup_dir)?;
                             }
                             db::in_transaction(&conn, || {
                                 insert_ext_catalog_row(
@@ -4612,16 +4836,20 @@ fn migrate_to_v51_with_env(env: &ToolEnv, source: &str) -> Result<Value, String>
                                 )
                             })?;
                             inserted = true;
+                            inserted_this_round = true;
                         }
-                        // 旧副本：先备份整个旧会话目录，再删除目录与索引条目
+                        // 旧副本：开启备份时先备份整个旧会话目录，再删除目录与索引条目
                         if conv_dir.is_dir() {
-                            let dst = backup_dir
-                                .join("legacy")
-                                .join(&uid)
-                                .join(&ns)
-                                .join(&ws)
-                                .join(&cid);
-                            copy_path(&conv_dir, &dst)?;
+                            if do_backup {
+                                let dst = backup_dir
+                                    .join("legacy")
+                                    .join(&uid)
+                                    .join(&ns)
+                                    .join(&ws)
+                                    .join(&cid);
+                                copy_path(&conv_dir, &dst)?;
+                                copied_conv_backup = Some(dst);
+                            }
                             std::fs::remove_dir_all(&conv_dir)
                                 .map_err(|e| format!("删除旧会话目录失败：{e}"))?;
                         }
@@ -4641,20 +4869,35 @@ fn migrate_to_v51_with_env(env: &ToolEnv, source: &str) -> Result<Value, String>
                             }
                             if inserted {
                                 rows_inserted += 1;
-                                inserted_ids.insert(cid.clone());
+                                inserted_ids.insert((uid.clone(), cid.clone()));
                             }
                         }
                         Err(e) => {
-                            // 失败回滚：删掉本次新建的 jsonl，旧副本保持原样，下次可重试
+                            // 失败完整回滚：删掉本次新建的 jsonl 与目录行，并从备份恢复已删旧副本
                             if !had_jsonl && target_jsonl.is_file() {
                                 let _ = std::fs::remove_file(&target_jsonl);
+                            }
+                            if inserted_this_round {
+                                if let Ok(conn) = db::open_rw(&dbp) {
+                                    let _ = db::in_transaction(&conn, || {
+                                        purge_ext_references(&conn, &uid, &cid)
+                                    });
+                                }
+                            }
+                            if let Some(dst) = copied_conv_backup.as_ref() {
+                                if !conv_dir.is_dir() && dst.is_dir() {
+                                    if let Some(parent) = conv_dir.parent() {
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                    let _ = copy_path(dst, &conv_dir);
+                                }
                             }
                             failed.push(json!({ "id": cid, "error": e }));
                         }
                     }
                 }
                 // 该工作区旧索引已清空且没有其它文件时回收空目录（避免旧 history 残留一堆空壳）
-                cleanup_empty_history_ws(&ws_dir, &ws_backup);
+                cleanup_empty_history_ws(&ws_dir, ws_backup.as_deref());
             }
         }
     }
@@ -4664,7 +4907,11 @@ fn migrate_to_v51_with_env(env: &ToolEnv, source: &str) -> Result<Value, String>
     }
     // 自愈：已迁移 / 插件历史导入产生但正文已在 5.1 jsonl 的会话，若 provider 仍指向
     // 旧版 history 目录，插件打开时会触发 legacy materialization 失败，统一切回 cbc。
-    let runtime_repaired = repair_v51_runtime_links(env, source);
+    let runtime_repaired = repair_v51_runtime_links(
+        env,
+        source,
+        do_backup.then_some(backup_dir.as_path()),
+    );
     Ok(json!({
         "ok": failed.is_empty(),
         "source": source,
@@ -4676,18 +4923,35 @@ fn migrate_to_v51_with_env(env: &ToolEnv, source: &str) -> Result<Value, String>
         "legacyCleaned": legacy_cleaned,
         "skipped": skipped,
         "failed": failed,
-        "backup": backup_path.unwrap_or_else(|| backup_dir.to_string_lossy().to_string()),
+        // P2：返回整个备份目录，覆盖所有 uid 的数据库与旧会话副本
+        "backup": do_backup.then(|| backup_dir.to_string_lossy().to_string()),
     }))
 }
 
 /// 旧工作区索引清空后回收目录：把插件自己的 `.index_bak.json`（索引备份，留着可能被
 /// 插件当成恢复源让已迁移的会话「复活」）复制到备份目录后删掉，再移除 index.json 与目录。
+///
+/// 安全约束（P0）：只有目录里除 `index.json` / `.index_bak.json` 外**没有任何条目**才允许
+/// 删除 `index.json`；否则这些未列入索引的正文目录会在插件与 Nexum 两侧同时「隐身」，
+/// 且不会被备份。`.index_bak.json` 备份失败时同样中止，不删原始文件。
 /// 返回是否做了回收。
-fn cleanup_empty_history_ws(ws_dir: &Path, ws_backup_dir: &Path) -> bool {
+fn cleanup_empty_history_ws(ws_dir: &Path, ws_backup_dir: Option<&Path>) -> bool {
     if !ws_dir.is_dir() {
         return false;
     }
     let index_path = ws_dir.join("index.json");
+    let bak = ws_dir.join(".index_bak.json");
+    let Ok(rd) = std::fs::read_dir(ws_dir) else {
+        return false;
+    };
+    // 目录里仍有会话正文目录或其它文件时，保守跳过，绝不删索引
+    let has_other_entries = rd.flatten().any(|e| {
+        let name = e.file_name();
+        name != "index.json" && name != ".index_bak.json"
+    });
+    if has_other_entries {
+        return false;
+    }
     if index_path.is_file() {
         let empty = read_json(&index_path)
             .and_then(|d| {
@@ -4699,32 +4963,24 @@ fn cleanup_empty_history_ws(ws_dir: &Path, ws_backup_dir: &Path) -> bool {
         if !empty {
             return false;
         }
-        if std::fs::remove_file(&index_path).is_err() {
-            return false;
-        }
-    } else {
-        // 没有 index.json：只有目录里仅剩 `.index_bak.json` 才继续，避免误删仍存有
-        // 会话正文目录（无索引）的工作区
-        let only_bak = std::fs::read_dir(ws_dir)
-            .map(|rd| {
-                rd.flatten()
-                    .all(|e| e.file_name().to_string_lossy() == ".index_bak.json")
-            })
-            .unwrap_or(false);
-        if !only_bak {
-            return false;
-        }
+    } else if !bak.is_file() {
+        return false;
     }
-    let bak = ws_dir.join(".index_bak.json");
+    // 开启备份时先确保索引备份落盘，再删原文件；关闭备份时仅清理不落盘
     if bak.is_file() {
-        if std::fs::create_dir_all(ws_backup_dir).is_ok()
-            && copy_path(&bak, &ws_backup_dir.join(".index_bak.json")).is_ok()
-        {
-            let _ = std::fs::remove_file(&bak);
+        if let Some(ws_backup_dir) = ws_backup_dir {
+            if std::fs::create_dir_all(ws_backup_dir).is_err()
+                || copy_path(&bak, &ws_backup_dir.join(".index_bak.json")).is_err()
+            {
+                return false;
+            }
         }
+        let _ = std::fs::remove_file(&bak);
     }
-    let _ = std::fs::remove_dir(ws_dir);
-    true
+    if index_path.is_file() && std::fs::remove_file(&index_path).is_err() {
+        return false;
+    }
+    std::fs::remove_dir(ws_dir).is_ok()
 }
 
 /// 修复已迁移会话的运行时绑定：插件 5.1 按 `runtime_provider` 选择正文读取方式——
@@ -4732,7 +4988,11 @@ fn cleanup_empty_history_ws(ws_dir: &Path, ws_backup_dir: &Path) -> bool {
 /// 而 `cbc` 才读 `~/.codebuddy/projects/<cwd>/<convId>.jsonl`。
 /// 对正文已在 jsonl、但 provider 仍指向旧版的目录行（含插件自己 `ide-main-history-import`
 /// 写入的行）切到 `cbc` 并登记 `conversation_runtime_sources`。返回修复条数。
-fn repair_v51_runtime_links(env: &ToolEnv, source: &str) -> usize {
+fn repair_v51_runtime_links(
+    env: &ToolEnv,
+    source: &str,
+    backup_dir: Option<&Path>,
+) -> usize {
     let Ok(root) = env.ext_root() else {
         return 0;
     };
@@ -4762,13 +5022,13 @@ fn repair_v51_runtime_links(env: &ToolEnv, source: &str) -> usize {
             continue;
         }
         // 只读挑出候选，避免长时间占用写锁
-        let candidates: Vec<String> = {
+        let candidates: Vec<(String, Option<String>)> = {
             let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
             let Ok(ro) = Connection::open_with_flags(&dbp, flags) else {
                 continue;
             };
             let Ok(mut stmt) = ro.prepare(
-                "SELECT id FROM conversations WHERE deleted_at IS NULL \
+                "SELECT id, workspace FROM conversations WHERE deleted_at IS NULL \
                  AND (runtime_provider IS NULL OR runtime_provider <> ?1)",
             ) else {
                 continue;
@@ -4776,26 +5036,44 @@ fn repair_v51_runtime_links(env: &ToolEnv, source: &str) -> usize {
             stmt.query(params![EXT_V51_JSONL_RUNTIME_PROVIDER])
                 .ok()
                 .map(|mut rows| {
-                    let mut ids = Vec::new();
+                    let mut items = Vec::new();
                     while let Ok(Some(r)) = rows.next() {
-                        if let Ok(id) = r.get::<_, String>(0) {
-                            ids.push(id);
+                        if let (Ok(id), Ok(workspace)) =
+                            (r.get::<_, String>(0), r.get::<_, Option<String>>(1))
+                        {
+                            items.push((id, workspace));
                         }
                     }
-                    ids
+                    items
                 })
                 .unwrap_or_default()
         };
+        // P1/P2：只修「本 uid / workspace 归属的 5.1 正文确实存在且非空合法」的行，
+        // 避免按裸 cid 误切仍依赖旧 history 的会话，或把 0 字节文件当成有效正文。
         let with_jsonl: Vec<String> = candidates
             .into_iter()
-            .filter(|cid| {
-                find_ext_jsonl(&env.cli_projects, cid)
-                    .map(|p| p.is_file())
-                    .unwrap_or(false)
+            .filter(|(cid, workspace)| {
+                resolve_ext_jsonl(&env.cli_projects, workspace.as_deref(), cid)
+                    .filter(|p| {
+                        std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false)
+                            && std::fs::File::open(p)
+                                .ok()
+                                .and_then(|f| BufReader::new(f).lines().next())
+                                .and_then(|l| l.ok())
+                                .and_then(|l| serde_json::from_str::<Value>(&l).ok())
+                                .is_some()
+                    })
+                    .is_some()
             })
+            .map(|(cid, _)| cid)
             .collect();
         if with_jsonl.is_empty() {
             continue;
+        }
+        if let Some(dir) = backup_dir {
+            if backup_ext_db(root, source, &uid, dir).is_err() {
+                continue;
+            }
         }
         let Ok(conn) = db::open_rw(&dbp) else {
             continue;
@@ -4805,15 +5083,13 @@ fn repair_v51_runtime_links(env: &ToolEnv, source: &str) -> usize {
                 let rev = next_revision(&conn)?;
                 conn.execute(
                     "UPDATE conversations \
-                     SET runtime_provider = ?1, runtime_session_id = ?2, revision = ?3, \
-                         updated_by = ?4 \
-                     WHERE id = ?5 AND user_id = ?6 AND deleted_at IS NULL \
+                     SET runtime_provider = ?1, runtime_session_id = ?2, revision = ?3 \
+                     WHERE id = ?4 AND user_id = ?5 AND deleted_at IS NULL \
                      AND (runtime_provider IS NULL OR runtime_provider <> ?1)",
                     params![
                         EXT_V51_JSONL_RUNTIME_PROVIDER,
                         cid,
                         rev,
-                        EXT_UPDATED_BY,
                         cid,
                         uid
                     ],
@@ -5259,14 +5535,17 @@ fn migrate_cli(env: &ToolEnv, session_id: &str, new_ws: &str) -> Result<Value, S
     let new_dir = env.cli_projects.join(&new_proj);
     let new_file = new_dir.join(format!("{}.jsonl", key.sid));
 
+    let do_backup = crate::settings::backup_enabled();
     let backup_dir = migrate_backup_dir(env);
     let dst = backup_dir.join("cli");
-    copy_path(&old_file, &dst.join(format!("{}.jsonl", key.sid)))?;
-    if old_rollback.is_file() {
-        let _ = copy_path(&old_rollback, &dst.join(format!("{}.file-rollback.ndjson", key.sid)));
-    }
-    if old_side.is_dir() {
-        let _ = copy_path(&old_side, &dst.join(&key.sid));
+    if do_backup {
+        copy_path(&old_file, &dst.join(format!("{}.jsonl", key.sid)))?;
+        if old_rollback.is_file() {
+            let _ = copy_path(&old_rollback, &dst.join(format!("{}.file-rollback.ndjson", key.sid)));
+        }
+        if old_side.is_dir() {
+            let _ = copy_path(&old_side, &dst.join(&key.sid));
+        }
     }
 
     std::fs::create_dir_all(&new_dir).map_err(|e| format!("创建目标项目目录失败：{e}"))?;
@@ -5302,8 +5581,12 @@ fn migrate_cli(env: &ToolEnv, session_id: &str, new_ws: &str) -> Result<Value, S
         "to": new_proj,
         "oldDir": old_file.display().to_string(),
         "newDir": new_file.display().to_string(),
-        "backup": backup_dir.display().to_string(),
-        "steps": ["已备份 CLI 会话文件", "已改写每行 cwd 并搬移文件"],
+        "backup": do_backup.then(|| backup_dir.display().to_string()),
+        "steps": if do_backup {
+            vec!["已备份 CLI 会话文件", "已改写每行 cwd 并搬移文件"]
+        } else {
+            vec!["已改写每行 cwd 并搬移文件"]
+        },
         "warnings": [],
     }))
 }
@@ -6796,7 +7079,7 @@ mod tests {
         let jsonl = ext_jsonl_path(&fx.env.cli_projects, "e:/project/demo", fx.conv_a);
         write_v51_jsonl(&jsonl, fx.conv_a, "e:/project/demo", "你好", "回复");
 
-        let fixed = repair_v51_runtime_links(&fx.env, "vscode-ext");
+        let fixed = repair_v51_runtime_links(&fx.env, "vscode-ext", None);
         assert_eq!(fixed, 1, "只修复正文已在 5.1 jsonl 的行");
         assert_eq!(
             fx.row(fx.conv_a).unwrap().runtime_provider,
@@ -6983,4 +7266,311 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[test]
+    fn cleanup_empty_history_ws_keeps_index_when_unindexed_conv_dirs_remain() {
+        let fx = ExtFixture::new("p0-cleanup");
+        let ws = fx.ws_dir();
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("index.json"), r#"{"conversations":[],"current":""}"#).unwrap();
+        let orphan = ws.join("orphan-conv");
+        std::fs::create_dir_all(orphan.join("messages")).unwrap();
+
+        // P0：索引为空但目录里仍有未索引正文时，不得删 index.json（否则两侧同时隐身）
+        assert!(!cleanup_empty_history_ws(&ws, Some(&fx.backup)));
+        assert!(ws.join("index.json").is_file());
+        assert!(orphan.is_dir());
+
+        std::fs::remove_dir_all(&orphan).unwrap();
+        assert!(cleanup_empty_history_ws(&ws, Some(&fx.backup)));
+        assert!(!ws.exists());
+    }
+
+    #[test]
+    fn hard_delete_ext_does_not_delete_jsonl_of_other_workspace() {
+        let fx = ExtFixture::new("p0-hard-del");
+        let owned = ext_jsonl_path(&fx.env.cli_projects, "e:/project/demo", fx.conv_a);
+        let alien = ext_jsonl_path(&fx.env.cli_projects, "e:/project/other", fx.conv_a);
+        write_v51_jsonl(&owned, fx.conv_a, "e:/project/demo", "本会话", "回复");
+        write_v51_jsonl(&alien, fx.conv_a, "e:/project/other", "别的会话", "别的回复");
+        let newer = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&alien)
+            .unwrap()
+            .set_modified(newer)
+            .unwrap();
+
+        let key = parse_ext_key("vscode-ext", &fx.key(fx.conv_a)).unwrap();
+        let r = hard_delete_ext(&fx.env, "vscode-ext", &[key], &fx.backup).unwrap();
+        assert_eq!(r["changed"], 1);
+        assert!(!owned.exists(), "本归属 5.1 正文应被清理");
+        assert!(alien.is_file(), "其它工作区同 cid 的 jsonl 不得误删");
+    }
+
+    #[test]
+    fn transcript_ext_at_resolves_jsonl_by_workspace_not_global_cid() {
+        let fx = ExtFixture::new("p1-transcript");
+        let owned = ext_jsonl_path(&fx.env.cli_projects, "e:/project/demo", fx.conv_a);
+        let alien = ext_jsonl_path(&fx.env.cli_projects, "e:/project/other", fx.conv_a);
+        write_v51_jsonl(&owned, fx.conv_a, "e:/project/demo", "本会话提问", "本会话回复");
+        write_v51_jsonl(&alien, fx.conv_a, "e:/project/other", "串台提问", "串台回复");
+        let newer = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&alien)
+            .unwrap()
+            .set_modified(newer)
+            .unwrap();
+
+        let page = transcript_ext_at(
+            &fx.root,
+            &fx.env.cli_projects,
+            "vscode-ext",
+            fx.uid,
+            fx.ns,
+            fx.ws,
+            fx.conv_a,
+            None,
+            None,
+        );
+        let text = page.to_string();
+        assert!(text.contains("本会话提问"), "{text}");
+        assert!(!text.contains("串台提问"), "不得读取其它工作区同 cid 的正文");
+    }
+
+    #[test]
+    fn update_ext_at_materializes_cbc_when_jsonl_exists() {
+        let fx = ExtFixture::new("p1-provider");
+        assert!(fx.row(fx.conv_legacy).is_none());
+        let jsonl = ext_jsonl_path(&fx.env.cli_projects, "e:/project/demo", fx.conv_legacy);
+        write_v51_jsonl(&jsonl, fx.conv_legacy, "e:/project/demo", "你好", "回复");
+
+        let r = update_ext_at(
+            &fx.env,
+            "vscode-ext",
+            &fx.key(fx.conv_legacy),
+            &json!({ "title": "新标题" }),
+        )
+        .unwrap();
+        assert_eq!(r["storage"], "catalog");
+        let row = fx.row(fx.conv_legacy).expect("应补建 db 行");
+        assert_eq!(row.runtime_provider, EXT_V51_JSONL_RUNTIME_PROVIDER);
+        let conn = Connection::open(fx.db_path()).unwrap();
+        let sources: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM conversation_runtime_sources WHERE conversation_id = ?1",
+                [fx.conv_legacy],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sources, 1);
+    }
+
+    #[test]
+    fn repair_v51_runtime_links_ignores_empty_jsonl_and_preserves_updated_by() {
+        let fx = ExtFixture::new("p2-repair");
+        {
+            let conn = Connection::open(fx.db_path()).unwrap();
+            conn.execute(
+                "UPDATE conversations SET runtime_provider = 'codebuddy-ide-4' WHERE id = ?1",
+                [fx.conv_a],
+            )
+            .unwrap();
+        }
+        let jsonl = ext_jsonl_path(&fx.env.cli_projects, "e:/project/demo", fx.conv_a);
+        std::fs::create_dir_all(jsonl.parent().unwrap()).unwrap();
+        std::fs::write(&jsonl, "").unwrap();
+        assert_eq!(repair_v51_runtime_links(&fx.env, "vscode-ext", None), 0);
+
+        write_v51_jsonl(&jsonl, fx.conv_a, "e:/project/demo", "你好", "回复");
+        assert_eq!(repair_v51_runtime_links(&fx.env, "vscode-ext", None), 1);
+        assert_eq!(
+            fx.row(fx.conv_a).unwrap().runtime_provider,
+            EXT_V51_JSONL_RUNTIME_PROVIDER
+        );
+        let updated_by: String = {
+            let conn = Connection::open(fx.db_path()).unwrap();
+            conn.query_row(
+                "SELECT updated_by FROM conversations WHERE id = ?1",
+                [fx.conv_a],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(updated_by, "ide", "自愈不应覆盖插件的 updated_by");
+    }
+
+    #[test]
+    fn migrate_ext_rejects_conflicting_jsonl_before_moving_legacy_dir() {
+        let fx = ExtFixture::new("p1-migrate-conflict");
+        let owned = ext_jsonl_path(&fx.env.cli_projects, "e:/project/demo", fx.conv_a);
+        let target = ext_jsonl_path(&fx.env.cli_projects, "e:/project/new", fx.conv_a);
+        write_v51_jsonl(&owned, fx.conv_a, "e:/project/demo", "本会话", "回复");
+        write_v51_jsonl(&target, fx.conv_a, "e:/project/new", "已存在", "回复");
+        let before_index = read_json(&fx.ws_dir().join("index.json")).unwrap();
+
+        let err = migrate_ext(&fx.env, "vscode-ext", &fx.key(fx.conv_a), "e:/project/new")
+            .unwrap_err();
+        assert!(err.contains("已存在同名 5.1 会话文件"), "{err}");
+        assert_eq!(read_json(&fx.ws_dir().join("index.json")).unwrap(), before_index);
+        assert!(fx.ws_dir().join(fx.conv_a).is_dir(), "预检失败不得搬旧目录");
+    }
+
+    #[test]
+    fn soft_delete_ext_reports_bad_key_without_aborting_batch() {
+        let fx = ExtFixture::new("p1-soft-del");
+        let good = parse_ext_key("vscode-ext", &fx.key(fx.conv_a)).unwrap();
+        let bad = ExtKey {
+            uid: "uid-missing".into(),
+            ns: fx.ns.into(),
+            ws: fx.ws.into(),
+            conv_id: "missing001".into(),
+        };
+        let r = soft_delete_ext(&fx.env, "vscode-ext", &[good, bad]).unwrap();
+        assert_eq!(r["changed"], 1);
+        assert_eq!(r["failed"].as_array().unwrap().len(), 1);
+        assert!(fx.row(fx.conv_a).unwrap().deleted_at.is_some());
+    }
+
+    #[test]
+    fn list_ext_at_keeps_same_cid_under_two_uids() {
+        let fx = ExtFixture::new("p1-two-uids");
+        let uid2 = "uid-other";
+        let seg2 = fx.root.join(uid2).join("VSCode");
+        std::fs::create_dir_all(&seg2).unwrap();
+        db::backup_sqlite(&fx.db_path(), &seg2, "codebuddy.db").unwrap();
+        {
+            let dst = Connection::open(seg2.join("codebuddy.db")).unwrap();
+            dst.execute("UPDATE conversations SET user_id = ?1", [uid2])
+                .unwrap();
+        }
+        let ws2 = seg2.join(fx.ns).join("history").join(fx.ws);
+        std::fs::create_dir_all(&ws2).unwrap();
+        std::fs::write(
+            ws2.join("index.json"),
+            json!({ "conversations": [{ "id": fx.conv_a, "name": "另一个账号" }], "current": fx.conv_a })
+                .to_string(),
+        )
+        .unwrap();
+
+        let list =
+            list_ext_at("vscode-ext", &fx.root, &fx.env.cli_projects, &fx.env.state_path).unwrap();
+        let count = list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["convId"] == fx.conv_a)
+            .count();
+        assert_eq!(count, 2, "同 cid 跨账号不得合并为一条");
+    }
+
+    #[test]
+    fn migrate_to_v51_inserts_rows_for_same_cid_across_uids() {
+        let fx = ExtFixture::new("p0-multi-uid");
+        let uid2 = "uid-second";
+        let seg2 = fx.root.join(uid2).join("VSCode");
+        std::fs::create_dir_all(&seg2).unwrap();
+        db::backup_sqlite(&fx.db_path(), &seg2, "codebuddy.db").unwrap();
+        {
+            let conn = Connection::open(seg2.join("codebuddy.db")).unwrap();
+            conn.execute_batch(
+                "DELETE FROM conversations; DELETE FROM conversation_runtime_sources; \
+                 DELETE FROM catalog_applied_events;",
+            )
+            .unwrap();
+        }
+        // 两个 uid 下都有 conv_legacy 的旧版会话，且两侧 db 都尚无对应行
+        let ws2 = seg2.join(fx.ns).join("history").join(fx.ws);
+        std::fs::create_dir_all(&ws2).unwrap();
+        copy_path(&fx.ws_dir().join(fx.conv_legacy), &ws2.join(fx.conv_legacy)).unwrap();
+        std::fs::write(
+            ws2.join("index.json"),
+            json!({
+                "conversations": [{ "id": fx.conv_legacy, "name": "旧会话", "createdAt": "2026-12-02T10:00:00.000Z", "lastMessageAt": "2026-12-02T11:00:00.000Z", "type": "craft" }],
+                "current": fx.conv_legacy,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let r = migrate_to_v51_with_env(&fx.env, "vscode-ext").unwrap();
+        assert!(r["failed"].as_array().unwrap().is_empty(), "{r}");
+        let db1 = Connection::open(fx.db_path()).unwrap();
+        let db2 = Connection::open(seg2.join("codebuddy.db")).unwrap();
+        let in1: i64 = db1
+            .query_row(
+                "SELECT COUNT(*) FROM conversations WHERE id = ?1",
+                [fx.conv_legacy],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let in2: i64 = db2
+            .query_row(
+                "SELECT COUNT(*) FROM conversations WHERE id = ?1",
+                [fx.conv_legacy],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(in1, 1, "uid-test 的同 cid 会话必须补入 db 行");
+        assert_eq!(in2, 1, "uid-second 的同 cid 会话必须补入 db 行");
+        assert!(ext_jsonl_path(&fx.env.cli_projects, "e:/project/demo", fx.conv_legacy).is_file());
+    }
+
+    #[test]
+    fn auto_backup_disabled_skips_ext_delete_and_v51_migration_backups() {
+        let fx = ExtFixture::new("no-backup-ext");
+        let _g = crate::settings::backup_override(false);
+
+        let r = migrate_to_v51_with_env(&fx.env, "vscode-ext").unwrap();
+        assert!(r["failed"].as_array().unwrap().is_empty(), "{r}");
+        assert!(r["migrated"].as_u64().unwrap_or(0) > 0, "{r}");
+        assert!(r["backup"].is_null(), "{r}");
+        assert!(!fx.env.backup_root.exists(), "关闭备份后不应创建备份目录");
+        assert!(
+            ext_jsonl_path(&fx.env.cli_projects, "e:/project/demo", fx.conv_legacy).is_file()
+        );
+
+        let key = fx.key(fx.conv_a);
+        let del = delete_ext_ad(&fx.env, "vscode-ext", std::slice::from_ref(&key), true).unwrap();
+        assert_eq!(del["changed"], 1, "{del}");
+        assert!(del["backup"].is_null(), "{del}");
+        assert!(!fx.env.backup_root.exists(), "关闭备份后不应创建备份目录");
+    }
+
+    #[test]
+    fn auto_backup_disabled_skips_cli_migrate_and_delete_backups() {
+        let base = std::env::temp_dir().join(format!(
+            "nexum-tool-nobak-cli-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let env = test_env(&base, base.join("data"));
+        let proj = "e-project-demo";
+        let sid = "sess-nobak";
+        let old_file = write_cli_session(&env.cli_projects.join(proj), sid, &[("user", "hi")]);
+        let _g = crate::settings::backup_override(false);
+
+        let key = composite_key(SOURCE_CODEBUDDY_CLI, "", proj, "", sid);
+        let r = migrate_workspace_with_env(&env, SOURCE_CODEBUDDY_CLI, &key, "e:/project/new")
+            .unwrap();
+        assert_eq!(r["changed"], true);
+        assert!(r["backup"].is_null(), "{r}");
+        assert!(!env.backup_root.exists(), "关闭备份后不应创建备份目录");
+        let new_file = env
+            .cli_projects
+            .join("e-project-new")
+            .join(format!("{sid}.jsonl"));
+        assert!(new_file.is_file());
+        assert!(!old_file.exists());
+
+        let key2 = composite_key(SOURCE_CODEBUDDY_CLI, "", "e-project-new", "", sid);
+        let del = delete_cli_ad(&env, SOURCE_CODEBUDDY_CLI, &[key2], true).unwrap();
+        assert_eq!(del["changed"], 1, "{del}");
+        assert!(del["backup"].is_null(), "{del}");
+        assert!(!env.backup_root.exists(), "关闭备份后不应创建备份目录");
+        assert!(!new_file.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

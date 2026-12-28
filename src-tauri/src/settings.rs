@@ -1,8 +1,9 @@
 //! 应用设置（`~/.nexum/settings.json`）与数据目录信息。
 //!
-//! 设置只保存界面偏好与非敏感项：主题、启动时检查更新、可选网络代理。
+//! 设置只保存界面偏好与非敏感项：主题、启动时检查更新、操作前自动备份开关、可选网络代理。
 //! 凭据仍然只存在 `accounts.json`，不进入设置文件。
 
+use std::cell::Cell;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,8 @@ pub struct Settings {
     pub theme: String,
     /// 启动时自动检查更新。
     pub check_updates_on_start: bool,
+    /// 修改平台数据前先自动备份（默认开启；关闭后不再产生保护性备份）。
+    pub backup_before_write: bool,
     /// 可选 HTTP 代理（如 http://127.0.0.1:7890），留空表示跟随系统。
     pub proxy: String,
 }
@@ -28,9 +31,39 @@ impl Default for Settings {
         Self {
             theme: "system".to_string(),
             check_updates_on_start: true,
+            backup_before_write: true,
             proxy: String::new(),
         }
     }
+}
+
+thread_local! {
+    /// 仅供单元测试覆盖全局备份开关，避免触碰真实 `~/.nexum/settings.json`。
+    static BACKUP_ENABLED_OVERRIDE: Cell<Option<bool>> = Cell::new(None);
+}
+
+/// 当前是否启用「操作前自动备份」。所有备份点统一经此判定。
+pub fn backup_enabled() -> bool {
+    BACKUP_ENABLED_OVERRIDE
+        .with(|cell| cell.get())
+        .unwrap_or_else(|| load().backup_before_write)
+}
+
+#[cfg(test)]
+pub(crate) struct BackupOverrideGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for BackupOverrideGuard {
+    fn drop(&mut self) {
+        BACKUP_ENABLED_OVERRIDE.with(|cell| cell.set(self.0));
+    }
+}
+
+/// 仅供单元测试临时覆盖备份开关，作用域结束自动恢复。
+#[cfg(test)]
+pub(crate) fn backup_override(value: bool) -> BackupOverrideGuard {
+    let prev = BACKUP_ENABLED_OVERRIDE.with(|cell| cell.replace(Some(value)));
+    BackupOverrideGuard(prev)
 }
 
 pub fn settings_file() -> PathBuf {
@@ -66,9 +99,8 @@ pub fn proxy() -> Option<String> {
     (!p.is_empty()).then_some(p)
 }
 
-/// 局部更新设置，返回最新设置。未知字段忽略，非法值报错。
-pub fn update(patch: &Value) -> Result<Settings, String> {
-    let mut s = load();
+/// 把设置补丁应用到内存中的设置对象。未知字段忽略，非法值报错。
+fn apply_patch(s: &mut Settings, patch: &Value) -> Result<(), String> {
     if let Some(theme) = patch.get("theme").and_then(Value::as_str) {
         if !matches!(theme, "system" | "light" | "dark") {
             return Err("主题只能是 system / light / dark".to_string());
@@ -77,6 +109,9 @@ pub fn update(patch: &Value) -> Result<Settings, String> {
     }
     if let Some(flag) = patch.get("checkUpdatesOnStart").and_then(Value::as_bool) {
         s.check_updates_on_start = flag;
+    }
+    if let Some(enabled) = patch.get("backupBeforeWrite").and_then(Value::as_bool) {
+        s.backup_before_write = enabled;
     }
     if let Some(proxy) = patch.get("proxy").and_then(Value::as_str) {
         let proxy = proxy.trim().to_string();
@@ -88,6 +123,13 @@ pub fn update(patch: &Value) -> Result<Settings, String> {
         }
         s.proxy = proxy;
     }
+    Ok(())
+}
+
+/// 局部更新设置，返回最新设置。未知字段忽略，非法值报错。
+pub fn update(patch: &Value) -> Result<Settings, String> {
+    let mut s = load();
+    apply_patch(&mut s, patch)?;
     save(&s)?;
     Ok(s)
 }
@@ -124,6 +166,7 @@ pub fn payload() -> Value {
     json!({
         "theme": s.theme,
         "checkUpdatesOnStart": s.check_updates_on_start,
+        "backupBeforeWrite": s.backup_before_write,
         "proxy": s.proxy,
         "appVersion": env!("CARGO_PKG_VERSION"),
         "repoUrl": REPO_URL,
@@ -145,12 +188,34 @@ mod tests {
         let s = Settings::default();
         assert_eq!(s.theme, "system");
         assert!(s.check_updates_on_start);
+        assert!(s.backup_before_write);
         assert!(s.proxy.is_empty());
     }
 
     #[test]
     fn rejects_unknown_theme() {
-        let err = update(&json!({"theme": "neon"})).unwrap_err();
+        let mut s = Settings::default();
+        let err = apply_patch(&mut s, &json!({"theme": "neon"})).unwrap_err();
         assert!(err.contains("主题"));
+    }
+
+    #[test]
+    fn backup_patch_toggles_setting() {
+        let mut s = Settings::default();
+        apply_patch(&mut s, &json!({"backupBeforeWrite": false})).unwrap();
+        assert!(!s.backup_before_write);
+        apply_patch(&mut s, &json!({"backupBeforeWrite": true})).unwrap();
+        assert!(s.backup_before_write);
+    }
+
+    #[test]
+    fn backup_enabled_respects_override() {
+        let expected = load().backup_before_write;
+        assert_eq!(backup_enabled(), expected);
+        {
+            let _g = backup_override(false);
+            assert!(!backup_enabled());
+        }
+        assert_eq!(backup_enabled(), expected);
     }
 }

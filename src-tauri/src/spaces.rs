@@ -1249,8 +1249,8 @@ pub fn purge(variant: &str, space_id: &str) -> Result<Value, String> {
     let sid = space_id.trim();
     let db = db::workbuddy_db(v)?;
     let backup_root = db::backup_dir("spaces");
-    let backup = db::backup_sqlite(&db, &backup_root, "workbuddy.db")?;
-    let backup_str = backup.to_string_lossy().to_string();
+    let backup = db::backup_sqlite_if_enabled(&db, &backup_root, "workbuddy.db")?;
+    let backup_str = backup.as_deref().map(|p| p.to_string_lossy().to_string());
     let conn = db::open_rw(&db)?;
     let recorded = cascade_ids(v.as_str(), sid);
     let deleted_sessions = db::in_transaction(&conn, || {
@@ -1340,14 +1340,14 @@ pub fn merge_duplicates(variant: &str, uid: &str) -> Result<Value, String> {
         }));
     }
     let backup_root = db::backup_dir("spaces");
-    let backup = db::backup_sqlite(&db, &backup_root, "workbuddy.db")?;
+    let backup = db::backup_sqlite_if_enabled(&db, &backup_root, "workbuddy.db")?;
     let report = db::in_transaction(&conn, || consolidate_conn(&conn, uid, now, &exclude))?;
     Ok(json!({
         "ok": true,
         "mergedGroups": report.merged_groups,
         "mergedSpaces": report.merged_spaces,
         "movedSessions": report.moved_sessions,
-        "backup": backup.to_string_lossy(),
+        "backup": backup.as_deref().map(|p| p.to_string_lossy().to_string()),
     }))
 }
 
