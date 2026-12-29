@@ -4038,6 +4038,7 @@ fn ext_history_provider_data(extra: &Value, message_id: Option<&str>) -> Value {
 
 type ExtTurn = (String, String, i64); // requestId, lastRecordId, lastTimestamp
 
+#[allow(clippy::too_many_arguments)]
 fn push_ext_jsonl_row(
     out: &mut Vec<String>,
     prev_id: &mut Option<String>,

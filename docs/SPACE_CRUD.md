@@ -212,6 +212,7 @@ agent 工具会话重命名优先真正写回该工具原始存储（改写前�
 
 | 操作 | WorkBuddy（`spaces.rs`，数据库实体） | 工具 / agent 平台（`tool_spaces.rs`，索引 + 平台原始会话） |
 |---|---|---|
+| 编辑目录 / 移除目录 | `update(folders)` / `remove_folder`：目录集合变化（或存在陈旧会话）时把 `cwd` 不在新目录集合里的归属会话迁到目标目录（优先新加入目录，否则第一个目录），按 `projects/<编码目录>/` 整包搬移正文并改写 jsonl 的 `cwd`（冲突只记 warning 不覆盖）；确有会话要迁移时先备份整库与正文，返回 `cascade: { sessions, target, warnings, backup }` | `update` / `delete` 级联同上表（目录即归属，改空间目录 = 迁移会话工作目录） |
 | 置顶 | `update(..., pinned: Option<bool>)` 持久化 `spaces.pinned`（不传保持原值）；前端 `SpaceEditDialog` 置顶开关随 `spaceUpdate` 提交 | `update` 写 `tool-spaces.json` 的 `pinned`；前端同一套置顶开关 |
 | 软删 | `delete`：空间进回收站 + `sessions.space_id = NULL`，受影响会话 id 记入 `~/.nexum/space-cascade.json`，返回 `clearedSessions` 与 `cascade.sessions`（会话变未分组、不删除） | `delete`：活跃归属会话全部移入平台回收站后空间才进回收站，记 `cascaded_sessions`，返回 `cascade.sessions`；有会话删不掉则保留空间可重试 |
 | 恢复 | `delete(restore=true)`：恢复空间行 + 按 `space-cascade.json` 记录回填这些会话的 `space_id`（删空间前已单独改派的会话不抢回），返回 `restoredSessions` | `delete(restore=true)`：拒绝与活跃空间目录 / 名称重叠的恢复；其余恢复空间 + 只恢复 `cascaded_sessions` 中仍 deleted 的会话 |

@@ -6,11 +6,13 @@ import {
   type AgentAccountsPayload,
 } from "@/lib/api";
 import { createAgentAccountAdapter } from "@/lib/adapters/agentAccountAdapter";
+import { supportsOAuth2Login } from "@/lib/platformManifest";
 import { bytesText, errText, formatTime, shortPath } from "@/lib/format";
 import { useFeedback } from "@/lib/hooks";
 import { AccountsView } from "./AccountsView";
-import { CaptureIcon, RefreshIcon, TrashIcon } from "./icons";
-import { Badge, Button, Card, Field, Modal, Notice, Spinner, TextButton, inputStyle } from "./ui";
+import { OAuth2LoginDialog } from "./OAuth2LoginDialog";
+import { CaptureIcon, GlobeIcon, RefreshIcon, TrashIcon } from "./icons";
+import { Badge, Button, Card, Field, Modal, Notice, OptionCard, Spinner, TextButton, inputStyle } from "./ui";
 
 /**
  * 某个 AI 工具应用的「账号管理」：把本机当前登录 / 配置捕获为账号档案，一键切换（切换前自动备份）、
@@ -24,6 +26,10 @@ export function AgentAccountsPanel({ platformId }: { platformId: string }) {
   const [busy, setBusy] = useState(false);
   const [lastBackup, setLastBackup] = useState<string | null>(null);
   const [filesOpen, setFilesOpen] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
+  const [oauth2Open, setOauth2Open] = useState(false);
+  // 仅已完成 OAuth 2.0 登录（内置公开客户端 + 原生凭据写回）的平台展示入口
+  const oauth2Available = supportsOAuth2Login(platformId);
 
   // 捕获当前账号
   const [captureOpen, setCaptureOpen] = useState(false);
@@ -66,10 +72,15 @@ export function AgentAccountsPanel({ platformId }: { platformId: string }) {
     setPendingDelete(null);
     setPendingRecapture(null);
     setFilesOpen(false);
+    setAddOpen(false);
+    setOauth2Open(false);
     void reload();
   }, [reload, clear]);
 
-  const adapter = useMemo(() => createAgentAccountAdapter(data), [data]);
+  const adapter = useMemo(
+    () => createAgentAccountAdapter(data, { oauth2: oauth2Available }),
+    [data, oauth2Available]
+  );
 
   const accounts = useMemo(() => data?.accounts ?? [], [data]);
   const detail = useMemo(() => accounts.find((a) => a.id === detailId) ?? null, [accounts, detailId]);
@@ -93,6 +104,16 @@ export function AgentAccountsPanel({ platformId }: { platformId: string }) {
     setCaptureOpen(true);
   }
 
+  // 与 WorkBuddy 一致：支持 OAuth 2.0 登录的平台先打开「添加账号」方式选择，
+  // 由用户选 OAuth 2.0 登录或捕获当前账号；其余平台保持直接打开捕获弹窗。
+  function openAdd() {
+    if (oauth2Available) {
+      setAddOpen(true);
+      return;
+    }
+    openCapture();
+  }
+
   function openDetail(acc: AgentAccountItem) {
     setDetailId(acc.id);
     setEditName(acc.name);
@@ -108,6 +129,7 @@ export function AgentAccountsPanel({ platformId }: { platformId: string }) {
       const res = await api.agentAccountCapture(platformId, capName.trim(), capNote.trim());
       apply(res);
       setCaptureOpen(false);
+      setAddOpen(false);
     } catch (e) {
       setCapError(errText(e));
     } finally {
@@ -189,7 +211,7 @@ export function AgentAccountsPanel({ platformId }: { platformId: string }) {
       busy={busy}
       loading={loading}
       feedback={fb}
-      onPrimaryAction={openCapture}
+      onPrimaryAction={openAdd}
       onSecondaryAction={(key) => {
         if (key === "refresh") void reload();
       }}
@@ -252,6 +274,48 @@ export function AgentAccountsPanel({ platformId }: { platformId: string }) {
       }
       renderExtra={() => (
         <>
+          {/* ============ 添加账号（方式选择，与 WorkBuddy 同一入口模式） ============ */}
+          {oauth2Available ? (
+            <Modal
+              open={addOpen && !oauth2Open && !captureOpen}
+              onClose={() => setAddOpen(false)}
+              title="添加账号"
+              subtitle="选择一种方式，把账号加入本机账号库"
+              width={488}
+              dismissible={!busy}
+            >
+              <div className="flex flex-col gap-2.5">
+                <OptionCard
+                  icon={<GlobeIcon size={20} />}
+                  title="OAuth 2.0 登录"
+                  desc="打开浏览器完成标准授权码 + PKCE 登录，自动写回凭据并保存账号"
+                  badge={<Badge tone="accent">推荐</Badge>}
+                  onClick={() => setOauth2Open(true)}
+                />
+                <OptionCard
+                  icon={<CaptureIcon size={20} />}
+                  title="捕获当前账号"
+                  desc="把本机此刻的账号配置保存为可切换的账号档案"
+                  disabled={existingEntries.length === 0}
+                  disabledReason="未检测到本机账号文件，请先登录或配置该工具"
+                  onClick={openCapture}
+                />
+              </div>
+            </Modal>
+          ) : null}
+
+          {oauth2Available ? (
+            <OAuth2LoginDialog
+              open={oauth2Open}
+              platform={platformId}
+              onClose={() => setOauth2Open(false)}
+              onDone={() => {
+                setAddOpen(false);
+                void reload();
+              }}
+            />
+          ) : null}
+
           {/* ============ 捕获当前账号 ============ */}
           <Modal
             open={captureOpen}

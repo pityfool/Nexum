@@ -13,6 +13,7 @@ mod md5;
 mod migrate;
 mod net;
 mod oauth;
+mod oauth2;
 mod opener;
 mod paths;
 mod process;
@@ -29,6 +30,7 @@ mod tool_sessions;
 mod tool_spaces;
 mod updates;
 mod vscode_ext;
+mod workbuddy_models;
 
 pub fn run() {
     tauri::Builder::default()
@@ -65,6 +67,13 @@ pub fn run() {
             commands::account_data_stats,
             commands::oauth_start,
             commands::oauth_poll,
+            commands::oauth2_configs,
+            commands::oauth2_update_config,
+            commands::oauth2_reset_config,
+            commands::oauth2_start,
+            commands::oauth2_poll,
+            commands::oauth2_cancel,
+            commands::oauth2_refresh,
             commands::get_settings,
             commands::update_settings,
             commands::check_update,
@@ -144,6 +153,13 @@ pub fn run() {
             commands::tool_space_purge,
             commands::tool_spaces_merge_duplicates,
             commands::tool_space_probe,
+            // WorkBuddy 自定义模型（上游中转站接入）
+            commands::workbuddy_models_list,
+            commands::workbuddy_models_save,
+            commands::workbuddy_models_delete,
+            commands::workbuddy_models_batch_add,
+            commands::workbuddy_models_fetch_upstream,
+            commands::workbuddy_models_test,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nexum");

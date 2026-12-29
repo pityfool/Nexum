@@ -28,10 +28,11 @@ Nexum 就是为这些场景做的一个桌面小工具：
 
 | 你可以做的事 | 说明 |
 |---|---|
-| ➕ **添加账号** | 扫码登录（国内版 / 国际版）、一键捕获当前 WorkBuddy 登录，或导入已有账号文件。 |
+| ➕ **添加账号** | 扫码登录 / 网页登录（官方 OAuth 授权，内置开箱即用）、一键捕获当前 WorkBuddy 登录，或导入已有账号文件。 |
 | 🔁 **一键切换账号** | 点「切换」就以目标账号身份重启 WorkBuddy；**默认顺便把本机所有账号的会话和空间合并到目标账号**，不想合并可以把开关关掉。 |
 | 🗂️ **更多 AI 应用的会话管理** | 侧栏「应用」内置 16 个会话来源（Claude Code、Codex、Gemini CLI、Copilot CLI、Qoder CLI、OpenCode、OpenClaw、Hermes、Pi、Oh My Pi、MiniMax Code、Kimi Code、DeepSeek Harness、Antigravity、Grok Build、ZCode），每个应用有独立入口与自己的「会话管理」：搜索、正文滚动懒加载、重命名（有原生标题字段的工具写回其原始会话存储，无字段的存本地覆盖层）、置顶、编辑所属空间（真正改写该工具原始会话存储里的工作目录）、回收站、恢复、彻底删除（先自动备份）与一键复制恢复命令；另带「空间管理」按工作目录归属并级联操作会话。 |
 | 👤 **统一的账号管理** | 16 个 AI 工具应用均带「账号管理」页（与 WorkBuddy 账号页同一套操作习惯）：捕获本机当前登录 / 配置为账号档案、一键切换（切换前自动备份当前文件、清理残留的旧登录文件）、重命名 / 备注、用当前状态更新快照、删除档案；列表只显示脱敏摘要，凭据仅保存在本机 `~/.nexum/`。 |
+| 🧠 **模型管理（WorkBuddy）** | 管理 WorkBuddy 自定义模型、完整接入上游中转站：新增 / 编辑 / 删除 `models.json` 条目（接口地址、API Key、Chat Completions / Responses 协议、工具调用 / 图片 / 推理能力、推理档位、上下文与 temperature），从上游 `GET /models` 拉取并批量导入，单个模型测试连通性；写前按备份开关自动备份、API Key 只显示脱敏摘要。 |
 | 📦 **跨平台迁移（规划中）** | 预留用于不同 AI 智能体平台之间的记录迁移（例如 WorkBuddy ↔ Codex / Claude Code），目前仍在开发中。 |
 | 🧩 **其它工具账号切换** | 侧边栏新增 **CodeBuddy IDE**、**CodeBuddy CLI**、**VS Code CodeBuddy 插件** 三个入口：检测安装与运行状态、读取当前登录账号，并把账号库里的账号一键切换到该工具。 |
 | 🧹 **会话去重** | 合并后出现重复会话？会话管理页有「去重」按钮，先预览要保留哪份、其余哪些会移入回收站，再一键处理。 |
@@ -96,6 +97,27 @@ Nexum 就是为这些场景做的一个桌面小工具：
 - 点账号可以查看详情、改显示名和备注。
 - 遇到提示"检测到本机有已登录的账号尚未加入账号库"，点「添加账号 → 捕获当前登录」即可存下来。
 
+### OAuth 2.0 登录（当前仅 Gemini CLI 完成）
+
+目前只有 **Gemini CLI** 账号页在「**添加账号**」入口里提供「**OAuth 2.0 登录**」选项（与 WorkBuddy 的「添加账号」
+同一入口：点「添加账号」后选择方式），走标准**授权码 + PKCE（S256）**流程：
+
+1. 授权页在系统浏览器打开，回调由本机临时回环端口（`127.0.0.1:<随机端口>`）接收，不经任何第三方中转；
+2. 用授权码在本地换取令牌（支持 `none` / `client_secret_post` / `client_secret_basic` 三种客户端认证方式）；
+3. 令牌按**平台原始凭据格式**写回（写回前受「操作前自动备份」开关控制先备份），并自动生成账号档案；
+   内置了 Gemini CLI 的端点、作用域与 `~/.gemini/oauth_creds.json` 写回格式。**客户端凭据不写死在源码里**
+   （公开 OAuth 客户端凭据字面量也会触发 GitHub 推送保护），首次使用请在「设置 → OAuth 2.0 平台配置」填写
+   Gemini CLI 开源客户端的 Client ID / Client Secret，或设置环境变量 `NEXUM_GEMINI_CLIENT_ID` /
+   `NEXUM_GEMINI_CLIENT_SECRET`。
+
+- **WorkBuddy 不重复放入口**：它的「扫码登录 · 国内版 / 网页登录 · 国际版」本身就是官方 OAuth 授权登录
+  （`oauth.rs`：向官方申请 `state` → 浏览器授权 → 轮询换取 `access_token` / `refresh_token` 后入库），
+  已内置、直接可用，在「添加账号」里用即可。
+- **其余平台尚未完成**：除 Gemini CLI 外的已适配平台（三个 CodeBuddy 工具平台与其他 15 个 AI 工具）没有可用的
+  内置客户端与原生凭据写回格式，点开只会提示“尚未配置”，因此「添加账号」里**不提供**该选项；后端通用的 OAuth 2.0
+  引擎与 `~/.nexum/oauth2-config.json` 配置能力保留，逐平台完成后才会开放入口。
+- 设置页「**设置 → OAuth 2.0 平台配置**」当前只列出 Gemini CLI（内置端点 / 作用域 / 写回格式，凭据自填；凭据保存后即可发起，也可一键恢复内置端点）。
+
 ### 其它工具账号切换（CodeBuddy IDE / CodeBuddy CLI / VS Code CodeBuddy 插件）
 
 除了 WorkBuddy 桌面端，Nexum 也能把账号库里的账号一键切换到其它使用同一套 CodeBuddy 凭据的工具。
@@ -117,6 +139,26 @@ Nexum 就是为这些场景做的一个桌面小工具：
 > 部分账号（例如网页登录后保存的加密凭据 `$wbEncrypted`）无法解密，在列表里会标注「加密凭据」，
 > 「切换」按钮置灰——这类账号仍可在 WorkBuddy 桌面端正常切换。
 > 切换只会改写对应工具的登录态，不会改动 WorkBuddy 的数据。
+
+### 模型管理（WorkBuddy 自定义模型 / 上游中转站）
+
+左侧选择 **WorkBuddy** 后进入「**模型管理**」，这里读写的就是 WorkBuddy 客户端「设置 → 模型 → 自定义模型」
+使用的同一份 `models.json`（国内版 `~/.workbuddy/models.json`，国际版 `~/.workbuddy-ai/models.json`，
+页面顶部可切换档位）：
+
+- **新增 / 编辑模型**：完整配置一个上游中转站模型——模型 ID、显示名称、厂商标记、接口地址、API Key、
+  接口协议（Chat Completions / OpenAI Responses）、自定义协议开关（`useCustomProtocol`）、
+  工具调用 / 图片 / 推理能力、仅推理模式、推理档位（默认档位、允许档位、是否允许关闭思考）、
+  最大输入 / 输出 Tokens 与 `temperature`。
+  地址与 WorkBuddy 同口径：不开自定义协议时自动补全 `/chat/completions`（表单会实时预览实际请求地址）。
+- **从上游拉取**：填中转站地址（`https://relay.example.com/v1` 或完整 `/chat/completions`）与 API Key
+  （可复用某个已有模型保存的密钥），请求 `GET <base>/models` 后勾选（支持搜索 / 全选）批量添加；
+  已存在的模型 ID 自动跳过，新模型默认按「支持工具调用、Chat Completions」写入。
+- **测试连接**：对单个模型发一条极短对话（Chat Completions）或探测模型列表接口（Responses 协议），
+  显示耗时、回复摘要或上游报错。
+- **安全与备份**：列表与返回只展示脱敏后的 API Key（`sk-…abcd`）；每次写入前按「操作前自动备份」开关
+  备份原文件到 `~/.nexum/backups/workbuddy-models/<档位>/<时间>/models.json`；编辑不会丢掉记录里
+  其它字段（本地模型的 `modelPath` 等原样保留）。修改后需重启 WorkBuddy 生效。
 
 ### 跨平台迁移（规划中）
 

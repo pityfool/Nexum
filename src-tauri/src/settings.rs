@@ -39,7 +39,7 @@ impl Default for Settings {
 
 thread_local! {
     /// 仅供单元测试覆盖全局备份开关，避免触碰真实 `~/.nexum/settings.json`。
-    static BACKUP_ENABLED_OVERRIDE: Cell<Option<bool>> = Cell::new(None);
+    static BACKUP_ENABLED_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// 当前是否启用「操作前自动备份」。所有备份点统一经此判定。

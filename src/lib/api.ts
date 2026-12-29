@@ -41,6 +41,57 @@ export interface OAuthPoll {
   payload?: AccountsPayload;
 }
 
+/** 单个平台的 OAuth 2.0 授权码 + PKCE 配置。 */
+export interface OAuth2Config {
+  authorizeUrl: string;
+  tokenUrl: string;
+  userinfoUrl: string;
+  clientId: string;
+  clientSecret: string;
+  scope: string;
+  redirectPath: string;
+  tokenAuthMethod: "none" | "client_secret_post" | "client_secret_basic";
+  extraAuthParams: string;
+  credentialFile: string;
+  credentialJson: string;
+  note: string;
+}
+
+export interface OAuth2PlatformConfig {
+  platform: string;
+  ready: boolean;
+  customized: boolean;
+  config: OAuth2Config;
+  builtin: OAuth2Config;
+}
+
+export interface OAuth2ConfigsPayload {
+  platforms: OAuth2PlatformConfig[];
+  configFile: string;
+}
+
+export interface OAuth2Start {
+  loginId: string;
+  platform: string;
+  authorizationUri: string;
+  redirectUri: string;
+  expiresIn: number;
+}
+
+export interface OAuth2Poll {
+  done: boolean;
+  result?: {
+    platform: string;
+    name: string;
+    uid?: string | null;
+    email?: string | null;
+    credentialFile?: string | null;
+    warnings?: string[];
+  };
+  error?: string;
+  payload?: unknown;
+}
+
 export interface MigrationReport {
   ok: boolean;
   sourceUid: string;
@@ -408,12 +459,25 @@ export interface SpaceListPayload {
   };
 }
 
+/** WorkBuddy 空间目录变更对归属会话目录（cwd）的级联结果。 */
+export interface SpaceFolderCascade {
+  /** 目录已跟随空间目录变更的会话数。 */
+  sessions: number;
+  /** 迁移到的目标目录（sessions > 0 时有值）。 */
+  target: string | null;
+  /** 正文文件搬移等非致命问题的说明。 */
+  warnings: string[];
+  /** 操作前数据库（及正文）备份目录（未开启自动备份时为 null）。 */
+  backup: string | null;
+}
+
 export interface SpaceFolderRemoveReport {
   ok: boolean;
   spaceId: string;
   removed: string;
   dirDeleted: boolean;
   remaining: string[];
+  cascade?: SpaceFolderCascade;
 }
 
 export interface MergeReport {
@@ -859,6 +923,80 @@ export interface AgentAccountActionResult {
   payload: AgentAccountsPayload;
 }
 
+/** WorkBuddy 自定义模型（models.json 条目，API Key 仅返回脱敏摘要）。 */
+export interface WorkbuddyModelItem {
+  id: string;
+  name: string;
+  vendor: string;
+  url: string;
+  /** 按 WorkBuddy 规则解析后的实际请求地址（未开自定义协议时自动补 /chat/completions）。 */
+  resolvedUrl: string;
+  /** `""` 或 `"openai-responses"`。 */
+  api: string;
+  useCustomProtocol: boolean;
+  hasApiKey: boolean;
+  apiKeyMasked: string;
+  supportsToolCall: boolean;
+  supportsImages: boolean;
+  supportsReasoning: boolean;
+  onlyReasoning: boolean;
+  maxInputTokens: number | null;
+  maxOutputTokens: number | null;
+  temperature: number | null;
+  reasoning: {
+    defaultEffort?: string;
+    supportedEfforts?: string[];
+    canDisableThinking?: boolean;
+    [key: string]: unknown;
+  } | null;
+  local: boolean;
+}
+
+export interface WorkbuddyModelsPayload {
+  variant: Variant;
+  file: string;
+  exists: boolean;
+  count: number;
+  customCount: number;
+  localCount: number;
+  shape: "array" | "wrapped";
+  models: WorkbuddyModelItem[];
+}
+
+export interface WorkbuddyModelMutation {
+  message: string;
+  backup: string | null;
+  payload: WorkbuddyModelsPayload;
+}
+
+export interface WorkbuddyModelBatchResult extends WorkbuddyModelMutation {
+  added: number;
+  skipped: number;
+}
+
+export interface UpstreamModelItem {
+  id: string;
+  ownedBy?: string;
+}
+
+export interface UpstreamModelList {
+  modelsUrl: string;
+  latencyMs: number;
+  count: number;
+  models: UpstreamModelItem[];
+}
+
+export interface ModelTestResult {
+  ok: boolean;
+  mode: "chat" | "responses-probe" | string;
+  endpoint: string;
+  model: string;
+  status: number;
+  latencyMs: number;
+  reply: string;
+  note: string;
+}
+
 export const api = {
   platformsList: () => invoke<PlatformsPayload>("platforms_list"),
   listAccounts: () => invoke<AccountsPayload>("list_accounts"),
@@ -894,6 +1032,79 @@ export const api = {
   // OAuth 扫码添加
   oauthStart: (variant: Variant) => invoke<OAuthStart>("oauth_start", { variant }),
   oauthPoll: (loginId: string) => invoke<OAuthPoll>("oauth_poll", { loginId }),
+
+  // 全平台通用 OAuth 2.0 授权码 + PKCE
+  getOAuth2Configs: () => invoke<OAuth2ConfigsPayload>("oauth2_configs"),
+  updateOAuth2Config: (platform: string, patch: Partial<OAuth2Config>) =>
+    invoke<OAuth2PlatformConfig>("oauth2_update_config", { platform, patch }),
+  resetOAuth2Config: (platform: string) =>
+    invoke<OAuth2PlatformConfig>("oauth2_reset_config", { platform }),
+  oauth2Start: (platform: string) => invoke<OAuth2Start>("oauth2_start", { platform }),
+  oauth2Poll: (loginId: string) => invoke<OAuth2Poll>("oauth2_poll", { loginId }),
+  oauth2Cancel: (loginId: string) => invoke<{ ok: boolean }>("oauth2_cancel", { loginId }),
+  oauth2Refresh: (platform: string, uid: string) =>
+    invoke<{ ok: boolean; platform: string; uid: string; credentialFile: string | null }>(
+      "oauth2_refresh",
+      { platform, uid }
+    ),
+
+  // WorkBuddy 自定义模型（models.json / 上游中转站接入）
+  workbuddyModelsList: (variant: Variant) =>
+    invoke<WorkbuddyModelsPayload>("workbuddy_models_list", { variant }),
+  workbuddyModelsSave: (
+    variant: Variant,
+    model: Record<string, unknown>,
+    previousId?: string | null
+  ) =>
+    invoke<WorkbuddyModelMutation>("workbuddy_models_save", {
+      variant,
+      model,
+      previousId: previousId ?? null,
+    }),
+  workbuddyModelsDelete: (variant: Variant, id: string) =>
+    invoke<WorkbuddyModelMutation>("workbuddy_models_delete", { variant, id }),
+  workbuddyModelsBatchAdd: (
+    variant: Variant,
+    entries: { id: string; name?: string }[],
+    template: Record<string, unknown>,
+    apiKeyFrom?: string | null
+  ) =>
+    invoke<WorkbuddyModelBatchResult>("workbuddy_models_batch_add", {
+      variant,
+      entries,
+      template,
+      apiKeyFrom: apiKeyFrom ?? null,
+    }),
+  workbuddyModelsFetchUpstream: (
+    variant: Variant,
+    url: string,
+    apiKey?: string | null,
+    apiKeyFrom?: string | null
+  ) =>
+    invoke<UpstreamModelList>("workbuddy_models_fetch_upstream", {
+      variant,
+      url,
+      apiKey: apiKey ?? null,
+      apiKeyFrom: apiKeyFrom ?? null,
+    }),
+  workbuddyModelsTest: (
+    variant: Variant,
+    url: string,
+    modelId: string,
+    useCustomProtocol: boolean,
+    api: string,
+    apiKey?: string | null,
+    apiKeyFrom?: string | null
+  ) =>
+    invoke<ModelTestResult>("workbuddy_models_test", {
+      variant,
+      url,
+      modelId,
+      useCustomProtocol,
+      api,
+      apiKey: apiKey ?? null,
+      apiKeyFrom: apiKeyFrom ?? null,
+    }),
 
   // 设置 / 更新 / 打开外部资源
   getSettings: () => invoke<SettingsPayload>("get_settings"),
@@ -971,7 +1182,7 @@ export const api = {
     variant: Variant,
     spaceId: string,
     patch: { name?: string; folders?: string[]; pinned?: boolean }
-  ) => invoke<{ ok: boolean; spaceId: string; name: string }>("space_update", { variant, spaceId, ...patch }),
+  ) => invoke<{ ok: boolean; spaceId: string; name: string; cascade?: SpaceFolderCascade }>("space_update", { variant, spaceId, ...patch }),
   spaceDelete: (variant: Variant, spaceId: string) =>
     invoke<{ ok: boolean; clearedSessions: number; cascade?: ToolSpaceCascade }>("space_delete", { variant, spaceId }),
   spaceRestore: (variant: Variant, spaceId: string) =>

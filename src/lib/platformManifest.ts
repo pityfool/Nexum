@@ -114,6 +114,23 @@ export const TOOL_PLATFORM_IDS: readonly string[] = CODEBUDDY_PLATFORMS.map((p) 
 /** 三个 CodeBuddy 平台 id（供状态缓存按同一组键预取 / 刷新）。 */
 export const TOOL_PLATFORM_KEYS: readonly string[] = TOOL_PLATFORM_IDS;
 
+/**
+ * 账号页展示「OAuth 2.0 登录」入口的平台（白名单，单一事实来源）。
+ *
+ * 只有后端 `oauth2.rs` 已内置端点 / 作用域 / 原生凭据写回格式、点开即可真正完成授权的平台
+ * 才能进这个列表（当前仅 Gemini CLI）；客户端 Client ID / Secret 不进源码，由设置页
+ * （`~/.nexum/oauth2-config.json`）或环境变量提供，未填写时弹窗会引导去设置页。
+ * WorkBuddy 用「添加账号」里的官方扫码 / 网页登录；其余平台 OAuth 2.0 尚未完成，
+ * 不要在账号页放入口（点了只会提示“尚未配置”）。新增平台先在 `oauth2.rs` 补齐
+ * 内置端点与凭据写回 + 单测，再登记到这里。
+ */
+export const OAUTH2_LOGIN_PLATFORM_IDS: readonly string[] = ["gemini-cli"];
+
+/** 该平台账号页是否展示「OAuth 2.0 登录」入口。 */
+export function supportsOAuth2Login(platformId: string): boolean {
+  return OAUTH2_LOGIN_PLATFORM_IDS.includes(platformId);
+}
+
 /** 该 AI 工具平台的会话标题写回方式（非 AI 工具平台 / 未知平台返回 overlay）。 */
 export function agentTitleWriteMode(platformId: string): "native" | "overlay" {
   return BY_ID[platformId]?.titleWrite ?? "overlay";

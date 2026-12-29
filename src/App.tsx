@@ -11,6 +11,7 @@ import { AccountsPanel } from "@/components/AccountsPanel";
 import { AgentAccountsPanel } from "@/components/AgentAccountsPanel";
 import { AgentSessionsPage } from "@/components/AgentSessionsPage";
 import { CrossMigratePanel } from "@/components/CrossMigratePanel";
+import { ModelsPage } from "@/components/ModelsPage";
 import { PlatformSoon } from "@/components/PlatformSoon";
 import { SessionsPage } from "@/components/SessionsPage";
 import { SettingsPage } from "@/components/SettingsPage";
@@ -32,6 +33,7 @@ import {
   ChecklistIcon,
   DownloadIcon,
   FolderIcon,
+  ModelIcon,
   SettingsIcon,
   SparklesIcon,
   SwapIcon,
@@ -40,6 +42,7 @@ import {
 
 type Page =
   | "accounts"
+  | "models"
   | "cross"
   | "sessions"
   | "tool-sessions"
@@ -56,6 +59,10 @@ type Page =
 
 const PAGE_META: Record<Page, { title: string; desc: string }> = {
   accounts: { title: "账号管理", desc: "管理你的账号：OAuth 扫码添加、导入导出，或一键切换登录" },
+  models: {
+    title: "模型管理",
+    desc: "管理 WorkBuddy 自定义模型：上游中转站的接口地址、API Key、协议、能力与上下文参数",
+  },
   cross: { title: "跨平台迁移", desc: "把会话记录与项目分组在不同 AI 智能体平台之间迁移（例如 WorkBuddy ↔ Codex），规划中" },
   sessions: { title: "会话管理", desc: "查看、搜索、改标题、置顶、换空间 / 任务分组，软删可恢复" },
   "tool-sessions": {
@@ -266,6 +273,12 @@ export default function App() {
                     onClick={() => setPage("accounts")}
                   />
                   <NavItem
+                    icon={<ModelIcon size={15} />}
+                    label="模型管理"
+                    active={page === "models"}
+                    onClick={() => setPage("models")}
+                  />
+                  <NavItem
                     icon={<ChatIcon size={15} />}
                     label="会话管理"
                     active={page === "sessions"}
@@ -421,6 +434,10 @@ export default function App() {
 
             {page === "accounts" && isAgentToolPlatform && active ? (
               <AgentAccountsPanel key={active.id} platformId={active.id} />
+            ) : null}
+
+            {page === "models" && activeId === "workbuddy" && active?.supported ? (
+              <ModelsPage />
             ) : null}
 
             {page === "cross" ? <CrossMigratePanel platforms={platforms} /> : null}

@@ -1,7 +1,7 @@
 //! Tauri 命令层：账号库管理 + 迁移预检/执行 + 会话/空间/任务分组管理。
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::{accounts, migrate, opener, paths, providers, sessions, settings, spaces, switch, updates};
 
@@ -15,6 +15,48 @@ pub async fn oauth_start(variant: String) -> Result<Value, String> {
 #[tauri::command]
 pub async fn oauth_poll(login_id: String) -> Value {
     crate::oauth::oauth_poll(login_id).await
+}
+
+/// 全平台 OAuth 2.0 配置清单（内置公开配置 + 用户覆盖）。
+#[tauri::command]
+pub fn oauth2_configs() -> Value {
+    crate::oauth2::configs_payload()
+}
+
+/// 更新某平台的 OAuth 2.0 配置。
+#[tauri::command]
+pub fn oauth2_update_config(platform: String, patch: Value) -> Result<Value, String> {
+    crate::oauth2::update_config(&platform, &patch, false)
+}
+
+/// 恢复某平台的内置 OAuth 2.0 配置。
+#[tauri::command]
+pub fn oauth2_reset_config(platform: String) -> Result<Value, String> {
+    crate::oauth2::update_config(&platform, &json!({}), true)
+}
+
+/// 发起标准 OAuth 2.0 授权码 + PKCE 登录（返回 authorizationUri）。
+#[tauri::command]
+pub async fn oauth2_start(platform: String) -> Result<Value, String> {
+    crate::oauth2::oauth2_start(platform).await
+}
+
+/// 轮询 OAuth 2.0 回调状态并完成令牌交换与凭据写回。
+#[tauri::command]
+pub async fn oauth2_poll(login_id: String) -> Value {
+    crate::oauth2::oauth2_poll(login_id).await
+}
+
+/// 取消进行中的 OAuth 2.0 授权。
+#[tauri::command]
+pub fn oauth2_cancel(login_id: String) -> Value {
+    crate::oauth2::oauth2_cancel(&login_id)
+}
+
+/// 使用 refresh_token 刷新 OAuth 2.0 令牌并写回平台凭据。
+#[tauri::command]
+pub async fn oauth2_refresh(platform: String, uid: String) -> Result<Value, String> {
+    crate::oauth2::oauth2_refresh(&platform, &uid).await
 }
 
 /// 设置与数据目录概况。
@@ -739,6 +781,77 @@ pub async fn tool_spaces_merge_duplicates(platform: String) -> Result<Value, Str
 #[tauri::command]
 pub fn tool_space_probe(path: String) -> Value {
     crate::tool_spaces::probe_dir(&path)
+}
+
+// ---------------------------------------------------------------------------
+// WorkBuddy 自定义模型（上游中转站接入）
+// ---------------------------------------------------------------------------
+
+/// 列出某档位的自定义模型（API Key 脱敏）。
+#[tauri::command]
+pub fn workbuddy_models_list(variant: String) -> Result<Value, String> {
+    crate::workbuddy_models::list(&variant)
+}
+
+/// 新增 / 更新一条自定义模型配置（`previousId` 存在表示编辑并允许改 id）。
+#[tauri::command]
+pub fn workbuddy_models_save(
+    variant: String,
+    model: Value,
+    previous_id: Option<String>,
+) -> Result<Value, String> {
+    crate::workbuddy_models::save(&variant, model, previous_id)
+}
+
+/// 删除一条自定义模型配置。
+#[tauri::command]
+pub fn workbuddy_models_delete(variant: String, id: String) -> Result<Value, String> {
+    crate::workbuddy_models::delete(&variant, &id)
+}
+
+/// 批量添加自定义模型（从上游拉取的模型列表里勾选的条目）。
+#[tauri::command]
+pub fn workbuddy_models_batch_add(
+    variant: String,
+    entries: Vec<Value>,
+    template: Value,
+    api_key_from: Option<String>,
+) -> Result<Value, String> {
+    crate::workbuddy_models::batch_add(&variant, entries, template, api_key_from)
+}
+
+/// 从上游中转站拉取可用模型列表（`GET <base>/models`）。
+#[tauri::command]
+pub async fn workbuddy_models_fetch_upstream(
+    variant: String,
+    url: String,
+    api_key: Option<String>,
+    api_key_from: Option<String>,
+) -> Result<Value, String> {
+    crate::workbuddy_models::fetch_upstream(&variant, &url, api_key, api_key_from).await
+}
+
+/// 测试模型连通性（Chat Completions 发极短对话；Responses 协议探测模型列表接口）。
+#[tauri::command]
+pub async fn workbuddy_models_test(
+    variant: String,
+    url: String,
+    model_id: String,
+    use_custom_protocol: bool,
+    api: String,
+    api_key: Option<String>,
+    api_key_from: Option<String>,
+) -> Result<Value, String> {
+    crate::workbuddy_models::test_model(
+        &variant,
+        &url,
+        &model_id,
+        use_custom_protocol,
+        &api,
+        api_key,
+        api_key_from,
+    )
+    .await
 }
 
 #[allow(dead_code)]

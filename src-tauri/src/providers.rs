@@ -532,6 +532,11 @@ fn all_platforms() -> Vec<PlatformDef> {
     ]
 }
 
+/// 全部平台 ID（含 planned，供 OAuth 2.0 配置等按平台维度展开）。
+pub fn all_platform_ids() -> Vec<&'static str> {
+    all_platforms().into_iter().map(|p| p.id).collect()
+}
+
 /// 平台列表（供前端渲染侧边栏与占位页）。
 pub fn platforms_payload() -> Value {
     let platforms: Vec<Value> = all_platforms()

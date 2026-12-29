@@ -2,9 +2,22 @@
  * WorkBuddy 空间适配器：空间是 WorkBuddy 真实数据库里的项目分组（按账号隔离），
  * 级联语义由后端处理（删除空间后会话变为未分组）。
  */
-import { api, type SpaceItem, type Variant } from "@/lib/api";
+import { api, type SpaceFolderCascade, type SpaceItem, type Variant } from "@/lib/api";
 import { matchesQuery, workbuddySpaceRow } from "./mappers";
 import type { BadgeSpec, SpaceAdapter, SpaceListResult } from "./types";
+
+/**
+ * 空间目录变更（编辑目录 / 移除目录）后的会话级联提示：
+ * 有会话跟随空间目录时就返回「N 条会话的目录已同步为『目标目录』」，并附正文搬移警告；否则返回空串。
+ */
+export function spaceFolderCascadeNote(cascade: SpaceFolderCascade | undefined): string {
+  if (!cascade || cascade.sessions <= 0) return "";
+  const where = cascade.target ? `「${cascade.target}」` : "";
+  const details = [...cascade.warnings];
+  if (cascade.backup) details.push(`备份：${cascade.backup}`);
+  const suffix = details.length > 0 ? `（${details.join("；")}）` : "";
+  return `，${cascade.sessions} 条会话的目录已同步为${where}${suffix}`;
+}
 
 export function createWorkbuddySpaceAdapter(variant: Variant, uid: string): SpaceAdapter<SpaceItem> {
   return {

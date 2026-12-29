@@ -35,6 +35,7 @@ Nexum 定位为「多 AI 智能体平台 · 账号、会话与空间管理面板
   ├─ auth_file.rs        登录态读写（WorkBuddy 按平台协议实现）
   ├─ accounts.rs         账号库（按 variant 分档）
   ├─ oauth.rs            OAuth 扫码登录（按平台登录协议实现）
+  ├─ workbuddy_models.rs WorkBuddy 自定义模型管理（models.json：上游中转站 CRUD / 上游模型列表 / 连通测试）
   ├─ switch.rs           一键切换 / 切换并迁移（通用流程）
   ├─ migrate.rs          迁移执行（按平台数据模型实现）
   ├─ dedup.rs            WorkBuddy 按关联组 / 正文指纹去重

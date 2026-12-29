@@ -8,7 +8,7 @@ import {
   type SpaceItem,
   type Variant,
 } from "@/lib/api";
-import { createWorkbuddySpaceAdapter } from "@/lib/adapters/workbuddySpaceAdapter";
+import { createWorkbuddySpaceAdapter, spaceFolderCascadeNote } from "@/lib/adapters/workbuddySpaceAdapter";
 import { errText, formatTime } from "@/lib/format";
 import { useFeedback } from "@/lib/hooks";
 import { folderKey } from "@/lib/platformManifest";
@@ -313,7 +313,7 @@ function SpaceEditDialog({
       const r = await api.spaceFolderRemove(variant, space.id, path, deleteDir);
       setFolders(r.remaining);
       setNotice(
-        `${deleteDir ? `已移除并删除空目录「${path}」` : `已移除「${path}」`}，已保存；该空间还剩 ${r.remaining.length} 个目录`
+        `${deleteDir ? `已移除并删除空目录「${path}」` : `已移除「${path}」`}${spaceFolderCascadeNote(r.cascade)}，已保存；该空间还剩 ${r.remaining.length} 个目录`
       );
       onChanged?.();
     } catch (e) {
@@ -411,8 +411,8 @@ function SpaceEditDialog({
     setBusy(true);
     try {
       if (space) {
-        await api.spaceUpdate(variant, space.id, { name: trimmed, folders, pinned });
-        onSaved(`已更新空间「${trimmed}」`);
+        const r = await api.spaceUpdate(variant, space.id, { name: trimmed, folders, pinned });
+        onSaved(`已更新空间「${trimmed}」${spaceFolderCascadeNote(r.cascade)}`);
       } else {
         await api.spaceCreate(variant, uid, trimmed, folders);
         onSaved(`已创建空间「${trimmed}」`);
@@ -458,7 +458,7 @@ function SpaceEditDialog({
             autoComplete="off"
           />
         </Field>
-        <Field label="项目目录" hint="目录只用于归组会话，不会移动或复制文件">
+        <Field label="项目目录" hint="目录用于归组会话；修改或移除目录时，该空间下的会话目录会同步到新的目录（不会移动或复制项目文件）">
           <div className="flex flex-col gap-2">
             {folders.length === 0 ? (
               <div

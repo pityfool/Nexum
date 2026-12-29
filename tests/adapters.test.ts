@@ -19,6 +19,12 @@ import type {
   ToolSpaceListPayload,
 } from "@/lib/api";
 import { api } from "@/lib/api";
+import {
+  AGENT_TOOL_PLATFORM_IDS,
+  OAUTH2_LOGIN_PLATFORM_IDS,
+  supportsOAuth2Login,
+  TOOL_PLATFORM_IDS,
+} from "@/lib/platformManifest";
 import { AGENT_CAPTURE_DISABLED_HINT, agentAccountList } from "@/lib/adapters/agentAccountAdapter";
 import {
   agentTrashMode,
@@ -35,7 +41,7 @@ import { createToolSessionAdapter } from "@/lib/adapters/toolSessionAdapter";
 import { createToolSpaceAdapter } from "@/lib/adapters/toolSpaceAdapter";
 import { workbuddyAccountList } from "@/lib/adapters/workbuddyAccountAdapter";
 import { createWorkbuddySessionAdapter } from "@/lib/adapters/workbuddySessionAdapter";
-import { createWorkbuddySpaceAdapter } from "@/lib/adapters/workbuddySpaceAdapter";
+import { createWorkbuddySpaceAdapter, spaceFolderCascadeNote } from "@/lib/adapters/workbuddySpaceAdapter";
 import type { SpaceRow } from "@/lib/adapters/types";
 
 function account(uid: string, patch: Partial<AccountsPayload["accounts"][number]> = {}) {
@@ -1167,5 +1173,229 @@ describe("设置 API", () => {
     expect(invokeMock).toHaveBeenCalledWith("update_settings", {
       patch: { backupBeforeWrite: false },
     });
+  });
+});
+
+describe("OAuth 2.0 API", () => {
+  beforeEach(() => invokeMock.mockReset());
+
+  it("发起授权并轮询回调结果", async () => {
+    const start = {
+      loginId: "nx2_abc",
+      platform: "gemini-cli",
+      authorizationUri: "https://accounts.google.com/o/oauth2/v2/auth?state=s",
+      redirectUri: "http://127.0.0.1:5000/oauth2callback",
+      expiresIn: 600,
+    };
+    invokeMock.mockResolvedValueOnce(start).mockResolvedValueOnce({ done: false });
+    await expect(api.oauth2Start("gemini-cli")).resolves.toEqual(start);
+    expect(invokeMock).toHaveBeenCalledWith("oauth2_start", { platform: "gemini-cli" });
+    await expect(api.oauth2Poll("nx2_abc")).resolves.toEqual({ done: false });
+    expect(invokeMock).toHaveBeenCalledWith("oauth2_poll", { loginId: "nx2_abc" });
+  });
+
+  it("更新与恢复平台 OAuth 2.0 配置", async () => {
+    invokeMock.mockResolvedValueOnce({ platforms: [], configFile: "C:/data/oauth2-config.json" });
+    await expect(api.updateOAuth2Config("claude-code", { clientId: "cid" })).resolves.toEqual({
+      platforms: [],
+      configFile: "C:/data/oauth2-config.json",
+    });
+    expect(invokeMock).toHaveBeenCalledWith("oauth2_update_config", {
+      platform: "claude-code",
+      patch: { clientId: "cid" },
+    });
+    invokeMock.mockResolvedValueOnce({ platforms: [], configFile: "C:/data/oauth2-config.json" });
+    await expect(api.resetOAuth2Config("claude-code")).resolves.toEqual({
+      platforms: [],
+      configFile: "C:/data/oauth2-config.json",
+    });
+    expect(invokeMock).toHaveBeenCalledWith("oauth2_reset_config", { platform: "claude-code" });
+  });
+});
+
+describe("WorkBuddy 模型管理 API", () => {
+  beforeEach(() => invokeMock.mockReset());
+
+  it("保存模型时透传 previousId，便于编辑改 ID", async () => {
+    const payload = {
+      variant: "cn",
+      file: "C:/Users/x/.workbuddy/models.json",
+      exists: true,
+      count: 1,
+      customCount: 1,
+      localCount: 0,
+      shape: "array",
+      models: [],
+    };
+    invokeMock.mockResolvedValueOnce({ message: "已保存模型「m1」", backup: null, payload });
+    await expect(
+      api.workbuddyModelsSave("cn", { id: "m1", url: "https://relay.example/v1" }, "old-id")
+    ).resolves.toMatchObject({ message: "已保存模型「m1」" });
+    expect(invokeMock).toHaveBeenCalledWith("workbuddy_models_save", {
+      variant: "cn",
+      model: { id: "m1", url: "https://relay.example/v1" },
+      previousId: "old-id",
+    });
+    invokeMock.mockResolvedValueOnce({ message: "已保存模型「m2」", backup: null, payload });
+    await api.workbuddyModelsSave("ai", { id: "m2", url: "https://relay.example/v1" });
+    expect(invokeMock).toHaveBeenLastCalledWith("workbuddy_models_save", {
+      variant: "ai",
+      model: { id: "m2", url: "https://relay.example/v1" },
+      previousId: null,
+    });
+  });
+
+  it("从上游拉取 / 测试连接按约定传参", async () => {
+    invokeMock.mockResolvedValueOnce({
+      modelsUrl: "https://relay.example/v1/models",
+      latencyMs: 88,
+      count: 1,
+      models: [{ id: "deepseek-v4.1-flash", ownedBy: "custom" }],
+    });
+    await expect(
+      api.workbuddyModelsFetchUpstream("cn", "https://relay.example/v1/chat/completions", null, "m-old")
+    ).resolves.toMatchObject({ count: 1 });
+    expect(invokeMock).toHaveBeenCalledWith("workbuddy_models_fetch_upstream", {
+      variant: "cn",
+      url: "https://relay.example/v1/chat/completions",
+      apiKey: null,
+      apiKeyFrom: "m-old",
+    });
+
+    invokeMock.mockResolvedValueOnce({
+      ok: true,
+      mode: "chat",
+      endpoint: "https://relay.example/v1/chat/completions",
+      model: "deepseek-v4.1-flash",
+      status: 200,
+      latencyMs: 321,
+      reply: "pong",
+      note: "",
+    });
+    const r = await api.workbuddyModelsTest(
+      "cn",
+      "https://relay.example/v1",
+      "deepseek-v4.1-flash",
+      false,
+      "",
+      null,
+      "deepseek-v4.1-flash"
+    );
+    expect(r.ok).toBe(true);
+    expect(invokeMock).toHaveBeenLastCalledWith("workbuddy_models_test", {
+      variant: "cn",
+      url: "https://relay.example/v1",
+      modelId: "deepseek-v4.1-flash",
+      useCustomProtocol: false,
+      api: "",
+      apiKey: null,
+      apiKeyFrom: "deepseek-v4.1-flash",
+    });
+  });
+
+  it("批量添加与删除模型透传参数", async () => {
+    const payload = {
+      variant: "cn",
+      file: "C:/Users/x/.workbuddy/models.json",
+      exists: true,
+      count: 2,
+      customCount: 2,
+      localCount: 0,
+      shape: "array",
+      models: [],
+    };
+    invokeMock.mockResolvedValueOnce({
+      message: "已添加 2 个模型",
+      backup: "C:/backups/20260101-000000",
+      payload,
+      added: 2,
+      skipped: 0,
+    });
+    await expect(
+      api.workbuddyModelsBatchAdd(
+        "cn",
+        [{ id: "a" }, { id: "b" }],
+        { url: "https://relay.example/v1", supportsToolCall: true },
+        "old"
+      )
+    ).resolves.toMatchObject({ added: 2, skipped: 0 });
+    expect(invokeMock).toHaveBeenCalledWith("workbuddy_models_batch_add", {
+      variant: "cn",
+      entries: [{ id: "a" }, { id: "b" }],
+      template: { url: "https://relay.example/v1", supportsToolCall: true },
+      apiKeyFrom: "old",
+    });
+
+    invokeMock.mockResolvedValueOnce({
+      message: "已删除模型「a」",
+      backup: null,
+      payload,
+    });
+    await api.workbuddyModelsDelete("cn", "a");
+    expect(invokeMock).toHaveBeenLastCalledWith("workbuddy_models_delete", { variant: "cn", id: "a" });
+  });
+});
+
+describe("OAuth 2.0 登录入口白名单", () => {
+  it("只有已完成的 Gemini CLI 展示「OAuth 2.0 登录」入口", () => {
+    expect([...OAUTH2_LOGIN_PLATFORM_IDS]).toEqual(["gemini-cli"]);
+    expect(supportsOAuth2Login("gemini-cli")).toBe(true);
+    const notReady = [
+      "workbuddy",
+      ...TOOL_PLATFORM_IDS,
+      ...AGENT_TOOL_PLATFORM_IDS.filter((id) => id !== "gemini-cli"),
+    ];
+    for (const id of notReady) {
+      expect(supportsOAuth2Login(id), `${id} 不应展示 OAuth 2.0 登录入口`).toBe(false);
+    }
+  });
+});
+
+describe("AI 工具账号页「添加账号」入口", () => {
+  it("支持 OAuth 2.0 登录时主入口改为「添加账号」，不因未登录本机而禁用", () => {
+    const data: AgentAccountsPayload = {
+      tool: "gemini-cli",
+      accounts: [],
+      currentId: null,
+      hasLiveConfig: false,
+      entries: [],
+      notes: [],
+      stateFile: "state.json",
+      snapshotRoot: "snap",
+      backupRoot: "bak",
+    };
+    const result = agentAccountList(data, { oauth2: true });
+    expect(result.primaryAction).toEqual({
+      key: "add",
+      label: "添加账号",
+      icon: "plus",
+      disabledReason: null,
+    });
+    expect(result.empty.primaryLabel).toBe("添加账号");
+    expect(result.empty.primaryDisabledReason).toBeNull();
+    expect(result.empty.description).toContain("OAuth 2.0 登录");
+    // 不支持 OAuth 2.0 的平台保持原有「捕获当前账号」入口
+    expect(agentAccountList(data).primaryAction?.label).toBe("捕获当前账号");
+  });
+});
+
+describe("WorkBuddy 空间目录变更级联提示", () => {
+  it("有会话跟随空间目录时提示迁移数量与目标目录", () => {
+    expect(
+      spaceFolderCascadeNote({ sessions: 4, target: "E:\\project\\Nexum", warnings: [], backup: null })
+    ).toBe("，4 条会话的目录已同步为「E:\\project\\Nexum」");
+    expect(
+      spaceFolderCascadeNote({
+        sessions: 1,
+        target: "E:\\new",
+        warnings: ["会话 s1 的正文搬移失败"],
+        backup: "C:\\bak",
+      })
+    ).toBe("，1 条会话的目录已同步为「E:\\new」（会话 s1 的正文搬移失败；备份：C:\\bak）");
+  });
+
+  it("没有会话需要迁移时返回空串", () => {
+    expect(spaceFolderCascadeNote(undefined)).toBe("");
+    expect(spaceFolderCascadeNote({ sessions: 0, target: null, warnings: [], backup: null })).toBe("");
   });
 });

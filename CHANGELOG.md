@@ -4,6 +4,60 @@
 
 ## [未发布] — 插件 5.1 兼容与旧会话迁移
 
+### 新增（OAuth 2.0 登录引擎，当前仅 Gemini CLI 开放入口）
+
+- 新增独立 OAuth 2.0 引擎 `src-tauri/src/oauth2.rs`：标准授权码 + PKCE（S256）、本地 `127.0.0.1` 回环
+  回调（`state` 一次性随机 + 常量时间校验、回调路径精确匹配）、三种客户端认证方式（`none` /
+  `client_secret_post` / `client_secret_basic`）、`refresh_token` 刷新；令牌响应兼容 JSON 与
+  form-urlencoded，用户资料取自可选 `userinfo` 或 `id_token` 声明。
+- 逐平台配置存于 `~/.nexum/oauth2-config.json`（只保存与内置值不同的字段，可一键恢复内置）：
+  授权 / 令牌 / 用户信息端点、Client ID / Secret、Scope、回调路径、认证方式、额外授权参数、
+  凭据写回文件与 JSON 模板（`{{access_token}}` / `{{refresh_token}}` / `{{id_token}}` /
+  `{{token_type}}` / `{{scope}}` / `{{expires_in}}` / `{{expiry_date}}`）。
+  内置仅收录已公开可查证的端点 / Scope：Gemini CLI（Google 桌面客户端端点，写回 `~/.gemini/oauth_creds.json`
+  并把 `~/.gemini/settings.json` 的 `selectedAuthType` 置为 `oauth-personal`），是目前唯一提供入口的平台；
+  所有平台的 Client ID / Secret 都不写进源码（避免公开客户端凭据触发 GitHub 推送保护），Gemini CLI 的凭据请在
+  「设置 → OAuth 2.0 平台配置」填写，或用环境变量 `NEXUM_GEMINI_CLIENT_ID` / `NEXUM_GEMINI_CLIENT_SECRET` 提供；
+  Claude Code / Codex / Copilot CLI 只保留端点占位（Client ID 留空，绝不猜测），尚未开放入口。
+- 凭据写回前受「操作前自动备份」开关控制先备份到 `~/.nexum/backups/oauth2/<平台>/<时间>/`；
+  写回后自动生成账号档案（Gemini CLI 走 `tool_accounts::capture`，失败仅记为 warning，不否定授权结果）。
+- 新增 Tauri 命令 `oauth2_configs` / `oauth2_update_config` / `oauth2_reset_config` / `oauth2_start` /
+  `oauth2_poll` / `oauth2_cancel` / `oauth2_refresh`。前端新增 `OAuth2LoginDialog`（发起授权、复制链接、
+  每 1.2s 轮询回调、取消时释放回环端口）与 `OAuth2ConfigDialog`（设置页「OAuth 2.0 平台配置」）。
+- **「添加账号」入口只对已完成平台开放**：仅 Gemini CLI 的「添加账号」弹窗里提供「OAuth 2.0 登录」选项
+  （与 WorkBuddy 同一交互：点「添加账号」先选方式，前端白名单 `platformManifest.ts::OAUTH2_LOGIN_PLATFORM_IDS`
+  守护）；WorkBuddy 继续用官方「扫码登录 / 网页登录」；三个 CodeBuddy 工具平台与其他 15 个 AI 工具的
+  OAuth 2.0 登录尚未完成，不提供该选项（避免点了才提示未配置）；设置页配置弹窗同样只列出白名单平台。
+- WorkBuddy 的「扫码登录 / 网页登录」本身即官方 OAuth 授权登录（`state` 轮询式，已内置），继续开箱即用。
+- 回归基线：`cargo test --lib` 220 通过、`cargo check --all-targets` 通过、`npx tsc --noEmit` 通过、
+  `npx vitest run` 78 通过、`npm run build` 通过。
+
+### 新增（模型管理：WorkBuddy 自定义模型 / 上游中转站接入）
+
+- WorkBuddy 平台新增「模型管理」页（`src/components/ModelsPage.tsx`），完整管理 WorkBuddy 的**自定义模型**：
+  直接读写 `~/.workbuddy/models.json`（国内版）/ `~/.workbuddy-ai/models.json`（国际版，页内切换档位），
+  与客户端「设置 → 模型 → 自定义模型」是同一份文件。后端新增 `src-tauri/src/workbuddy_models.rs`，
+  读-改-写保持原文件形态（顶层数组或 `{ models: [...] }` 包装）与每条记录里未识别的字段
+  （本地模型 `local: true` 的 `modelPath` / `mmProjPath` 等原样保留）。
+- 模型配置覆盖上游中转站接入的完整字段：模型 ID、显示名称、厂商标记、接口地址、API Key、
+  接口协议（Chat Completions / `openai-responses`）、自定义协议开关（`useCustomProtocol`）、
+  工具调用 / 图片 / 推理能力、仅推理模式、推理档位（默认档位、允许档位、是否允许关闭思考）、
+  最大输入 / 输出 Tokens 与 `temperature`；地址规则与 WorkBuddy 客户端一致
+  （未开自定义协议时自动补全 `/chat/completions`，表单实时预览实际请求地址）。
+- 新增「从上游拉取」：填中转站地址与 API Key（可复用已有模型保存的密钥），请求 `GET <base>/models`
+  （兼容 `{data}` / `{models}` / 数组响应）后搜索、勾选并批量添加，已存在的模型 ID 自动跳过；
+  新增「测试连接」：Chat Completions 发 `max_tokens: 8` 的极短对话并展示耗时与回复摘要，
+  Responses 协议改为探测模型列表接口校验地址与密钥。
+- 安全与备份：列表只返回脱敏后的 API Key（`hasApiKey` + `apiKeyMasked`），明文不回传前端；
+  每次写入前按「操作前自动备份」开关备份到 `~/.nexum/backups/workbuddy-models/<档位>/<时间>/models.json`，
+  关闭开关时不创建备份目录、返回 `backup: null`。
+- 新增 Tauri 命令 `workbuddy_models_list` / `workbuddy_models_save` / `workbuddy_models_delete` /
+  `workbuddy_models_batch_add` / `workbuddy_models_fetch_upstream` / `workbuddy_models_test`。
+  新增 Rust 单测 9 项（地址归一与 `/models` 推导、脱敏与两种文件形态、保存保留未知字段与 Key 语义、
+  校验与推理字段、删除/备份开关、批量导入复用密钥、响应解析与错误提取）与前端 API 测试 3 项。
+- 回归基线：`cargo test --lib` 229 通过、`cargo check --all-targets` 通过、`npx tsc --noEmit` 通过、
+  `npx vitest run` 81 通过、`npm run build` 通过。
+
 ### 新增（操作前自动备份开关）
 
 - 设置页「数据与备份」新增「操作前自动备份」开关（默认开启，存于 `~/.nexum/settings.json`
@@ -43,10 +97,10 @@
   runtime source）；列表与正文读取统一经 `resolve_ext_jsonl` 按归属定位；provider 自愈只处理
   本归属且非空合法的 jsonl、不覆盖 `updated_by` 且写前备份；改工作目录先预检 5.1 同名冲突再动旧目录，
   失败清理新建正文；列表去重 key 带 `uid`；批量软删逐条容错并回报 `failed`。
+- 回归基线：`cargo test --lib` 220 通过、`cargo check --all-targets` 通过、`npx tsc --noEmit` 通过、
+  `npx vitest run` 78 通过、`npm run build` 通过。
 - 迁移失败完整回滚（撤销本次新建 jsonl 与 db 行、从备份恢复已删旧副本），结果 `backup`
   返回整个备份目录；确认弹窗文案与回滚行为同步。
-- 回归基线：`cargo test --lib` 211 通过、`cargo check --all-targets` 通过、`npx tsc --noEmit` 通过、
-  `npx vitest run` 74 通过、`npm run build` 通过。
 
 ## [0.4.1] — 全平台会话去重 · 空间级联一致性修复
 
@@ -63,6 +117,17 @@
   `agent_sessions_dedup_preview` / `agent_sessions_dedup_run`。
 - 回归基线：`cargo test --lib` 188 通过、`cargo check --all-targets` 通过、`npx tsc --noEmit` 通过、
   `npx vitest run` 72 通过、`npm run build` 通过。
+
+### 修复（WorkBuddy 空间目录变更后会话目录不跟随）
+
+- **编辑 / 移除空间目录时归属会话的「目录」（`sessions.cwd`）同步跟随**：`space_update` 传 `folders` 或
+  `space_folder_remove` 时，把该空间下目录不在新目录集合里的会话迁到目标目录（优先本次新加入的目录，
+  否则第一个目录；目录集合未变但存在陈旧会话时也会校准回主目录，保存一次即可自愈存量数据）；仅改名 / 置顶
+  不会改动目录已匹配的会话。
+- 同步按 `~/.workbuddy/projects/<编码目录>/`（去盘符冒号、分隔符转 `-`、保留大小写）整包搬移会话正文
+  `<sid>.jsonl` / `<sid>.*` / `<sid>/` 并改写 jsonl 顶层 `cwd`，目标已有同名文件时只记 warning 不覆盖；
+  确有会话要迁移时先按「操作前自动备份」备份整库与正文，返回 `cascade: { sessions, target, warnings, backup }`。
+- 前端空间编辑弹窗移除 / 保存目录后提示「N 条会话的目录已同步为『新目录』」，并更新字段说明文案。
 
 ### 修复（回收站显示误导与历史冗余空间无法清理）
 

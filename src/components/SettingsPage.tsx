@@ -3,6 +3,7 @@ import { api, type SettingsPayload, type Theme } from "@/lib/api";
 import { errText } from "@/lib/format";
 import { Badge, Button, Card, Notice, Segmented, Spinner, Switch, inputStyle } from "./ui";
 import { LogoMark } from "./brand";
+import { OAuth2ConfigDialog } from "./OAuth2ConfigDialog";
 import {
   DatabaseIcon,
   ExternalIcon,
@@ -42,6 +43,7 @@ export function SettingsPage({
   const [savingProxy, setSavingProxy] = useState(false);
   const [hint, setHint] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [oauth2Open, setOauth2Open] = useState(false);
 
   useEffect(() => {
     setProxyDraft(settings.proxy);
@@ -173,6 +175,18 @@ export function SettingsPage({
 
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3 py-2.5" style={{ borderColor: "var(--border)" }}>
           <div className="min-w-0">
+            <div className="text-[13px] font-medium">OAuth 2.0 平台配置</div>
+            <div className="mt-1 text-[11.5px]" style={{ color: "var(--muted)" }}>
+              为已支持 OAuth 2.0 登录的平台（当前 Gemini CLI）配置授权码 + PKCE 端点与客户端凭据
+            </div>
+          </div>
+          <Button size="sm" variant="soft" onClick={() => setOauth2Open(true)}>
+            配置平台
+          </Button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3 py-2.5" style={{ borderColor: "var(--border)" }}>
+          <div className="min-w-0">
             <div className="text-[13px] font-medium">迁移备份</div>
             <div className="mt-1 text-[11.5px]" style={{ color: "var(--muted)" }}>
               共 {settings.backupCount} 份 · {formatBytes(settings.backupBytes)}，用于出问题时恢复
@@ -222,6 +236,7 @@ export function SettingsPage({
           </Button>
         </div>
       </Card>
+      <OAuth2ConfigDialog open={oauth2Open} onClose={() => setOauth2Open(false)} />
     </div>
   );
 }

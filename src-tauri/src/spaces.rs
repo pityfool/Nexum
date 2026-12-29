@@ -19,7 +19,8 @@
 //! 因此「新建任务分组」必须至少绑定一条会话才会被 WorkBuddy 识别。
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 
 use chrono::TimeZone;
 use rusqlite::types::Value as Sql;
@@ -498,6 +499,315 @@ pub(crate) fn preview_merge(v: Variant, owner_uids: &[String], target_uid: &str)
 // 写入辅助
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// 空间目录变更 → 归属会话目录（cwd）同步
+// ---------------------------------------------------------------------------
+
+/// 空间目录变动时的级联结果（会话数 / 目标目录 / 警告 / 备份路径）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FolderCascade {
+    pub sessions: usize,
+    pub target: Option<String>,
+    pub warnings: Vec<String>,
+    pub backup: Option<String>,
+}
+
+impl FolderCascade {
+    fn to_json(&self) -> Value {
+        json!({
+            "sessions": self.sessions,
+            "target": self.target,
+            "warnings": self.warnings,
+            "backup": self.backup,
+        })
+    }
+}
+
+/// WorkBuddy 会话正文桶目录名：去掉盘符冒号、路径分隔符转 `-`，保留大小写。
+/// （`E:\open\workbuddy-switch` → `E-open-workbuddy-switch`，与客户端实际桶目录一致）
+pub(crate) fn workbuddy_project_dir_name(cwd: &str) -> String {
+    let trimmed = cwd.trim().trim_end_matches(['/', '\\']);
+    trimmed.replace(':', "").replace(['\\', '/'], "-")
+}
+
+/// 目录集合变更后，归属会话应迁移到的目标目录。
+/// 归一后目录集合未变（只改名 / 置顶 / 仅大小写或分隔符差异）或新目录为空时返回 `None`。
+fn folder_migration_target(old_folders: &[String], new_folders: &[String]) -> Option<String> {
+    let old: HashSet<String> = old_folders.iter().filter_map(|f| norm_path(f)).collect();
+    let next: HashSet<String> = new_folders.iter().filter_map(|f| norm_path(f)).collect();
+    if next.is_empty() || old == next {
+        return None;
+    }
+    // 优先选新加入的目录，否则用新列表的第一个目录（主目录）
+    new_folders
+        .iter()
+        .find(|f| norm_path(f).is_some_and(|k| !old.contains(&k)))
+        .or_else(|| new_folders.first())
+        .filter(|f| norm_path(f).is_some())
+        .cloned()
+}
+
+/// 逐个搬移文件 / 目录（跨卷退回复制后删除）。
+fn move_entry(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
+    }
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            copy_path(src, dst)?;
+            remove_path(src)
+        }
+    }
+}
+
+fn copy_path(src: &Path, dst: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(src).map_err(|e| format!("读取备份源失败：{e}"))?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.file_type().is_dir() {
+        std::fs::create_dir_all(dst).map_err(|e| format!("创建备份目录失败：{e}"))?;
+        for entry in std::fs::read_dir(src).map_err(|e| format!("读取备份源目录失败：{e}"))? {
+            let entry = entry.map_err(|e| format!("读取备份源目录失败：{e}"))?;
+            copy_path(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建备份目录失败：{e}"))?;
+        }
+        std::fs::copy(src, dst).map_err(|e| format!("备份文件失败：{e}"))?;
+        Ok(())
+    }
+}
+
+fn remove_path(path: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("读取路径失败：{e}"))?;
+    if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+        std::fs::remove_dir_all(path).map_err(|e| format!("删除目录失败：{e}"))
+    } else {
+        std::fs::remove_file(path).map_err(|e| format!("删除文件失败：{e}"))
+    }
+}
+
+/// 改写会话主正文 jsonl：仅把顶层字符串字段 `cwd` 换成新目录（无该字段时保持原文件不动）。
+fn rewrite_cwd_in_jsonl(path: &Path, target: &str) -> Result<(), String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("读取会话正文失败：{e}"))?;
+    let reader = BufReader::with_capacity(256 * 1024, file);
+    let tmp = path.with_extension("jsonl.nexum-tmp");
+    let out = std::fs::File::create(&tmp).map_err(|e| format!("创建临时文件失败：{e}"))?;
+    let mut writer = std::io::BufWriter::new(out);
+    let mut changed = false;
+    for line in reader.lines() {
+        let line = line.map_err(|e| format!("读取会话正文失败：{e}"))?;
+        let replaced = serde_json::from_str::<Value>(&line).ok().and_then(|mut v| {
+            let field = v.as_object_mut()?.get_mut("cwd")?;
+            if !field.is_string() {
+                return None;
+            }
+            *field = Value::String(target.to_string());
+            Some(v)
+        });
+        match replaced {
+            Some(v) => {
+                changed = true;
+                writeln!(writer, "{v}").map_err(|e| format!("写入临时文件失败：{e}"))?;
+            }
+            None => {
+                writeln!(writer, "{line}").map_err(|e| format!("写入临时文件失败：{e}"))?;
+            }
+        }
+    }
+    writer.flush().map_err(|e| format!("写入临时文件失败：{e}"))?;
+    drop(writer);
+    if changed {
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("替换会话正文失败：{e}")
+        })
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        Ok(())
+    }
+}
+
+/// 某个桶目录里属于该会话的整包条目（`<sid>` 目录与 `<sid>.*` 文件）。
+fn session_bundle_names(bucket: &Path, sid: &str) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(bucket) else {
+        return Vec::new();
+    };
+    let prefix = format!("{sid}.");
+    let mut names: Vec<String> = rd
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n == sid || n.starts_with(&prefix))
+        .collect();
+    names.sort();
+    names
+}
+
+/// 把某个会话在 `projects/<旧桶>/` 下的整包正文（`<sid>` 目录与 `<sid>.*` 文件）搬到新目录对应的桶。
+/// 过程尽力而为：冲突 / 备份失败 / 搬移失败都只记 warning，不覆盖目标已有数据。
+fn relocate_session_bundle(
+    old_bucket: &Path,
+    new_bucket: &Path,
+    sid: &str,
+    target_cwd: &str,
+    backup_dir: Option<&Path>,
+    warnings: &mut Vec<String>,
+) {
+    let names = session_bundle_names(old_bucket, sid);
+    if names.is_empty() {
+        return;
+    }
+    // 冲突预检：目标桶已有同名项时整包跳过，绝不覆盖
+    if let Some(conflict) = names.iter().find(|n| new_bucket.join(n).exists()) {
+        warnings.push(format!("会话 {sid} 的正文目标已存在同名项（{conflict}），已跳过搬移"));
+        return;
+    }
+    // 搬移前备份（开启「操作前自动备份」时）
+    if let Some(root) = backup_dir {
+        let bucket_name = old_bucket
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let dst_root = root.join("projects").join(bucket_name);
+        for name in &names {
+            if let Err(e) = copy_path(&old_bucket.join(name), &dst_root.join(name)) {
+                warnings.push(format!("会话 {sid} 的正文备份失败，已跳过搬移：{e}"));
+                return;
+            }
+        }
+    }
+    if let Err(e) = std::fs::create_dir_all(new_bucket) {
+        warnings.push(format!("创建新目录桶失败，已跳过搬移：{e}"));
+        return;
+    }
+    let mut moved: Vec<String> = Vec::new();
+    for name in &names {
+        match move_entry(&old_bucket.join(name), &new_bucket.join(name)) {
+            Ok(()) => moved.push(name.clone()),
+            Err(e) => {
+                warnings.push(format!("会话 {sid} 的正文搬移失败：{e}"));
+                for m in &moved {
+                    let _ = move_entry(&new_bucket.join(m), &old_bucket.join(m));
+                }
+                return;
+            }
+        }
+    }
+    let jsonl = new_bucket.join(format!("{sid}.jsonl"));
+    if jsonl.is_file() {
+        if let Err(e) = rewrite_cwd_in_jsonl(&jsonl, target_cwd) {
+            warnings.push(format!("会话 {sid} 正文里的 cwd 改写失败：{e}"));
+        }
+    }
+    // 旧桶已空则顺手移除桶目录（只删空目录）
+    if old_bucket != new_bucket && old_bucket.parent().is_some() {
+        let empty = std::fs::read_dir(old_bucket)
+            .map(|mut d| d.next().is_none())
+            .unwrap_or(false);
+        if empty {
+            let _ = std::fs::remove_dir(old_bucket);
+        }
+    }
+}
+
+/// 空间目录变动后，把该空间下目录不再属于 `new_folders` 的会话迁到 `target`：
+/// 1. 改写 `sessions.cwd`（不改 `updated_at` / 最后活跃时间）；
+/// 2. 把 `~/.workbuddy/projects/<旧桶>/<sid>*` 正文整包搬到新目录对应的桶并改写正文里的 `cwd`。
+///
+/// 数据库写入出错会返回 `Err`（由外层事务回滚）；正文搬移尽力而为，失败只记 warning。
+fn repoint_space_sessions(
+    conn: &Connection,
+    space_id: &str,
+    new_folders: &[String],
+    target: &str,
+    projects_root: Option<&Path>,
+    backup_dir: Option<&Path>,
+) -> Result<(usize, Vec<String>), String> {
+    let Some(target_key) = norm_path(target) else {
+        return Ok((0, Vec::new()));
+    };
+    if !table_exists(conn, "sessions")
+        || !column_exists(conn, "sessions", "space_id")
+        || !column_exists(conn, "sessions", "cwd")
+    {
+        return Ok((0, Vec::new()));
+    }
+    let rows: Vec<(String, Option<String>)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, cwd FROM sessions WHERE space_id = ?1")
+            .map_err(|e| format!("读取空间会话失败：{e}"))?;
+        let iter = stmt
+            .query_map([space_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .map_err(|e| format!("读取空间会话失败：{e}"))?;
+        iter.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| format!("读取空间会话失败：{e}"))?
+    };
+    let keep: HashSet<String> = new_folders.iter().filter_map(|f| norm_path(f)).collect();
+    let mut moved: Vec<(String, Option<String>)> = Vec::new();
+    for (id, cwd) in rows {
+        let cur = cwd.as_deref().and_then(norm_path);
+        if cur.as_deref() == Some(target_key.as_str()) {
+            continue;
+        }
+        if cur.as_ref().is_some_and(|k| keep.contains(k)) {
+            continue;
+        }
+        let changed = conn
+            .execute(
+                "UPDATE sessions SET cwd = ?1 WHERE id = ?2",
+                rusqlite::params![target, id],
+            )
+            .map_err(|e| format!("更新会话目录失败：{e}"))?;
+        if changed > 0 {
+            moved.push((id, cwd));
+        }
+    }
+    let mut warnings: Vec<String> = Vec::new();
+    if !moved.is_empty() {
+        if let Some(root) = projects_root {
+            if root.is_dir() {
+                let index = crate::dedup::jsonl_index(root);
+                let new_bucket = root.join(workbuddy_project_dir_name(target));
+                for (sid, old_cwd) in &moved {
+                    // 优先用会话原目录推算旧桶（同桶已有同名冲突项时不至于误判为「无需搬移」）
+                    let old_bucket = old_cwd
+                        .as_deref()
+                        .map(workbuddy_project_dir_name)
+                        .map(|b| root.join(b))
+                        .filter(|b| b.is_dir() && b != &new_bucket)
+                        .filter(|b| !session_bundle_names(b, sid).is_empty())
+                        .or_else(|| {
+                            index
+                                .get(sid)
+                                .and_then(|src| src.parent().map(|p| p.to_path_buf()))
+                        });
+                    let Some(old_bucket) = old_bucket else {
+                        continue;
+                    };
+                    if old_bucket == new_bucket {
+                        continue;
+                    }
+                    relocate_session_bundle(
+                        &old_bucket,
+                        &new_bucket,
+                        sid,
+                        target,
+                        backup_dir,
+                        &mut warnings,
+                    );
+                }
+            }
+        }
+    }
+    Ok((moved.len(), warnings))
+}
+
 fn replace_space_folders(conn: &Connection, space_id: &str, folders: &[String]) -> Result<(), String> {
     if !table_exists(conn, "space_folders")
         || !column_exists(conn, "space_folders", "space_id")
@@ -884,8 +1194,64 @@ pub fn create(variant: &str, uid: &str, name: &str, folders: &[String]) -> Resul
     Ok(json!({ "ok": true, "spaceId": space_id, "name": name.trim(), "uid": uid.trim() }))
 }
 
+/// 目录变更计划：新目录列表（已清洗）与会话要迁到的目标目录。
+struct FolderPlan {
+    target: String,
+    clean: Vec<String>,
+}
+
+fn plan_folder_change(
+    conn: &Connection,
+    space_id: &str,
+    folders: Option<&[String]>,
+) -> Option<FolderPlan> {
+    let clean = clean_folders(folders?);
+    if !clean.iter().any(|f| norm_path(f).is_some()) {
+        return None;
+    }
+    let old = folders_of(conn, space_id);
+    // 目录集合变化时按规则选目标；集合未变（或历史遗留）也把目录已不属于本空间的陈旧会话
+    // 校准回主目录，这样编辑空间再次保存即可自愈「会话目录停在旧目录」的存量数据。
+    let target = folder_migration_target(&old, &clean)
+        .or_else(|| clean.iter().find(|f| norm_path(f).is_some()).cloned())?;
+    Some(FolderPlan { target, clean })
+}
+
+/// 是否存在需要随空间目录变更而迁到 `target` 的归属会话（备份前预判，避免空空间也产生备份）。
+fn has_sessions_needing_repoint(
+    conn: &Connection,
+    space_id: &str,
+    clean_folders: &[String],
+    target: &str,
+) -> bool {
+    let Some(target_key) = norm_path(target) else {
+        return false;
+    };
+    if !table_exists(conn, "sessions")
+        || !column_exists(conn, "sessions", "space_id")
+        || !column_exists(conn, "sessions", "cwd")
+    {
+        return false;
+    }
+    let keep: HashSet<String> = clean_folders.iter().filter_map(|f| norm_path(f)).collect();
+    let Ok(mut stmt) = conn.prepare("SELECT cwd FROM sessions WHERE space_id = ?1") else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([space_id], |r| r.get::<_, Option<String>>(0)) else {
+        return false;
+    };
+    let pending = rows.flatten().any(|cwd| {
+        let cur = cwd.as_deref().and_then(norm_path);
+        cur.as_deref() != Some(target_key.as_str()) && !cur.as_ref().is_some_and(|k| keep.contains(k))
+    });
+    pending
+}
+
 /// 在已开启的事务里更新空间名称 / 目录。`name: None` 表示不改名，
 /// `folders: None` 表示不改目录。
+///
+/// 目录集合变化时**连带同步归属会话的目录**（`sessions.cwd` 与正文桶），返回 `(新名称, 级联结果)`。
+#[allow(clippy::too_many_arguments)]
 fn update_conn(
     conn: &Connection,
     space_id: &str,
@@ -893,7 +1259,9 @@ fn update_conn(
     folders: Option<&[String]>,
     pinned: Option<bool>,
     now: i64,
-) -> Result<String, String> {
+    projects_root: Option<&Path>,
+    backup_root: Option<&Path>,
+) -> Result<(String, FolderCascade), String> {
     let spaces_all: Vec<SpaceInfo> = {
         // 不限定 uid：直接按 id 找
         let uid: Option<String> = conn
@@ -923,15 +1291,15 @@ fn update_conn(
             return Err(format!("该账号下已存在同名空间「{next_name}」"));
         }
     }
+    let folder_plan = plan_folder_change(conn, space_id, folders);
     let mut sets: Vec<&str> = vec!["name = ?", "updated_at = ?"];
     let mut params: Vec<Sql> = vec![Sql::Text(next_name.clone()), Sql::Integer(now)];
-    if let Some(folders) = folders {
-        let clean = clean_folders(folders);
+    if let Some(plan) = &folder_plan {
         if column_exists(conn, "spaces", "primary_folder_path") {
             sets.push("primary_folder_path = ?");
-            params.push(clean.first().cloned().map(Sql::Text).unwrap_or(Sql::Null));
+            params.push(plan.clean.first().cloned().map(Sql::Text).unwrap_or(Sql::Null));
         }
-        replace_space_folders(conn, space_id, &clean)?;
+        replace_space_folders(conn, space_id, &plan.clean)?;
     }
     if let Some(pin) = pinned {
         if column_exists(conn, "spaces", "pinned") {
@@ -945,7 +1313,25 @@ fn update_conn(
         params_from_iter(params),
     )
     .map_err(|e| format!("更新空间失败：{e}"))?;
-    Ok(next_name)
+    // 空间行与目录写完后最后同步会话（保持在同一事务里，数据库出错整体回滚）
+    let mut cascade = FolderCascade::default();
+    if let Some(plan) = folder_plan {
+        let (sessions, warnings) = repoint_space_sessions(
+            conn,
+            space_id,
+            &plan.clean,
+            &plan.target,
+            projects_root,
+            backup_root,
+        )?;
+        if sessions > 0 {
+            cascade.target = Some(plan.target);
+        }
+        cascade.sessions = sessions;
+        cascade.warnings = warnings;
+        cascade.backup = backup_root.map(|p| p.join("workbuddy.db").to_string_lossy().to_string());
+    }
+    Ok((next_name, cascade))
 }
 
 pub fn update(
@@ -956,31 +1342,57 @@ pub fn update(
     pinned: Option<bool>,
 ) -> Result<Value, String> {
     let v = Variant::from_str(variant);
+    let sid = space_id.trim();
     let db = db::workbuddy_db(v)?;
     let conn = db::open_rw(&db)?;
     let now = db::now_ms();
-    let next = db::in_transaction(&conn, || {
+    // 目录变动且确有归属会话需要跟随：先按设置备份整库（含正文文件备份，见 repoint）
+    let backup_root = match plan_folder_change(&conn, sid, folders.as_deref()) {
+        Some(plan)
+            if matches!(space_owner(&conn, sid), Ok(Some((_, true))))
+                && has_sessions_needing_repoint(&conn, sid, &plan.clean, &plan.target) =>
+        {
+            let root = db::backup_dir("spaces");
+            if db::backup_sqlite_if_enabled(&db, &root, "workbuddy.db")?.is_some() {
+                Some(root)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let projects_root = v.data_root().join("projects");
+    let (next, cascade) = db::in_transaction(&conn, || {
         update_conn(
             &conn,
-            space_id.trim(),
+            sid,
             name.as_deref(),
             folders.as_deref(),
             pinned,
             now,
+            Some(&projects_root),
+            backup_root.as_deref(),
         )
     })?;
-    Ok(json!({ "ok": true, "spaceId": space_id, "name": next }))
+    Ok(json!({
+        "ok": true,
+        "spaceId": space_id,
+        "name": next,
+        "cascade": cascade.to_json(),
+    }))
 }
 
 /// 在已开启的事务里**只移除指定目录**：按 `space_id + path` 精确删除一行 `space_folders`，
 /// 其余目录原样保留；`primary_folder_path` 指向被删目录时顺延到剩余的第一个目录。
-/// 返回移除后剩余的目录列表；该目录本来就不属于这个空间时返回 `None`。
+/// 返回移除后剩余的目录列表与级联结果；该目录本来就不属于这个空间时返回 `None`。
 fn remove_folder_conn(
     conn: &Connection,
     space_id: &str,
     path: &str,
     now: i64,
-) -> Result<Option<Vec<String>>, String> {
+    projects_root: Option<&Path>,
+    backup_root: Option<&Path>,
+) -> Result<Option<(Vec<String>, FolderCascade)>, String> {
     if !table_exists(conn, "space_folders")
         || !column_exists(conn, "space_folders", "space_id")
         || !column_exists(conn, "space_folders", "path")
@@ -1015,7 +1427,26 @@ fn remove_folder_conn(
         params_from_iter(params),
     )
     .map_err(|e| format!("更新空间目录失败：{e}"))?;
-    Ok(Some(remaining))
+    // 被移除目录下的会话跟随到剩余的第一个目录（没有剩余目录时不迁移）
+    let mut cascade = FolderCascade::default();
+    if let Some(target) = remaining.first().filter(|t| norm_path(t).is_some()).cloned() {
+        let (sessions, warnings) = repoint_space_sessions(
+            conn,
+            space_id,
+            &remaining,
+            &target,
+            projects_root,
+            backup_root,
+        )?;
+        if sessions > 0 {
+            cascade.target = Some(target);
+        }
+        cascade.sessions = sessions;
+        cascade.warnings = warnings;
+        cascade.backup =
+            backup_root.map(|p| p.join("workbuddy.db").to_string_lossy().to_string());
+    }
+    Ok(Some((remaining, cascade)))
 }
 
 /// 移除空间的单个项目目录（只动点中的这一条，其余目录不受影响）。
@@ -1054,8 +1485,34 @@ pub fn remove_folder(
     }
 
     let now = db::now_ms();
-    let remaining = db::in_transaction(&conn, || {
-        remove_folder_conn(&conn, space_id.trim(), path, now)
+    // 被移除目录下的归属会话会跟随到剩余的第一个目录：确有会话要迁移时先备份整库
+    let preview: Vec<String> = folders_of(&conn, space_id.trim())
+        .into_iter()
+        .filter(|f| f != path)
+        .collect();
+    let backup_root = match preview.first().cloned() {
+        Some(target)
+            if has_sessions_needing_repoint(&conn, space_id.trim(), &preview, &target) =>
+        {
+            let root = db::backup_dir("spaces");
+            if db::backup_sqlite_if_enabled(&db, &root, "workbuddy.db")?.is_some() {
+                Some(root)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let projects_root = v.data_root().join("projects");
+    let (remaining, cascade) = db::in_transaction(&conn, || {
+        remove_folder_conn(
+            &conn,
+            space_id.trim(),
+            path,
+            now,
+            Some(&projects_root),
+            backup_root.as_deref(),
+        )
     })?
     .ok_or_else(|| "该空间下没有这个目录（可能已被移除）".to_string())?;
 
@@ -1065,6 +1522,7 @@ pub fn remove_folder(
         "removed": path,
         "dirDeleted": delete_dir,
         "remaining": remaining,
+        "cascade": cascade.to_json(),
     }))
 }
 
@@ -1904,8 +2362,8 @@ mod tests {
             .unwrap();
         assert_eq!(n, 1);
 
-        // 改名 + 改目录 + 置顶
-        let next = db::in_transaction(&conn, || {
+        // 改名 + 改目录 + 置顶（空间下还没有会话，不触发会话迁移）
+        let (next, cascade) = db::in_transaction(&conn, || {
             update_conn(
                 &conn,
                 &id,
@@ -1913,24 +2371,29 @@ mod tests {
                 Some(&["E:\\x".to_string()]),
                 Some(true),
                 200,
+                None,
+                None,
             )
         })
         .unwrap();
         assert_eq!(next, "改名后");
+        assert_eq!(cascade.sessions, 0);
         assert_eq!(folders_of(&conn, &id), vec!["E:\\x".to_string()]);
         let pinned: i64 = conn
             .query_row("SELECT pinned FROM spaces WHERE id = ?1", [&id], |r| r.get(0))
             .unwrap();
         assert_eq!(pinned, 1);
         // 不传 pinned 时保持原值（编辑名称 / 目录不应误清置顶）
-        db::in_transaction(&conn, || update_conn(&conn, &id, Some("再改名"), None, None, 210)).unwrap();
+        db::in_transaction(&conn, || update_conn(&conn, &id, Some("再改名"), None, None, 210, None, None))
+            .unwrap();
         let pinned: i64 = conn
             .query_row("SELECT pinned FROM spaces WHERE id = ?1", [&id], |r| r.get(0))
             .unwrap();
         assert_eq!(pinned, 1);
         // 改名撞车（与 seed 同名）应失败
-        let collide =
-            db::in_transaction(&conn, || update_conn(&conn, &id, Some("seed"), None, None, 200));
+        let collide = db::in_transaction(&conn, || {
+            update_conn(&conn, &id, Some("seed"), None, None, 200, None, None)
+        });
         assert!(collide.is_err());
 
         // 空间里放一条会话，软删后引用被清空并记下 id；恢复空间时回填归属
@@ -2008,10 +2471,13 @@ mod tests {
         )
         .unwrap();
         // 只移除中间那个目录：其余两个必须原样保留
-        let left = db::in_transaction(&conn, || remove_folder_conn(&conn, "sp1", "E:\\b", 900))
-            .unwrap()
-            .expect("目录应存在");
+        let (left, cascade) = db::in_transaction(&conn, || {
+            remove_folder_conn(&conn, "sp1", "E:\\b", 900, None, None)
+        })
+        .unwrap()
+        .expect("目录应存在");
         assert_eq!(left, vec!["E:\\a".to_string(), "E:\\c".to_string()]);
+        assert_eq!(cascade.sessions, 0);
         assert_eq!(folders_of(&conn, "sp1"), vec!["E:\\a".to_string(), "E:\\c".to_string()]);
         // 主目录仍指向 E:\a
         let primary: Option<String> = conn
@@ -2019,18 +2485,269 @@ mod tests {
             .unwrap();
         assert_eq!(primary.as_deref(), Some("E:\\a"));
         // 移除主目录后主目录顺延到剩余第一个
-        db::in_transaction(&conn, || remove_folder_conn(&conn, "sp1", "E:\\a", 901))
-            .unwrap()
-            .unwrap();
+        db::in_transaction(&conn, || {
+            remove_folder_conn(&conn, "sp1", "E:\\a", 901, None, None)
+        })
+        .unwrap()
+        .unwrap();
         let primary: Option<String> = conn
             .query_row("SELECT primary_folder_path FROM spaces WHERE id = 'sp1'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(primary.as_deref(), Some("E:\\c"));
         // 不存在的目录返回 None，且不影响已有目录
-        assert!(db::in_transaction(&conn, || remove_folder_conn(&conn, "sp1", "E:\\zzz", 902))
-            .unwrap()
-            .is_none());
+        assert!(db::in_transaction(&conn, || {
+            remove_folder_conn(&conn, "sp1", "E:\\zzz", 902, None, None)
+        })
+        .unwrap()
+        .is_none());
         assert_eq!(folders_of(&conn, "sp1"), vec!["E:\\c".to_string()]);
+    }
+
+    fn cwd_of(conn: &Connection, sid: &str) -> String {
+        conn.query_row("SELECT cwd FROM sessions WHERE id = ?1", [sid], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn workbuddy_project_dir_name_matches_client_buckets() {
+        assert_eq!(
+            workbuddy_project_dir_name("E:\\open\\workbuddy-switch"),
+            "E-open-workbuddy-switch"
+        );
+        assert_eq!(workbuddy_project_dir_name("E:\\project\\Nexum\\"), "E-project-Nexum");
+    }
+
+    #[test]
+    fn folder_migration_target_picks_new_folder_or_first_remaining() {
+        let old = vec!["E:\\a".to_string(), "E:\\b".to_string()];
+        // 只改名 / 目录未变（含大小写与分隔符差异）不迁移
+        assert_eq!(
+            folder_migration_target(&old, &["e:/A".to_string(), "E:\\b".to_string()]),
+            None
+        );
+        // 替换目录：迁到新加入的目录
+        assert_eq!(
+            folder_migration_target(&old, &["E:\\a".to_string(), "E:\\c".to_string()]),
+            Some("E:\\c".to_string())
+        );
+        // 只删不增：迁到剩余第一个目录
+        assert_eq!(
+            folder_migration_target(&old, &["E:\\b".to_string()]),
+            Some("E:\\b".to_string())
+        );
+        // 新目录为空：没有可迁移目标
+        assert_eq!(folder_migration_target(&old, &[]), None);
+    }
+
+    #[test]
+    fn update_folders_repoints_space_sessions_to_new_dir() {
+        let conn = mem();
+        let uid = "u1";
+        add_space(&conn, "sp1", uid, "Nexum", Some("E:\\open\\workbuddy-switch"), 0);
+        conn.execute_batch(
+            "DELETE FROM space_folders;
+             INSERT INTO space_folders (space_id, path, sort_order) VALUES ('sp1', 'E:\\open\\workbuddy-switch', 0);
+             INSERT INTO space_folders (space_id, path, sort_order) VALUES ('sp1', 'E:\\project\\Nexum', 1);
+             INSERT INTO sessions (id, cwd, user_id, title, created_at, updated_at, space_id) VALUES
+               ('s-old', 'E:\\open\\workbuddy-switch', 'u1', 't', 1, 1, 'sp1'),
+               ('s-new', 'E:\\project\\Nexum', 'u1', 't', 1, 1, 'sp1'),
+               ('s-other', 'E:\\other', 'u1', 't', 1, 1, 'sp2');",
+        )
+        .unwrap();
+
+        // 目录集合未变（仅改名 / 置顶 / 大小写差异）不动会话目录
+        let (_, no_change) = db::in_transaction(&conn, || {
+            update_conn(
+                &conn,
+                "sp1",
+                Some("Nexum2"),
+                Some(&[
+                    "e:/open/workbuddy-switch".to_string(),
+                    "E:\\project\\Nexum\\".to_string(),
+                ]),
+                Some(true),
+                100,
+                None,
+                None,
+            )
+        })
+        .unwrap();
+        assert_eq!(no_change.sessions, 0);
+        assert_eq!(cwd_of(&conn, "s-old"), "E:\\open\\workbuddy-switch");
+
+        // 移除旧目录：旧目录下的会话跟随到剩余目录，其它空间会话不受影响
+        let (_, cascade) = db::in_transaction(&conn, || {
+            update_conn(
+                &conn,
+                "sp1",
+                None,
+                Some(&["E:\\project\\Nexum".to_string()]),
+                None,
+                200,
+                None,
+                None,
+            )
+        })
+        .unwrap();
+        assert_eq!(cascade.sessions, 1);
+        assert_eq!(cascade.target.as_deref(), Some("E:\\project\\Nexum"));
+        assert_eq!(cwd_of(&conn, "s-old"), "E:\\project\\Nexum");
+        assert_eq!(cwd_of(&conn, "s-new"), "E:\\project\\Nexum");
+        assert_eq!(cwd_of(&conn, "s-other"), "E:\\other");
+    }
+
+    #[test]
+    fn update_same_folders_heals_stale_session_cwd_to_primary() {
+        let conn = mem();
+        let uid = "u1";
+        add_space(&conn, "sp1", uid, "Nexum", Some("E:\\project\\Nexum"), 0);
+        conn.execute_batch(
+            "DELETE FROM space_folders;
+             INSERT INTO space_folders (space_id, path, sort_order) VALUES ('sp1', 'E:\\project\\Nexum', 0);
+             INSERT INTO sessions (id, cwd, user_id, title, created_at, updated_at, space_id) VALUES
+               ('s-stale', 'E:\\open\\workbuddy-switch', 'u1', 't', 1, 1, 'sp1'),
+               ('s-ok', 'E:\\project\\Nexum', 'u1', 't', 1, 1, 'sp1');",
+        )
+        .unwrap();
+        // 目录集合未变也会把「不属于本空间目录」的陈旧会话校准回主目录
+        let (_, cascade) = db::in_transaction(&conn, || {
+            update_conn(
+                &conn,
+                "sp1",
+                Some("Nexum"),
+                Some(&["E:\\project\\Nexum".to_string()]),
+                None,
+                300,
+                None,
+                None,
+            )
+        })
+        .unwrap();
+        assert_eq!(cascade.sessions, 1);
+        assert_eq!(cascade.target.as_deref(), Some("E:\\project\\Nexum"));
+        assert_eq!(cwd_of(&conn, "s-stale"), "E:\\project\\Nexum");
+        assert_eq!(cwd_of(&conn, "s-ok"), "E:\\project\\Nexum");
+    }
+
+    #[test]
+    fn remove_folder_repoints_sessions_and_relocates_body_bucket() {
+        let conn = mem();
+        let uid = "u1";
+        add_space(&conn, "sp1", uid, "Nexum", Some("E:\\open\\workbuddy-switch"), 0);
+        conn.execute_batch(
+            "DELETE FROM space_folders;
+             INSERT INTO space_folders (space_id, path, sort_order) VALUES ('sp1', 'E:\\open\\workbuddy-switch', 0);
+             INSERT INTO space_folders (space_id, path, sort_order) VALUES ('sp1', 'E:\\project\\Nexum', 1);
+             INSERT INTO sessions (id, cwd, user_id, title, created_at, updated_at, space_id) VALUES
+               ('s1', 'E:\\open\\workbuddy-switch', 'u1', 't', 1, 1, 'sp1'),
+               ('s2', 'E:\\project\\Nexum', 'u1', 't', 1, 1, 'sp1');",
+        )
+        .unwrap();
+        let root = std::env::temp_dir().join(format!("nexum-spaces-proj-{}", uuid::Uuid::new_v4()));
+        let old_bucket = root.join("E-open-workbuddy-switch");
+        std::fs::create_dir_all(old_bucket.join("s1")).unwrap();
+        let line1 = json!({"type": "message", "cwd": "E:\\open\\workbuddy-switch"}).to_string();
+        let line2 = json!({"type": "message", "text": "hi"}).to_string();
+        std::fs::write(old_bucket.join("s1.jsonl"), format!("{line1}\n{line2}\n")).unwrap();
+        std::fs::write(old_bucket.join("s1.acp-session.json"), "{}").unwrap();
+        std::fs::write(old_bucket.join("s1").join("note.txt"), "x").unwrap();
+        // 同桶里其它会话的正文不动，旧桶因此应保留
+        std::fs::write(old_bucket.join("s2.jsonl"), "{}\n").unwrap();
+
+        let (remaining, cascade) = db::in_transaction(&conn, || {
+            remove_folder_conn(
+                &conn,
+                "sp1",
+                "E:\\open\\workbuddy-switch",
+                900,
+                Some(&root),
+                None,
+            )
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(remaining, vec!["E:\\project\\Nexum".to_string()]);
+        assert_eq!(cascade.sessions, 1);
+        assert_eq!(cascade.target.as_deref(), Some("E:\\project\\Nexum"));
+        assert_eq!(cwd_of(&conn, "s1"), "E:\\project\\Nexum");
+        assert_eq!(cwd_of(&conn, "s2"), "E:\\project\\Nexum");
+
+        let new_bucket = root.join("E-project-Nexum");
+        assert!(new_bucket.join("s1.jsonl").is_file());
+        assert!(new_bucket.join("s1").join("note.txt").is_file());
+        let body = std::fs::read_to_string(new_bucket.join("s1.jsonl")).unwrap();
+        let first: Value = serde_json::from_str(body.lines().next().unwrap()).unwrap();
+        assert_eq!(first["cwd"], "E:\\project\\Nexum");
+        assert!(body.contains("\"hi\""));
+        // s1 已搬走、s2 仍留在旧桶
+        assert!(!old_bucket.join("s1.jsonl").exists());
+        assert!(old_bucket.join("s2.jsonl").is_file());
+        // 全部搬空时旧桶目录会被清理
+        let _ = std::fs::remove_file(old_bucket.join("s2.jsonl"));
+        conn.execute(
+            "INSERT INTO sessions (id, cwd, user_id, title, created_at, updated_at, space_id) VALUES ('s3', 'E:\\open\\workbuddy-switch', 'u1', 't', 1, 1, 'sp1')",
+            [],
+        )
+        .unwrap();
+        std::fs::write(old_bucket.join("s3.jsonl"), "{}\n").unwrap();
+        db::in_transaction(&conn, || {
+            update_conn(
+                &conn,
+                "sp1",
+                None,
+                Some(&[
+                    "E:\\project\\Nexum".to_string(),
+                    "E:\\project\\Other".to_string(),
+                ]),
+                None,
+                910,
+                Some(&root),
+                None,
+            )
+        })
+        .unwrap();
+        assert!(!old_bucket.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repoint_skips_body_move_on_target_conflict_without_overwriting() {
+        let conn = mem();
+        let uid = "u1";
+        add_space(&conn, "sp1", uid, "Nexum", Some("E:\\old"), 0);
+        conn.execute_batch(
+            "INSERT INTO sessions (id, cwd, user_id, title, created_at, updated_at, space_id) VALUES
+               ('s1', 'E:\\old', 'u1', 't', 1, 1, 'sp1');",
+        )
+        .unwrap();
+        let root = std::env::temp_dir().join(format!("nexum-spaces-conflict-{}", uuid::Uuid::new_v4()));
+        let old_bucket = root.join("E-old");
+        let new_bucket = root.join("E-new");
+        std::fs::create_dir_all(&old_bucket).unwrap();
+        std::fs::create_dir_all(&new_bucket).unwrap();
+        std::fs::write(old_bucket.join("s1.jsonl"), "old\n").unwrap();
+        std::fs::write(new_bucket.join("s1.jsonl"), "keep\n").unwrap();
+
+        let (_, cascade) = db::in_transaction(&conn, || {
+            update_conn(
+                &conn,
+                "sp1",
+                None,
+                Some(&["E:\\new".to_string()]),
+                None,
+                920,
+                Some(&root),
+                None,
+            )
+        })
+        .unwrap();
+        // 数据库目录已跟随空间目录，但冲突的正文不覆盖、不搬移，并给出警告
+        assert_eq!(cwd_of(&conn, "s1"), "E:\\new");
+        assert_eq!(cascade.sessions, 1);
+        assert!(!cascade.warnings.is_empty());
+        assert_eq!(std::fs::read_to_string(new_bucket.join("s1.jsonl")).unwrap(), "keep\n");
+        assert!(old_bucket.join("s1.jsonl").is_file());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

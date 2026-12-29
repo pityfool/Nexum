@@ -7928,13 +7928,13 @@ CREATE TABLE part (message_id TEXT, session_id TEXT, sequence INTEGER, data TEXT
         let dir = base.join("bak");
         {
             let _g = crate::settings::backup_override(false);
-            assert_eq!(backup_paths(&dir, "codex", "s1", &[src.clone()]).unwrap(), None);
+            assert_eq!(backup_paths(&dir, "codex", "s1", std::slice::from_ref(&src)).unwrap(), None);
             assert!(!dir.exists(), "关闭备份后不应创建备份目录");
         }
         {
             let _g = crate::settings::backup_override(true);
             assert_eq!(
-                backup_paths(&dir, "codex", "s1", &[src.clone()]).unwrap(),
+                backup_paths(&dir, "codex", "s1", std::slice::from_ref(&src)).unwrap(),
                 Some(dir.to_string_lossy().to_string())
             );
             assert!(dir.join("manifest.json").is_file());

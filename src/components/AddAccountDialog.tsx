@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { api, type AccountsPayload, type Variant } from "@/lib/api";
 import { errText } from "@/lib/format";
-import { Badge, Button, Field, Modal, Notice, Spinner, inputStyle } from "./ui";
-import { CaptureIcon, ChevronDownIcon, ChevronRightIcon, GlobeIcon, ScanIcon } from "./icons";
+import { Badge, Button, Field, Modal, Notice, OptionCard, Spinner, inputStyle } from "./ui";
+import { CaptureIcon, ChevronDownIcon, ScanIcon, GlobeIcon } from "./icons";
 import { OAuthLoginDialog } from "./OAuthLoginDialog";
 
 export function AddAccountDialog({
@@ -227,53 +227,5 @@ export function AddAccountDialog({
         }}
       />
     </>
-  );
-}
-
-function OptionCard({
-  icon,
-  title,
-  desc,
-  badge,
-  onClick,
-}: {
-  icon: React.ReactNode;
-  title: string;
-  desc: string;
-  badge?: React.ReactNode;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="flex w-full items-center gap-3 rounded-xl border px-3 py-2 text-left transition-all hover:shadow-sm"
-      style={{ borderColor: "var(--border)", background: "var(--panel-2)" }}
-      onMouseEnter={(e) => {
-        e.currentTarget.style.borderColor = "var(--brand-border)";
-      }}
-      onMouseLeave={(e) => {
-        e.currentTarget.style.borderColor = "var(--border)";
-      }}
-    >
-      <span
-        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-white"
-        style={{ background: "var(--brand-grad)" }}
-      >
-        {icon}
-      </span>
-      <span className="min-w-0 flex-1">
-        <span className="flex items-center gap-1.5">
-          <span className="text-[13px] font-medium">{title}</span>
-          {badge}
-        </span>
-        <span className="mt-0.5 block text-[11.5px]" style={{ color: "var(--muted)" }}>
-          {desc}
-        </span>
-      </span>
-      <span style={{ color: "var(--muted)" }}>
-        <ChevronRightIcon size={16} />
-      </span>
-    </button>
   );
 }

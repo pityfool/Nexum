@@ -9,9 +9,9 @@ Nexum 是 Tauri v2 桌面应用（Rust 后端 `src-tauri/` + React/TS 前端 `sr
 `docs/cc-switch-adaptation.md`、`CHANGELOG.md`。
 
 ```bash
-cd src-tauri && cargo test --lib          # 后端单测（当前基线 195 passed）
+cd src-tauri && cargo test --lib          # 后端单测（当前基线 229 passed）
 cd src-tauri && cargo check --all-targets # 后端全目标编译告警检查
-npm test                                  # 前端单测（Vitest：tests/*.test.ts，当前基线 73 passed）
+npm test                                  # 前端单测（Vitest：tests/*.test.ts，当前基线 81 passed）
 npx tsc --noEmit                          # 前端类型检查
 npm run build                             # 前端构建
 ```
@@ -106,6 +106,13 @@ npm run build                             # 前端构建
   软删空间把 `sessions.space_id` 置空并把受影响的会话 id 记入 `~/.nexum/space-cascade.json`，恢复空间时回填；
   彻底删除先备份整库，连带硬删归属会话（含已在回收站的）后再删空间行；`delete / restore / purge` 返回都附 `cascade`
   与 `clearedSessions / restoredSessions / deletedSessions`，前端 `workbuddySpaceAdapter` 据此生成提示。
+- **WorkBuddy 空间目录变更 = 归属会话目录（`sessions.cwd`）跟着走**：`space_update`（传 `folders`）与
+  `space_folder_remove` 在目录集合变化（或集合未变但存在目录不属于本空间的存量陈旧会话）时，把该空间下
+  `cwd` 不在新目录集合里的会话迁到目标目录（优先本次新加入的目录，否则新列表第一个目录），只改名 / 置顶不搬迁
+  已匹配的会话；正文按 `~/.workbuddy/projects/<workbuddy_project_dir_name(cwd)>/`（去冒号、分隔符转 `-`、保留大小写）
+  整包搬移 `<sid>.jsonl` / `<sid>.*` / `<sid>/` 并改写 jsonl 顶层的 `cwd`，目标冲突只记 warning 不覆盖；确有会话
+  要迁移时先按 `backupEnabled` 备份整库并把正文备份到同一备份目录，返回 `cascade: { sessions, target, warnings, backup }`。
+  前端 `SpacesPage` 通过 `spaceFolderCascadeNote` 提示「N 条会话的目录已同步为『…』」。
 
 ## 平台适配分层
 
@@ -125,6 +132,43 @@ npm run build                             # 前端构建
   ZCode 没有可复制命令，标 `false`）。新增能力或修改实现时同步更新 `capabilities` 与测试。
 - **官方图标未收录时统一走双字母回退**：`brand.tsx::PLATFORM_LOGO` 没有素材时不伪造 logo，只填
   `platformManifest.ts::monogram`（Pi / Oh My Pi / Kimi Code / Grok Build 即如此），`PlatformGlyph` 自动渲染缩写块。
+
+## OAuth 2.0 登录约定（`src-tauri/src/oauth2.rs`）
+
+- 这是面向**全部已适配平台**的标准 OAuth 2.0 授权码 + PKCE（S256）引擎（通用后端能力），但**当前真正完成的只有
+  Gemini CLI**（内置端点 / 作用域 / `~/.gemini/oauth_creds.json` 原生写回）。WorkBuddy 的「扫码登录 / 网页登录」
+  （`oauth.rs`）本身也是 OAuth 授权登录（官方 `/v2/plugin/auth/state|token` 的 `state` 轮询式，官方内置客户端，
+  无 `redirect_uri` / `code` / PKCE），继续开箱即用：不要在文案里把扫码登录说成「不是 OAuth」。
+  授权回调只允许 `127.0.0.1` 回环端口，不增加自定义 scheme 深链或 WebView 拦截。
+- **「添加账号」入口白名单**：只有 `platformManifest.ts::OAUTH2_LOGIN_PLATFORM_IDS`（当前仅 `gemini-cli`）里的平台
+  才在账号页提供 OAuth 2.0 登录入口，且**必须放在「添加账号」弹窗里作为方式选项**（与 WorkBuddy 的
+  `AddAccountDialog` 同一交互：`AgentAccountsPanel` 点「添加账号」先弹方式选择，含 `OptionCard` 的
+  「OAuth 2.0 登录」与「捕获当前账号」；`createAgentAccountAdapter(data, { oauth2 })` 把主按钮标签切为
+  「添加账号」且不因本机未登录而禁用）。不要在头部额外放按钮（`AccountsView` 不再有 `extraActions`）。
+  未完成平台（三个 CodeBuddy 工具平台与其他 15 个 Agent 工具）不得提供该选项，避免点了才提示“尚未配置”；
+  WorkBuddy 账号页（`AccountsPanel`）已有官方「扫码登录 / 网页登录」，同样不重复放。
+  设置页 `OAuth2ConfigDialog` 同样只列出白名单平台（配置了却没有发起入口的条目是死配置）。
+- **诚实性红线 / 源码不内置凭据**：`builtin_config` 只能放已公开可查证的端点与 Scope，
+  **任何平台的 `clientId` / `clientSecret` 都必须留空**，绝不猜测、伪造或复用闭源客户端凭据——公开客户端
+  （如 Gemini CLI 的 Google OAuth 客户端）的字面量同样不得写进源码，否则会被 GitHub secret scanning
+  推送保护拦在 push 阶段（当前仓库历史曾被此拦截）。Gemini CLI 的客户端凭据由用户通过设置页
+  `~/.nexum/oauth2-config.json` 填写，或环境变量 `NEXUM_GEMINI_CLIENT_ID` / `NEXUM_GEMINI_CLIENT_SECRET`
+  提供（配置优先、环境变量兜底，且不写入配置文件）。后端单测 `builtin_configs_never_embed_client_credentials`
+  与 `ready_only_after_credentials_configured`（+ 前端 `tests/adapters.test.ts` 的白名单守卫）共同守护。
+  未填写凭据时 `OAuth2LoginDialog` 会明确引导去设置页，而非假装可用。
+- 逐平台配置存于 `~/.nexum/oauth2-config.json`（只保存与内置值不同的字段），`effective_config` 合并时校验
+  端点必须 `https://` 或本机 `http://127.0.0.1|localhost`，`tokenAuthMethod` 只能是 `none` /
+  `client_secret_post` / `client_secret_basic`。
+- 授权流程：`oauth2_start` 绑定回环随机端口、生成一次性 `state` 与 PKCE `code_verifier`；
+  `oauth2_poll` 轮询取回调（常量时间比较 `state`、回调路径必须等于配置的 `redirectPath`），用授权码换令牌、
+  拉资料、写凭据、建账号档案；`oauth2_cancel` 必须释放监听。前端轮询间隔 1.2s，关窗时调 `oauth2_cancel`。
+- 凭据写回：平台内置格式（`builtin_credential_file`，目前仅 Gemini CLI）或用户自定义 `credentialJson`
+  模板；文件已存在且 `settings::backup_enabled()` 为真时先备份到 `~/.nexum/backups/oauth2/<平台>/<时间>/`，
+  写回走 `fsutil::durable_write_str`。`uses_account_library`（WorkBuddy 与三个 CodeBuddy 平台）走
+  `accounts::save_collected`，其余 AI Agent 工具走 `tool_accounts::capture`；建档案失败只记 warning。
+  （这些分支为后端通用能力保留；在对应平台补齐配置与写回格式前，账号页不会暴露入口。）
+- **开放新平台前先做完**：在 `oauth2.rs` 补内置端点与 Scope + 原生凭据写回格式 + 单测，再登记
+  `OAUTH2_LOGIN_PLATFORM_IDS` 并补前端白名单测试；只配置了端点但没有可用客户端配置入口 / 写回格式的平台继续不放入口。
 
 ## 前端页面复用层（视图 + 适配器）
 
@@ -195,6 +239,31 @@ npm run build                             # 前端构建
   `SessionDedupDialog.tsx`，`ui.tsx` 的 `TabButtons` / `BadgeList` / `smallSelect`；不要在各页面重复定义 `errText` / `folderKey` 等 helper。
 - 前端单测用 Vitest（`npm test`），测试放 `tests/*.test.ts`，覆盖纯函数（`format.ts`、`platformManifest.ts`、
   `adapters/mappers.ts`）与适配器的筛选 / 排序 / 回退 / 确认文案；改动适配器逻辑时同步补测试。
+
+## WorkBuddy 自定义模型（`src-tauri/src/workbuddy_models.rs`）
+
+- 管理 WorkBuddy 的模型端点配置（上游中转站接入）：读写 `~/.workbuddy/models.json`（国内版）/
+  `~/.workbuddy-ai/models.json`（国际版），与客户端「设置 → 模型 → 自定义模型」同一份文件。
+  前端入口是 WorkBuddy 平台的「模型管理」页（`src/components/ModelsPage.tsx`，`App.tsx` 的 `Page = "models"`）。
+- **读-改-写必须保形**：顶层可能是数组或 `{ models: [...] }` 包装对象（其余键保留）；每条记录里未识别的字段
+  （本地模型 `local: true` 的 `modelPath` / `mmProjPath` 等）必须原样保留，不得整文件重写丢字段。
+  列表过滤只针对展示，写入以原始数组为准。
+- 字段语义：`id` 必填且不含空白 / 控制符；`url` 必填且仅 `http://` / `https://`；`apiKey` 键存在时写入或清空
+  （空串 / null = 清除），**键不存在 = 保留原值**；`api` 只允许 `""` 或 `"openai-responses"`；
+  `onlyReasoning` / `reasoning` 仅在 `supportsReasoning` 为真时保留，否则移除；`maxInputTokens` /
+  `maxOutputTokens` 为正整数或 `null`（移除）；`temperature` 0–2 或 `null`；名称缺省回退为 id、`vendor` 缺省
+  `Custom`。保存校验失败不得改动文件。
+- 地址口径与 WorkBuddy 客户端一致：未开 `useCustomProtocol` 时 `normalize_chat_url` 自动补一个
+  `/chat/completions`（保留 query/hash）；`models_url_for` 去掉尾部 `/chat/completions`、`/responses` 后拼 `/models`。
+- 写前备份必须走 `settings::backup_enabled()`：备份到 `~/.nexum/backups/workbuddy-models/<variant>/<时间>/models.json`，
+  关闭开关时不创建备份目录、返回 `backup: null`（与全局备份约定一致）。
+- **密钥不外泄**：列表只返回 `hasApiKey` + `apiKeyMasked`（前 3 后 4，短 key 全打码），绝不返回明文 `apiKey`；
+  上游探测 / 测试可以在后端用 `apiKeyFrom` 复用已保存到 models.json 的密钥，明文不出后端。
+- 上游命令：`workbuddy_models_fetch_upstream`（`GET /models`，解析 `{data}` / `{models}` / 数组，兼容字符串条目并去重）
+  与 `workbuddy_models_test`（Chat Completions 发 `max_tokens: 8` 的极短对话取回复摘要；`api = openai-responses`
+  时仅探测 `/models` 校验地址与密钥，不冒充对话测试）。批量导入 `workbuddy_models_batch_add` 跳过已存在 / 非法 id，
+  只在确有新增时写一次文件并只备一次份。
+- 单测在 `workbuddy_models::tests`（临时目录 + `settings::backup_override`，不碰真实用户目录）。
 
 ## 文档与记录
 
