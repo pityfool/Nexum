@@ -9,7 +9,7 @@ import {
   type Variant,
 } from "@/lib/api";
 import { createWorkbuddySpaceAdapter, spaceFolderCascadeNote } from "@/lib/adapters/workbuddySpaceAdapter";
-import { errText, formatTime } from "@/lib/format";
+import { errText, formatSessionTime } from "@/lib/format";
 import { useFeedback } from "@/lib/hooks";
 import { folderKey } from "@/lib/platformManifest";
 import { Badge, Button, Field, Modal, Notice, Spinner, Switch, TextButton, inputStyle } from "./ui";
@@ -247,7 +247,7 @@ function SpaceDetailDialog({
                     >
                       {ses.groupTitle ? <span>任务 · {ses.groupTitle}</span> : null}
                       {ses.cwdLabel ? <span>目录 · {ses.cwdLabel}</span> : null}
-                      <span>{formatTime(ses.lastActivityAt ?? ses.updatedAt)}</span>
+                      <span>{formatSessionTime(ses.lastActivityAt ?? ses.updatedAt)}</span>
                     </span>
                   </span>
                 </button>

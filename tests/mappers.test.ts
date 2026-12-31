@@ -203,37 +203,48 @@ describe("toolSessionRow", () => {
     expect(row.title).toBe("修复登录问题");
     expect(row.editable).toBe(true);
     expect(row.deleted).toBe(false);
-    expect(row.badges.map((b) => b.label)).toEqual(["chat", "claude"]);
+    expect(row.badges.map((b) => b.label)).toEqual(["claude"]);
     expect(row.meta[0]).toBe("主账号");
     expect(row.meta[1]).toBe("工作区 · proj");
     expect(row.meta[2]).toBe("12 条消息");
+    // 展示层不得出现内部类型 / 复合键 / 工作区哈希
+    expect(row.meta.join(" ")).not.toContain("chat");
+    expect(row.meta.join(" ")).not.toContain("abcdef12");
   });
 
   it("回收站与旧版索引徽章", () => {
     const row = toolSessionRow(toolSession({ deletedAt: 123, dbBacked: false }), true);
     expect(row.deleted).toBe(true);
-    expect(row.badges.map((b) => b.label)).toEqual(["chat", "claude", "回收站", "旧版索引"]);
+    expect(row.badges.map((b) => b.label)).toEqual(["claude", "回收站", "旧版索引"]);
     expect(row.badges.find((b) => b.label === "回收站")?.tone).toBe("danger");
   });
 
-  it("没有可编辑会话时不显示旧版索引徽章，且缺少目录时用短哈希", () => {
+  it("没有可编辑会话时不显示旧版索引徽章，且缺少目录时不暴露工作区哈希", () => {
     const row = toolSessionRow(
       toolSession({ dbBacked: false, cwdLabel: null, workspaceHash: "abcdef1234567890", messageCount: 0 }),
       false
     );
-    expect(row.badges.map((b) => b.label)).toEqual(["chat", "claude"]);
-    expect(row.meta[1]).toBe("工作区 · abcdef12…");
+    expect(row.badges.map((b) => b.label)).toEqual(["claude"]);
+    expect(row.meta[1]).toBe("未识别工作区");
+    expect(row.meta.join(" ")).not.toContain("abcdef12");
     expect(row.meta[2]).toBe("暂无消息");
   });
 });
 
 describe("agentSessionRow", () => {
-  it("映射工具名徽章与项目元信息", () => {
+  it("映射工具名徽章与项目元信息，不暴露原始 sid", () => {
     const row = agentSessionRow(agentSession());
     expect(row.badges).toEqual([{ label: "Claude Code", tone: "neutral" }]);
     expect(row.meta[0]).toBe("项目 · proj");
-    expect(row.meta[1]).toBe("sid-1234…");
+    expect(row.meta.join(" ")).not.toContain("sid-1234");
     expect(row.editable).toBe(true);
+  });
+
+  it("会话行时间保留原始时分秒", () => {
+    const row = agentSessionRow(
+      agentSession({ lastActiveAt: new Date(2020, 5, 7, 13, 45, 9).getTime() })
+    );
+    expect(row.meta[1]).toBe("2020-06-07 13:45:09");
   });
 
   it("回收站会话带回收站徽章并显示移入时间", () => {
@@ -241,7 +252,8 @@ describe("agentSessionRow", () => {
     expect(row.deleted).toBe(true);
     expect(row.badges.map((b) => b.label)).toEqual(["回收站", "Claude Code"]);
     expect(row.meta[0]).toBe("未识别项目目录");
-    expect(row.meta[3]).toContain("移入回收站");
+    expect(row.meta[2]).toContain("移入回收站");
+    expect(row.meta.join(" ")).not.toContain("sid-1234");
   });
 });
 
@@ -321,10 +333,10 @@ describe("cascadeHint", () => {
     expect(cascadeHint("已删除", { failed: [] } as never)).toBe("已删除");
   });
 
-  it("有失败会话时附带最多 3 条明细与总数", () => {
-    const cascade = { failed: ["s1", "s2", "s3", "s4", "s5"] } as never;
+  it("有失败会话时附带最多 3 条友文明细与总数", () => {
+    const cascade = { failed: ["未找到会话文件", "正文搬移失败", "恢复失败", "备份失败", "目录不可写"] } as never;
     const text = cascadeHint("已删除", cascade);
-    expect(text).toBe("已删除；仍有会话未能处理，可稍后重试：s1；s2；s3 等 5 条");
+    expect(text).toBe("已删除；仍有会话未能处理，可稍后重试：未找到会话文件；正文搬移失败；恢复失败 等 5 条");
   });
 });
 
@@ -428,7 +440,8 @@ describe("工具平台账号行", () => {
 
     const enc = toolAccountRow(account({ variant: "ai", plainToken: false, email: "" }), { current: false });
     expect(enc.badges.map((b) => b.label)).toEqual(["国际版", "加密凭据"]);
-    expect(enc.subtitle).toBe("u1");
+    expect(enc.subtitle).toBe("本机账号");
+    expect(enc.subtitle).not.toContain("u1");
     expect(enc.meta).toEqual([]);
     expect(enc.canSwitch).toBe(true);
     expect(enc.switchDisabledReason).toBeNull();

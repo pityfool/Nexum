@@ -62,6 +62,7 @@ fn all_platforms() -> Vec<PlatformDef> {
                 ("一键切换登录", true),
                 ("数据归属迁移", true),
                 ("按组去重", true),
+                ("模型管理（自定义模型 / 上游中转站）", true),
                 ("会话 / 空间 / 任务管理", true),
             ],
             locations: vec![
@@ -134,6 +135,7 @@ fn all_platforms() -> Vec<PlatformDef> {
                 ("读取当前登录账号", true),
                 ("一键切换账号", true),
                 ("关闭并重启 VS Code", true),
+                ("模型管理（自定义模型 / 上游中转站）", true),
                 ("会话管理（重命名 / 置顶 / 回收站）", true),
                 ("空间管理（工作目录归属 / 级联会话）", true),
             ],
@@ -530,6 +532,16 @@ fn all_platforms() -> Vec<PlatformDef> {
             locations: vec![("配置目录", "~/AppData/Roaming/Cursor")],
         },
     ]
+    .into_iter()
+    .map(|mut p| {
+        // 所有已适配平台统一开放模型管理：直接读写各自原生配置并支持多选批量操作。
+        if p.status == SUPPORTED && !p.capabilities.iter().any(|(name, _)| name.contains("模型管理")) {
+            p.capabilities
+                .push(("模型管理（原生配置 / 批量操作）", true));
+        }
+        p
+    })
+    .collect()
 }
 
 /// 全部平台 ID（含 planned，供 OAuth 2.0 配置等按平台维度展开）。
@@ -552,6 +564,8 @@ pub fn platforms_payload() -> Value {
                 "sessions": p.sessions,
                 "sessionSource": p.session_source,
                 "agentTool": p.agent_tool,
+                // 本机是否探测到该平台的用户数据（供「只显示有数据的应用」过滤侧边栏）。
+                "hasData": crate::app_detect::platform_has_data(p.id),
                 // 会话标题写回方式：native = 写回工具原始存储；overlay = 仅保存在 Nexum 本地覆盖层。
                 "titleWrite": if p.agent_tool {
                     json!(crate::agent_sessions::title_write_mode(p.id))
@@ -658,6 +672,12 @@ mod tests {
                 .any(|(name, d)| name.contains(needle) && *d == done)
         };
 
+        // 所有已适配平台均开放模型管理（按各自原生配置文件读写）
+        for p in list.iter().filter(|p| p["supported"].as_bool() == Some(true)) {
+            let id = p["id"].as_str().unwrap_or("");
+            assert!(has(id, "模型管理", true), "{id} 应声明模型管理能力");
+        }
+        assert!(!has("cursor", "模型管理", true), "未适配平台不应声明模型管理");
         // 19 个非 WorkBuddy 平台都有空间管理入口（按工作目录归属、级联会话）
         for id in [
             "codebuddy-ide", "codebuddy-cli", "vscode-codebuddy",

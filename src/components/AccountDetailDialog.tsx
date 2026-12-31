@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { api, type AccountItem, type AccountsPayload } from "@/lib/api";
 import { errText } from "@/lib/format";
 import { Avatar, Badge, Button, Field, Modal, Notice, Spinner, inputStyle } from "./ui";
-import { CopyIcon, ChevronDownIcon } from "./icons";
 
 export function AccountDetailDialog({
   account,
@@ -20,8 +19,6 @@ export function AccountDetailDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     if (!account) return;
@@ -29,8 +26,6 @@ export function AccountDetailDialog({
     setNote(account.note);
     setError(null);
     setConfirmRemove(false);
-    setAdvancedOpen(false);
-    setCopied(false);
   }, [account?.uid]);
 
   if (!account) return null;
@@ -74,16 +69,6 @@ export function AccountDetailDialog({
       setError(errText(e));
     } finally {
       setBusy(false);
-    }
-  }
-
-  async function copyUid() {
-    try {
-      await navigator.clipboard.writeText(account!.uid);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      setError("复制失败，请手动选中后复制");
     }
   }
 
@@ -174,40 +159,6 @@ export function AccountDetailDialog({
                 {busy ? <Spinner size={13} /> : null}
                 保存修改
               </Button>
-            </div>
-          ) : null}
-        </div>
-
-        {/* 高级信息（折叠，默认不打扰） */}
-        <div className="rounded-xl border" style={{ borderColor: "var(--border)" }}>
-          <button
-            type="button"
-            className="flex w-full items-center gap-2 px-3 py-2 text-left text-[12px]"
-            onClick={() => setAdvancedOpen((v) => !v)}
-            style={{ color: "var(--muted)" }}
-          >
-            <span className="flex-1 font-medium">高级信息</span>
-            <span className={advancedOpen ? "rotate-180 transition-transform" : "transition-transform"}>
-              <ChevronDownIcon size={14} />
-            </span>
-          </button>
-          {advancedOpen ? (
-            <div className="flex flex-col gap-2 border-t px-3 pb-3 pt-2.5" style={{ borderColor: "var(--border)" }}>
-              <div className="text-[11px]" style={{ color: "var(--muted)" }}>
-                账号 ID（用于排查问题或跨设备迁移，日常使用无需关注）
-              </div>
-              <div className="flex items-center gap-2">
-                <code
-                  className="min-w-0 flex-1 break-all rounded-lg px-2 py-1.5 font-mono text-[10.5px]"
-                  style={{ background: "var(--panel-2)", border: "1px solid var(--border)", color: "var(--muted)" }}
-                >
-                  {account.uid}
-                </code>
-                <Button size="sm" variant="soft" onClick={() => void copyUid()}>
-                  <CopyIcon size={13} />
-                  {copied ? "已复制" : "复制"}
-                </Button>
-              </div>
             </div>
           ) : null}
         </div>

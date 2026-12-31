@@ -32,7 +32,7 @@ Nexum 就是为这些场景做的一个桌面小工具：
 | 🔁 **一键切换账号** | 点「切换」就以目标账号身份重启 WorkBuddy；**默认顺便把本机所有账号的会话和空间合并到目标账号**，不想合并可以把开关关掉。 |
 | 🗂️ **更多 AI 应用的会话管理** | 侧栏「应用」内置 16 个会话来源（Claude Code、Codex、Gemini CLI、Copilot CLI、Qoder CLI、OpenCode、OpenClaw、Hermes、Pi、Oh My Pi、MiniMax Code、Kimi Code、DeepSeek Harness、Antigravity、Grok Build、ZCode），每个应用有独立入口与自己的「会话管理」：搜索、正文滚动懒加载、重命名（有原生标题字段的工具写回其原始会话存储，无字段的存本地覆盖层）、置顶、编辑所属空间（真正改写该工具原始会话存储里的工作目录）、回收站、恢复、彻底删除（先自动备份）与一键复制恢复命令；另带「空间管理」按工作目录归属并级联操作会话。 |
 | 👤 **统一的账号管理** | 16 个 AI 工具应用均带「账号管理」页（与 WorkBuddy 账号页同一套操作习惯）：捕获本机当前登录 / 配置为账号档案、一键切换（切换前自动备份当前文件、清理残留的旧登录文件）、重命名 / 备注、用当前状态更新快照、删除档案；列表只显示脱敏摘要，凭据仅保存在本机 `~/.nexum/`。 |
-| 🧠 **模型管理（WorkBuddy）** | 管理 WorkBuddy 自定义模型、完整接入上游中转站：新增 / 编辑 / 删除 `models.json` 条目（接口地址、API Key、Chat Completions / Responses 协议、工具调用 / 图片 / 推理能力、推理档位、上下文与 temperature），从上游 `GET /models` 拉取并批量导入，单个模型测试连通性；写前按备份开关自动备份、API Key 只显示脱敏摘要。 |
+| 🧠 **模型管理（WorkBuddy / VS Code CodeBuddy 插件）** | 管理自定义模型、完整接入上游中转站：新增 / 编辑 / 删除 `models.json` 条目（接口地址、API Key、Chat Completions / Responses 协议、工具调用 / 图片 / 推理能力、推理档位、上下文与 temperature），从上游 `GET /models` 拉取并批量导入，单个模型测试连通性；写前按备份开关自动备份、API Key 只显示脱敏摘要。 |
 | 📦 **跨平台迁移（规划中）** | 预留用于不同 AI 智能体平台之间的记录迁移（例如 WorkBuddy ↔ Codex / Claude Code），目前仍在开发中。 |
 | 🧩 **其它工具账号切换** | 侧边栏新增 **CodeBuddy IDE**、**CodeBuddy CLI**、**VS Code CodeBuddy 插件** 三个入口：检测安装与运行状态、读取当前登录账号，并把账号库里的账号一键切换到该工具。 |
 | 🧹 **会话去重** | 合并后出现重复会话？会话管理页有「去重」按钮，先预览要保留哪份、其余哪些会移入回收站，再一键处理。 |
@@ -140,25 +140,29 @@ Nexum 就是为这些场景做的一个桌面小工具：
 > 「切换」按钮置灰——这类账号仍可在 WorkBuddy 桌面端正常切换。
 > 切换只会改写对应工具的登录态，不会改动 WorkBuddy 的数据。
 
-### 模型管理（WorkBuddy 自定义模型 / 上游中转站）
+### 模型管理（WorkBuddy / VS Code CodeBuddy 插件自定义模型 / 上游中转站）
 
-左侧选择 **WorkBuddy** 后进入「**模型管理**」，这里读写的就是 WorkBuddy 客户端「设置 → 模型 → 自定义模型」
-使用的同一份 `models.json`（国内版 `~/.workbuddy/models.json`，国际版 `~/.workbuddy-ai/models.json`，
-页面顶部可切换档位）：
+左侧选择 **WorkBuddy** 或 **VS Code CodeBuddy 插件** 后进入「**模型管理**」，这里读写的就是对应产品
+「设置 → 模型 → 自定义模型」使用的同一份 `models.json`：
+
+- WorkBuddy 国内版 `~/.workbuddy/models.json`、国际版 `~/.workbuddy-ai/models.json`（页面顶部可切换档位）；
+- VS Code CodeBuddy 插件 `~/.codebuddy/models.json`（与插件同口径：`WORKBUDDY_CONFIG_DIR` 优先于
+  `CODEBUDDY_CONFIG_DIR`，均未设置时使用默认目录）。
 
 - **新增 / 编辑模型**：完整配置一个上游中转站模型——模型 ID、显示名称、厂商标记、接口地址、API Key、
   接口协议（Chat Completions / OpenAI Responses）、自定义协议开关（`useCustomProtocol`）、
   工具调用 / 图片 / 推理能力、仅推理模式、推理档位（默认档位、允许档位、是否允许关闭思考）、
   最大输入 / 输出 Tokens 与 `temperature`。
-  地址与 WorkBuddy 同口径：不开自定义协议时自动补全 `/chat/completions`（表单会实时预览实际请求地址）。
+  地址与客户端同口径：不开自定义协议时自动补全 `/chat/completions`（表单会实时预览实际请求地址）。
 - **从上游拉取**：填中转站地址（`https://relay.example.com/v1` 或完整 `/chat/completions`）与 API Key
   （可复用某个已有模型保存的密钥），请求 `GET <base>/models` 后勾选（支持搜索 / 全选）批量添加；
   已存在的模型 ID 自动跳过，新模型默认按「支持工具调用、Chat Completions」写入。
 - **测试连接**：对单个模型发一条极短对话（Chat Completions）或探测模型列表接口（Responses 协议），
   显示耗时、回复摘要或上游报错。
 - **安全与备份**：列表与返回只展示脱敏后的 API Key（`sk-…abcd`）；每次写入前按「操作前自动备份」开关
-  备份原文件到 `~/.nexum/backups/workbuddy-models/<档位>/<时间>/models.json`；编辑不会丢掉记录里
-  其它字段（本地模型的 `modelPath` 等原样保留）。修改后需重启 WorkBuddy 生效。
+  备份原文件到 `~/.nexum/backups/workbuddy-models/<档位>/<时间>/models.json`（WorkBuddy）或
+  `~/.nexum/backups/vscode-codebuddy-models/<时间>/models.json`（VS Code 插件）；编辑不会丢掉记录里
+  其它字段（本地模型的 `modelPath` 等原样保留）。修改后需重启对应产品生效。
 
 ### 跨平台迁移（规划中）
 

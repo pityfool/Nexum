@@ -2,7 +2,54 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [未发布] — 插件 5.1 兼容与旧会话迁移
+## [0.4.2] — 全平台模型管理 · 插件 5.1 兼容与数据迁移
+
+### 优化（会话时间显示到时分秒）
+
+- 会话列表 / 详情 / 正文 / 空间会话条目等统一改用 `formatSessionTime`：保留原始时间戳的时分秒
+  （如 `12-30 14:23:05`），不再把超过 24 小时的会话压成「MM-DD」；原始数据只有日期粒度（本地
+  00:00:00）时仍只显示日期。账号 / 空间 / 任务等非会话时间维持原有相对时间展示。
+
+### 修复（Codex 压缩会话解析）
+
+- 新版 Codex 默认把会话写成 zstd 压缩的 `~/.codex/sessions/**/*.jsonl.zst`，Nexum 原先只收集明文 `.jsonl`，
+  导致本机 269 个会话文件里只解析出 2 条、界面显示「本机还没有 Codex 的会话」。现补齐压缩 rollout 全链路：
+  扫描、头尾解析、正文加载、修改工作目录（保持 zstd 压缩写回）；列表扫描仅流式解压前 512KB（约 1.5s 完成 269 个文件），
+  同时补压缩会话单测与真实数据回归。
+
+### 新增（全平台适配原生模型管理）
+
+- 所有已适配平台统一开放「模型管理」：CodeBuddy 家族共用 `models.json`，其余 16 个平台按各自原生配置直改
+  （JSON / JSON5 / TOML / YAML / `.env`），支持新增 / 编辑 / 删除、多选全选、批量测试连接与批量删除。
+- 写前按备份开关统一备份到 `~/.nexum/backups/platform-models/<platform>/`；密钥只脱敏展示，
+  测试连接的明文密钥仅在后端读取。Claude / Gemini / Antigravity 单端点与 Qoder 别名管理限制如实提示。
+
+### 新增（所有模型管理支持多选批量操作）
+
+- WorkBuddy 国内 / 国际版与 VS Code CodeBuddy 插件的模型管理统一支持全选、逐项选择、批量测试连接与批量删除；批量删除一次校验、一次备份、一次写入，部分目标不存在时不修改文件。
+
+### 新增（VS Code CodeBuddy 插件模型管理）
+
+- VS Code CodeBuddy 插件新增「模型管理」入口，与 WorkBuddy 共用 `ModelsPage` 与后端模型核心：
+  新增 / 编辑 / 删除自定义模型、从上游 `GET /models` 批量导入、单模型连通测试、API Key 脱敏与操作前备份。
+- 后端把 `workbuddy_models.rs` 的路径解析抽象为 `ModelTarget`：`workbuddy-cn` / `workbuddy-ai` /
+  `vscode-codebuddy`；插件读写 `~/.codebuddy/models.json`，支持 `WORKBUDDY_CONFIG_DIR` /
+  `CODEBUDDY_CONFIG_DIR` 覆盖（前者优先），备份到 `~/.nexum/backups/vscode-codebuddy-models/<时间>/`。
+- 新增统一 `platform_models_*` 命令；旧 `workbuddy_models_*` 命令继续兼容。平台能力矩阵与文档同步更新。
+
+### 新增（侧边栏只显示有数据的应用）与更新入口去重
+
+- 设置 → 外观新增「侧边栏只显示有数据的应用」开关（默认关闭）：后端新增只读探测
+  `app_detect.rs::platform_has_data`（`providers::platforms_payload` 返回 `hasData`），按各平台用户数据目录 /
+  关键文件是否存在判断（WorkBuddy 识别 `workbuddy.db` / 登录态，Gemini CLI 与 Antigravity 共用 `~/.gemini`
+  但分别识别各自子目录，Claude Code 与 Codex 按会话数据识别：Claude Code 的
+  `projects/**/*.jsonl` / `sessions/` / `history.jsonl` / 旧版 `~/.claude.json`，Codex 的
+  `sessions/**/*.jsonl[.zst]` / `archived_sessions/` / `session_index.jsonl` / `history.jsonl`，
+  兼容 `projects/` 被清空但历史索引仍在的情况；空目录与 0 字节占位文件不误报）；
+  开启后应用栏只显示探测到数据的平台，切换开关时重新探测并保证当前选中项有效。
+- 去掉重复更新入口：设置页「关于 Nexum」不再放「检查更新」按钮（侧栏「应用更新」与底部版本卡已提供），
+  并修正过时的平台支持文案；「应用更新」页移除与设置 → 通用重复的「启动时自动检查更新」开关，
+  自动检查偏好统一收敛在「设置 → 通用」。
 
 ### 新增（OAuth 2.0 登录引擎，当前仅 Gemini CLI 开放入口）
 
@@ -117,6 +164,16 @@
   `agent_sessions_dedup_preview` / `agent_sessions_dedup_run`。
 - 回归基线：`cargo test --lib` 188 通过、`cargo check --all-targets` 通过、`npx tsc --noEmit` 通过、
   `npx vitest run` 72 通过、`npm run build` 通过。
+
+### 修复（用户可见界面不再暴露内部 ID / 哈希）
+
+- 会话列表与弹窗不再展示原始 `sid` 前 8 位、工作区哈希、内部会话类型（`chat` / `craft`）与账号 `uid`：
+  `agentSessionRow` 移除 sid meta，`toolSessionRow` 去掉 `shortHash` 回退与类型徽章（缺失目录显示「未识别工作区」），
+  账号列表副标题无邮箱 / 手机 / 备注时显示「本机账号」，工具账号详情移除「账号 UID」，WorkBuddy 账号详情
+  移除含账号 ID 的「高级信息」，Agent 账号详情副标题改为脱敏摘要，搜索提示不再引导按会话 ID 搜索。
+- 后端失败明细与空间正文搬移警告改为友好中文文案，不再拼接 `tool|sid`、5 段复合键、裸 `sid` 或冲突文件名；
+  前端照常展示失败条数与原因，但用户不会看到内部标识。
+- 新增映射层单测守卫（不出现 sid / 哈希 / uid / 内部类型），同步更新 `AGENTS.md` 文案约定。
 
 ### 修复（WorkBuddy 空间目录变更后会话目录不跟随）
 

@@ -35,7 +35,8 @@ Nexum 定位为「多 AI 智能体平台 · 账号、会话与空间管理面板
   ├─ auth_file.rs        登录态读写（WorkBuddy 按平台协议实现）
   ├─ accounts.rs         账号库（按 variant 分档）
   ├─ oauth.rs            OAuth 扫码登录（按平台登录协议实现）
-  ├─ workbuddy_models.rs WorkBuddy 自定义模型管理（models.json：上游中转站 CRUD / 上游模型列表 / 连通测试）
+  ├─ platform_models.rs 全平台原生模型管理（各 CLI/Agent 原生 JSON / TOML / YAML / .env 配置直改与批量操作）
+  ├─ workbuddy_models.rs 自定义模型管理（WorkBuddy / VS Code CodeBuddy 插件共用 models.json：上游中转站 CRUD / 上游模型列表 / 连通测试）
   ├─ switch.rs           一键切换 / 切换并迁移（通用流程）
   ├─ migrate.rs          迁移执行（按平台数据模型实现）
   ├─ dedup.rs            WorkBuddy 按关联组 / 正文指纹去重
@@ -205,7 +206,7 @@ Pi、Oh My Pi、Kimi Code、Grok Build 暂无官方图标素材，**不在仓库
 | WorkBuddy（国际版） | `~/.workbuddy-ai`（`auth/workbuddy-desktop-ai.info`） | 同上 | 同上 |
 | CodeBuddy IDE | `%APPDATA%\CodeBuddy CN` / `%APPDATA%\CodeBuddy`（`User\globalStorage\state.vscdb`，Safe Storage 加密） | `%LOCALAPPDATA%\CodeBuddyExtension\Data\<uid>\CodeBuddyIDE\`（旧版 `history/<wsHash>/<cid>/messages/*.json` + `index.json`；插件 5.1 起为 `codebuddy.db` 索引 + `~/.codebuddy/projects/<cwd编码>/<cid>.jsonl` 正文） | 空间按工作目录归属（`tool-spaces.json`）；软删写 `codebuddy.db.deleted_at`，彻底删除同时清理 5.1 jsonl |
 | CodeBuddy CLI | `~/.codebuddy/settings.json`（`env.CODEBUDDY_AUTH_TOKEN`）、`~/.codebuddy-rotate/state.json`、`~/.codebuddy/local_storage` | `~/.codebuddy/projects/<编码 cwd>/<sid>.jsonl`、`<sid>/` 侧目录、`~/.codebuddy/file-history/<sid>/` | 软删移文件到 `~/.nexum/trash/tool-sessions-cli/` |
-| VS Code CodeBuddy 插件 | `%APPDATA%\Code`（`User\globalStorage\state.vscdb`，key `Tencent-Cloud.coding-copilot.new.accessToken`） | `%LOCALAPPDATA%\CodeBuddyExtension\Data\<uid>\VSCode\`（同 IDE 结构） | 同 IDE |
+| VS Code CodeBuddy 插件 | `%APPDATA%\Code`（`User\globalStorage\state.vscdb`，key `Tencent-Cloud.coding-copilot.new.accessToken`）；自定义模型 `~/.codebuddy/models.json`（`WORKBUDDY_CONFIG_DIR` / `CODEBUDDY_CONFIG_DIR` 可覆盖，前者优先） | `%LOCALAPPDATA%\CodeBuddyExtension\Data\<uid>\VSCode\`（同 IDE 结构） | 同 IDE |
 | Claude Code | `~/.claude`（`.credentials.json` / `config.json` / `settings.json`，账号信息 `~/.claude.json`） | `~/.claude/projects/<project_slug>/<sid>.jsonl`（+ 同名侧目录） | 改工作目录搬桶；文件型回收站 |
 | Codex | `~/.codex`（`auth.json` / `config.toml`） | `~/.codex/sessions/**/*.jsonl`、`~/.codex/archived_sessions` | 改工作目录写 rollout `cwd`；文件型回收站 |
 | Gemini CLI | `~/.gemini`（`.env` / `settings.json` / `oauth_creds.json` / `google_accounts.json`） | `~/.gemini/tmp/<sha256(cwd)>/chats/session-*.json(.jsonl)` + `.project_root` | 改工作目录按新目录 sha256 建桶并搬 chats |

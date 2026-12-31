@@ -286,14 +286,11 @@ function ToolAccountDetailDialog({
           <div className="min-w-0">
             <div className="truncate text-[13px] font-medium">{a.name}</div>
             <div className="truncate text-[11.5px]" style={{ color: "var(--muted)" }}>
-              {a.email || a.phone || a.note || a.uid}
+              {a.email || a.phone || a.note || "本机账号"}
             </div>
           </div>
         </div>
         <div className="flex flex-col gap-1">
-          <StateLine label="账号 UID">
-            <Mono>{a.uid}</Mono>
-          </StateLine>
           <StateLine label="邮箱">{a.email || "—"}</StateLine>
           <StateLine label="手机">{a.phone || "—"}</StateLine>
           <StateLine label="备注">{a.note || "—"}</StateLine>

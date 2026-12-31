@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   api,
+  type ModelTarget,
   type ModelTestResult,
   type UpstreamModelList,
   type Variant,
@@ -97,7 +98,7 @@ function formFromModel(m: WorkbuddyModelItem): FormState {
   };
 }
 
-/** 与后端 / WorkBuddy 同口径的地址归一，用于表单里实时预览实际请求地址。 */
+/** 与后端同口径的地址归一，用于表单里实时预览实际请求地址。 */
 function normalizeChatUrl(raw: string): string {
   const t = raw.trim();
   const idx = t.search(/[?#]/);
@@ -143,8 +144,10 @@ function ToggleRow({
 
 type TestState = { kind: "pending" } | { kind: "ok" | "error"; text: string };
 
-export function ModelsPage() {
+export function ModelsPage({ platform = "workbuddy" }: { platform?: "workbuddy" | "vscode-codebuddy" }) {
   const [variant, setVariant] = useState<Variant>("cn");
+  const target: ModelTarget = platform === "vscode-codebuddy" ? "vscode-codebuddy" : `workbuddy-${variant}`;
+  const productName = platform === "vscode-codebuddy" ? "VS Code CodeBuddy 插件" : "WorkBuddy";
   const [data, setData] = useState<WorkbuddyModelsPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -159,8 +162,11 @@ export function ModelsPage() {
   const [form, setForm] = useState<FormState>(emptyForm);
   const [formError, setFormError] = useState<string | null>(null);
 
-  // 删除确认
+  // 删除确认（单选 / 批量共用）
   const [deleteTarget, setDeleteTarget] = useState<WorkbuddyModelItem | null>(null);
+  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [batchBusy, setBatchBusy] = useState(false);
 
   // 从上游拉取
   const [importOpen, setImportOpen] = useState(false);
@@ -185,8 +191,10 @@ export function ModelsPage() {
     setEditOpen(false);
     setImportOpen(false);
     setDeleteTarget(null);
+    setBatchDeleteOpen(false);
+    setSelected(new Set());
     api
-      .workbuddyModelsList(variant)
+      .platformModelsList(target)
       .then((r) => {
         if (alive) setData(r);
       })
@@ -202,16 +210,17 @@ export function ModelsPage() {
     return () => {
       alive = false;
     };
-  }, [variant]);
+  }, [target]);
 
   const reload = useCallback(async () => {
     try {
-      const r = await api.workbuddyModelsList(variant);
+      const r = await api.platformModelsList(target);
       setData(r);
+      setSelected((prev) => new Set([...prev].filter((id) => r.models.some((m) => m.id === id))));
     } catch (e) {
       setError(errText(e));
     }
-  }, [variant]);
+  }, [target]);
 
   function applyMutation(res: {
     message: string;
@@ -219,12 +228,32 @@ export function ModelsPage() {
     payload: WorkbuddyModelsPayload;
   }) {
     setData(res.payload);
+    setSelected(new Set());
+    setBatchDeleteOpen(false);
     setHint(res.message);
     setError(null);
     setBackup(res.backup);
   }
 
   const models = useMemo(() => data?.models ?? [], [data]);
+  const selectedModels = useMemo(
+    () => models.filter((m) => selected.has(m.id)),
+    [models, selected]
+  );
+  const allSelected = models.length > 0 && selectedModels.length === models.length;
+
+  function toggleSelected(id: string) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleSelectAll() {
+    setSelected(allSelected ? new Set() : new Set(models.map((m) => m.id)));
+  }
   const keyedModels = useMemo(() => models.filter((m) => m.hasApiKey), [models]);
   const existingIds = useMemo(() => new Set(models.map((m) => m.id)), [models]);
 
@@ -313,7 +342,7 @@ export function ModelsPage() {
     setBusy(true);
     setFormError(null);
     try {
-      const res = await api.workbuddyModelsSave(variant, built.model, editing?.id ?? null);
+      const res = await api.platformModelsSave(target, built.model, editing?.id ?? null);
       applyMutation(res);
       setEditOpen(false);
     } catch (e) {
@@ -327,7 +356,7 @@ export function ModelsPage() {
     if (!deleteTarget) return;
     setBusy(true);
     try {
-      const res = await api.workbuddyModelsDelete(variant, deleteTarget.id);
+      const res = await api.platformModelsDelete(target, deleteTarget.id);
       applyMutation(res);
       setDeleteTarget(null);
     } catch (e) {
@@ -338,11 +367,44 @@ export function ModelsPage() {
     }
   }
 
+  async function batchDeleteModels() {
+    if (selectedModels.length === 0) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.platformModelsBatchDelete(
+        target,
+        selectedModels.map((m) => m.id)
+      );
+      applyMutation(res);
+    } catch (e) {
+      setError(errText(e));
+      setBatchDeleteOpen(false);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function batchTestModels() {
+    const chosen = selectedModels.filter((m) => m.url);
+    if (chosen.length === 0) {
+      setError("所选模型均未设置接口地址，无法测试");
+      return;
+    }
+    setBatchBusy(true);
+    setError(null);
+    for (const m of chosen) {
+      await testModel(m);
+    }
+    setBatchBusy(false);
+    setHint(`已测试 ${chosen.length} 个模型，结果见各模型卡片`);
+  }
+
   async function testModel(m: WorkbuddyModelItem) {
     setTests((t) => ({ ...t, [m.id]: { kind: "pending" } }));
     try {
-      const r: ModelTestResult = await api.workbuddyModelsTest(
-        variant,
+      const r: ModelTestResult = await api.platformModelsTest(
+        target,
         m.url,
         m.id,
         m.useCustomProtocol,
@@ -400,7 +462,7 @@ export function ModelsPage() {
     setImpLoading(true);
     setImpError(null);
     try {
-      const r = await api.workbuddyModelsFetchUpstream(variant, url, apiKey, apiKeyFrom);
+      const r = await api.platformModelsFetchUpstream(target, url, apiKey, apiKeyFrom);
       setImpResult(r);
       setImpSelected(new Set());
     } catch (e) {
@@ -433,8 +495,8 @@ export function ModelsPage() {
     setImpAdding(true);
     setImpError(null);
     try {
-      const res = await api.workbuddyModelsBatchAdd(
-        variant,
+      const res = await api.platformModelsBatchAdd(
+        target,
         chosen.map((m) => ({ id: m.id })),
         template,
         apiKeyFrom
@@ -486,20 +548,52 @@ export function ModelsPage() {
       <Card className="flex flex-col gap-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
-            <Segmented
-              value={variant}
-              options={[
-                { value: "cn", label: "国内版" },
-                { value: "ai", label: "国际版" },
-              ]}
-              onChange={(v) => setVariant(v)}
-            />
+            {platform === "workbuddy" ? (
+              <Segmented
+                value={variant}
+                options={[
+                  { value: "cn", label: "国内版" },
+                  { value: "ai", label: "国际版" },
+                ]}
+                onChange={(v) => setVariant(v)}
+              />
+            ) : null}
+            {models.length > 0 ? (
+              <label className="flex cursor-pointer items-center gap-1.5 text-[11.5px]">
+                <input type="checkbox" checked={allSelected} onChange={toggleSelectAll} />
+                全选
+              </label>
+            ) : null}
+            {selectedModels.length > 0 ? <Badge tone="accent">已选 {selectedModels.length} 个</Badge> : null}
             <Badge tone="neutral">共 {data?.count ?? 0} 个模型</Badge>
             {data && data.localCount > 0 ? (
               <Badge tone="neutral">本地模型 {data.localCount}</Badge>
             ) : null}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {selectedModels.length > 0 ? (
+              <>
+                <TextButton onClick={toggleSelectAll}>{allSelected ? "取消全选" : "全选"}</TextButton>
+                <Button
+                  variant="soft"
+                  size="sm"
+                  onClick={() => void batchTestModels()}
+                  disabled={batchBusy}
+                >
+                  {batchBusy ? <Spinner size={13} /> : null}
+                  {batchBusy ? "测试中…" : `批量测试连接（${selectedModels.length}）`}
+                </Button>
+                <Button
+                  variant="soft"
+                  size="sm"
+                  onClick={() => setBatchDeleteOpen(true)}
+                  disabled={batchBusy || busy}
+                >
+                  <TrashIcon size={13} />
+                  批量删除（{selectedModels.length}）
+                </Button>
+              </>
+            ) : null}
             <TextButton onClick={() => void reload()} disabled={loading}>
               刷新
             </TextButton>
@@ -517,12 +611,12 @@ export function ModelsPage() {
           <span>
             配置文件：
             <span className="font-mono break-all">{data ? shortPath(data.file) : "…"}</span>
-            （与 WorkBuddy「设置 → 模型 → 自定义模型」读写同一份 models.json）
+            （与 {productName}「设置 → 模型 → 自定义模型」读写同一份 models.json）
           </span>
           <span>
             模型按 OpenAI 兼容协议接入上游中转站：填写接口地址（未开启自定义协议时自动补全
-            /chat/completions）与 API Key，即可在 WorkBuddy 模型列表中选择使用；写入前按「操作前自动备份」开关备份原文件，修改后请重启
-            WorkBuddy 生效。
+            /chat/completions）与 API Key，即可在 {productName} 模型列表中选择使用；写入前按「操作前自动备份」开关备份原文件，修改后请重启
+            {productName} 生效。
           </span>
         </div>
       </Card>
@@ -553,7 +647,7 @@ export function ModelsPage() {
           <div className="text-[13px] font-semibold">还没有自定义模型</div>
           <p className="max-w-[440px] text-[11.5px] leading-relaxed" style={{ color: "var(--muted)" }}>
             可以手动「新增模型」，或点「从上游拉取」填入中转站地址与 API Key 后批量导入可用模型。
-            保存后会写入当前档位的 models.json，在 WorkBuddy 里即可选用。
+            保存后会写入{platform === "workbuddy" ? "当前档位的" : ""} models.json，在 {productName} 里即可选用。
           </p>
           <div className="mt-1 flex items-center gap-2">
             <Button size="sm" variant="soft" onClick={openImport}>
@@ -573,6 +667,14 @@ export function ModelsPage() {
         return (
           <Card key={m.id} className="flex flex-col gap-2.5">
             <div className="flex items-start justify-between gap-3">
+              <div className="flex min-w-0 items-start gap-2">
+                <input
+                  type="checkbox"
+                  className="mt-1"
+                  checked={selected.has(m.id)}
+                  onChange={() => toggleSelected(m.id)}
+                  aria-label={`选择模型 ${m.name}`}
+                />
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="truncate text-[13px] font-semibold">{m.name}</span>
@@ -595,6 +697,7 @@ export function ModelsPage() {
                     自定义协议：地址原样使用
                   </div>
                 ) : null}
+              </div>
               </div>
             </div>
 
@@ -649,6 +752,34 @@ export function ModelsPage() {
           </Card>
         );
       })}
+
+      <Modal
+        open={batchDeleteOpen}
+        onClose={() => !busy && setBatchDeleteOpen(false)}
+        title={`批量删除 ${selectedModels.length} 个模型`}
+        subtitle="仅删除所选模型配置，不影响其它模型；写前会按备份开关自动备份。"
+        dismissible={!busy}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setBatchDeleteOpen(false)} disabled={busy}>
+              取消
+            </Button>
+            <Button variant="danger" onClick={() => void batchDeleteModels()} disabled={busy}>
+              {busy ? <Spinner size={13} /> : null}
+              确认批量删除
+            </Button>
+          </>
+        }
+      >
+        <div className="flex max-h-64 flex-col gap-1.5 overflow-auto">
+          {selectedModels.map((m) => (
+            <div key={m.id} className="flex items-center justify-between gap-3 text-[12px]">
+              <span className="truncate">{m.name}</span>
+              {m.local ? <Badge tone="warn">本地模型</Badge> : null}
+            </div>
+          ))}
+        </div>
+      </Modal>
 
       {/* ============ 新增 / 编辑模型 ============ */}
       <Modal
@@ -710,7 +841,7 @@ export function ModelsPage() {
           </Field>
 
           <div className="grid grid-cols-2 gap-3">
-            <Field label="厂商标记" hint="WorkBuddy 列表里分组显示用，中转站一般填 Custom">
+            <Field label="厂商标记" hint="模型列表里分组显示用，中转站一般填 Custom">
               <input
                 value={form.vendor}
                 onChange={(e) => patchForm({ vendor: e.target.value })}
@@ -896,7 +1027,7 @@ export function ModelsPage() {
         open={importOpen}
         onClose={() => !impLoading && !impAdding && setImportOpen(false)}
         title="从上游拉取模型"
-        subtitle="请求中转站的模型列表接口（GET &lt;base&gt;/models），勾选后批量添加到当前档位"
+        subtitle="请求中转站的模型列表接口（GET &lt;base&gt;/models），勾选后批量添加到当前模型配置"
         width={580}
         dismissible={!impLoading && !impAdding}
         footer={

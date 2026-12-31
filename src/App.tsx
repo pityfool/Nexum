@@ -12,6 +12,7 @@ import { AgentAccountsPanel } from "@/components/AgentAccountsPanel";
 import { AgentSessionsPage } from "@/components/AgentSessionsPage";
 import { CrossMigratePanel } from "@/components/CrossMigratePanel";
 import { ModelsPage } from "@/components/ModelsPage";
+import { NativeModelsPage } from "@/components/NativeModelsPage";
 import { PlatformSoon } from "@/components/PlatformSoon";
 import { SessionsPage } from "@/components/SessionsPage";
 import { SettingsPage } from "@/components/SettingsPage";
@@ -61,7 +62,7 @@ const PAGE_META: Record<Page, { title: string; desc: string }> = {
   accounts: { title: "账号管理", desc: "管理你的账号：OAuth 扫码添加、导入导出，或一键切换登录" },
   models: {
     title: "模型管理",
-    desc: "管理 WorkBuddy 自定义模型：上游中转站的接口地址、API Key、协议、能力与上下文参数",
+    desc: "管理自定义模型：上游中转站的接口地址、API Key、协议、能力与上下文参数",
   },
   cross: { title: "跨平台迁移", desc: "把会话记录与项目分组在不同 AI 智能体平台之间迁移（例如 WorkBuddy ↔ Codex），规划中" },
   sessions: { title: "会话管理", desc: "查看、搜索、改标题、置顶、换空间 / 任务分组，软删可恢复" },
@@ -142,7 +143,12 @@ export default function App() {
   }, []);
 
   async function changeSettings(
-    patch: Partial<Pick<SettingsPayload, "theme" | "checkUpdatesOnStart" | "backupBeforeWrite" | "proxy">>
+    patch: Partial<
+      Pick<
+        SettingsPayload,
+        "theme" | "checkUpdatesOnStart" | "backupBeforeWrite" | "onlyShowDetectedApps" | "proxy"
+      >
+    >
   ) {
     try {
       const next = await api.updateSettings(patch);
@@ -155,6 +161,28 @@ export default function App() {
       return settings;
     }
   }
+
+  const onlyShowDetectedApps = !!settings?.onlyShowDetectedApps;
+  // 侧边栏应用栏：开关开启时只显示本机探测到用户数据的平台；关闭时保持全量展示。
+  const visiblePlatforms = useMemo(
+    () => (onlyShowDetectedApps ? platforms.filter((p) => p.hasData) : platforms),
+    [platforms, onlyShowDetectedApps]
+  );
+
+  // 开关切换时重新探测一次本机数据，并保证当前选中的应用仍在可见列表里。
+  useEffect(() => {
+    if (!onlyShowDetectedApps) return;
+    api.platformsList().then((r) => setPlatforms(r.platforms)).catch(() => {});
+  }, [onlyShowDetectedApps]);
+
+  useEffect(() => {
+    if (!onlyShowDetectedApps || !platforms.length) return;
+    const visible = platforms.filter((p) => p.hasData);
+    if (visible.length > 0 && !visible.some((p) => p.id === activeId)) {
+      setActiveId(visible[0].id);
+      setPage("accounts");
+    }
+  }, [platforms, onlyShowDetectedApps, activeId]);
 
   const active = useMemo(() => platforms.find((p) => p.id === activeId) || null, [platforms, activeId]);
   const isToolPlatform = !!active && isToolPlatformId(active.id);
@@ -200,7 +228,7 @@ export default function App() {
           应用
         </div>
         <nav className="flex w-full flex-col items-center gap-0.5">
-          {platforms.map((p) => {
+          {visiblePlatforms.map((p) => {
             const on = p.id === activeId;
             return (
               <button
@@ -226,6 +254,15 @@ export default function App() {
             );
           })}
         </nav>
+        {onlyShowDetectedApps && visiblePlatforms.length === 0 ? (
+          <div
+            className="mt-3 px-1 text-center text-[9.5px] leading-relaxed"
+            style={{ color: "var(--muted)" }}
+            title="未检测到任何应用数据，可在「设置 → 外观」关闭该过滤"
+          >
+            未检测到应用数据，可在设置中关闭过滤
+          </div>
+        ) : null}
       </aside>
 
       {/* ================= 二级侧栏：当前应用的导航 ================= */}
@@ -307,6 +344,12 @@ export default function App() {
                       onClick={() => setPage("accounts")}
                     />
                   ) : null}
+                  <NavItem
+                    icon={<ModelIcon size={15} />}
+                    label="模型管理"
+                    active={page === "models"}
+                    onClick={() => setPage("models")}
+                  />
                   {active.sessions ? (
                     <NavItem
                       icon={<ChatIcon size={15} />}
@@ -436,8 +479,15 @@ export default function App() {
               <AgentAccountsPanel key={active.id} platformId={active.id} />
             ) : null}
 
-            {page === "models" && activeId === "workbuddy" && active?.supported ? (
-              <ModelsPage />
+            {page === "models" && active?.supported && active ? (
+              activeId === "workbuddy" || activeId === "vscode-codebuddy" ? (
+                <ModelsPage
+                  key={activeId}
+                  platform={activeId === "vscode-codebuddy" ? "vscode-codebuddy" : "workbuddy"}
+                />
+              ) : (
+                <NativeModelsPage key={activeId} platform={activeId} productName={active.name} />
+              )
             ) : null}
 
             {page === "cross" ? <CrossMigratePanel platforms={platforms} /> : null}
@@ -475,11 +525,7 @@ export default function App() {
             ) : null}
 
             {page === "settings" && settings ? (
-              <SettingsPage
-                settings={settings}
-                onChange={changeSettings}
-                onOpenUpdates={() => setPage("updates")}
-              />
+              <SettingsPage settings={settings} onChange={changeSettings} />
             ) : null}
 
             {page === "updates" && settings ? (
@@ -488,7 +534,6 @@ export default function App() {
                 update={update}
                 checking={checkingUpdate}
                 onCheck={() => void runCheckUpdate(false)}
-                onToggleAuto={(v) => void changeSettings({ checkUpdatesOnStart: v })}
               />
             ) : null}
 

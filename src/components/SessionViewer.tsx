@@ -1,5 +1,5 @@
 import { api, type SessionItem, type Variant } from "@/lib/api";
-import { formatTime } from "@/lib/format";
+import { formatSessionTime } from "@/lib/format";
 import { Badge, Button, Modal, Notice } from "./ui";
 import { TranscriptViewer } from "./TranscriptViewer";
 
@@ -21,7 +21,7 @@ export function SessionViewer({
     session.spaceName ? `空间 · ${session.spaceName}` : "未归入空间",
     session.groupTitle ? `任务 · ${session.groupTitle}` : null,
     session.cwdLabel ? `目录 · ${session.cwdLabel}` : null,
-    formatTime(session.lastActivityAt ?? session.updatedAt),
+    formatSessionTime(session.lastActivityAt ?? session.updatedAt),
   ]
     .filter(Boolean)
     .join(" · ");

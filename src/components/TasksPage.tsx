@@ -8,7 +8,7 @@ import {
   type TaskGroupMember,
   type Variant,
 } from "@/lib/api";
-import { errText, formatTime } from "@/lib/format";
+import { errText, formatSessionTime, formatTime } from "@/lib/format";
 import { Badge, Button, Card, Field, Modal, Notice, Spinner, TextButton, inputStyle } from "./ui";
 import { ScopeBar, useAccountScope } from "./AccountScope";
 import { ChecklistIcon, PlusIcon } from "./icons";
@@ -415,7 +415,7 @@ function CreateTaskGroupDialog({
                     <span className="mt-0.5 flex flex-wrap gap-x-2 text-[11px]" style={{ color: "var(--muted)" }}>
                       <span>{s.spaceName ? `空间 · ${s.spaceName}` : "未归入空间"}</span>
                       {s.groupTitle ? <span>已在「{s.groupTitle}」</span> : null}
-                      <span>{formatTime(s.lastActivityAt ?? s.updatedAt)}</span>
+                      <span>{formatSessionTime(s.lastActivityAt ?? s.updatedAt)}</span>
                     </span>
                   </span>
                 </label>

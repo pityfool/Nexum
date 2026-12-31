@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bytesText, errText, formatTime, shortHash, shortPath } from "@/lib/format";
+import { bytesText, errText, formatSessionTime, formatTime, shortPath } from "@/lib/format";
 
 describe("format.ts", () => {
   it("formatTime 处理空值与非法时间", () => {
@@ -26,14 +26,24 @@ describe("format.ts", () => {
     expect(formatTime(old)).toBe(`${now.getFullYear() - 1}-06-07`);
   });
 
+  it("formatSessionTime 保留原始时分秒，日期粒度不补时钟", () => {
+    const now = new Date();
+    expect(formatSessionTime(0)).toBe("");
+    expect(formatSessionTime(null)).toBe("");
+    // 当年带时分秒（补零）
+    const withClock = new Date(now.getFullYear(), 0, 2, 9, 5, 3).getTime();
+    expect(formatSessionTime(withClock)).toBe("01-02 09:05:03");
+    // 跨年带时分秒
+    const old = new Date(now.getFullYear() - 1, 5, 7, 23, 59, 58).getTime();
+    expect(formatSessionTime(old)).toBe(`${now.getFullYear() - 1}-06-07 23:59:58`);
+    // 只有日期粒度（本地 00:00:00）不补时钟
+    const dateOnly = new Date(now.getFullYear() - 1, 5, 7, 0, 0, 0).getTime();
+    expect(formatSessionTime(dateOnly)).toBe(`${now.getFullYear() - 1}-06-07`);
+  });
+
   it("errText 把任意异常转成字符串", () => {
     expect(errText("出错了")).toBe("出错了");
     expect(errText(42)).toBe("42");
-  });
-
-  it("shortHash 长度不超过 10 时原样返回，超过时截断为前 8 位加省略号", () => {
-    expect(shortHash("1234567890")).toBe("1234567890");
-    expect(shortHash("12345678901")).toBe("12345678…");
   });
 
   it("bytesText 按 B / KB / MB 格式化", () => {

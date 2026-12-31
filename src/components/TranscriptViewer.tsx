@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { TranscriptMessage, TranscriptPage, TranscriptQuestion } from "@/lib/api";
-import { errText, formatTime } from "@/lib/format";
+import { errText, formatSessionTime } from "@/lib/format";
 import { Badge, Notice, Spinner } from "./ui";
 
 /**
@@ -295,7 +295,7 @@ export function TranscriptViewer({
               >
                 <div className="flex items-center gap-2 text-[11px]" style={{ color: "var(--muted)" }}>
                   <Badge tone={isUser ? "accent" : "neutral"}>{label}</Badge>
-                  {m.timestamp ? <span>{formatTime(m.timestamp)}</span> : null}
+                  {m.timestamp ? <span>{formatSessionTime(m.timestamp)}</span> : null}
                 </div>
                 <div
                   className="whitespace-pre-wrap break-words rounded-xl border px-3.5 py-2 text-[12.5px] leading-relaxed transition-shadow"

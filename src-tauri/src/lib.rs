@@ -1,5 +1,6 @@
 mod accounts;
 mod agent_sessions;
+mod app_detect;
 mod auth;
 mod auth_file;
 mod codebuddy_cli;
@@ -31,6 +32,7 @@ mod tool_spaces;
 mod updates;
 mod vscode_ext;
 mod workbuddy_models;
+mod platform_models;
 
 pub fn run() {
     tauri::Builder::default()
@@ -153,7 +155,20 @@ pub fn run() {
             commands::tool_space_purge,
             commands::tool_spaces_merge_duplicates,
             commands::tool_space_probe,
-            // WorkBuddy 自定义模型（上游中转站接入）
+            // 全平台原生模型配置管理
+            commands::native_platform_models_list,
+            commands::native_platform_models_save,
+            commands::native_platform_models_batch_delete,
+            commands::native_platform_models_test,
+            // 自定义模型（WorkBuddy / VS Code CodeBuddy 插件）
+            commands::platform_models_list,
+            commands::platform_models_save,
+            commands::platform_models_delete,
+            commands::platform_models_batch_delete,
+            commands::platform_models_batch_add,
+            commands::platform_models_fetch_upstream,
+            commands::platform_models_test,
+            // 兼容旧命令：WorkBuddy 档位值（cn / ai）
             commands::workbuddy_models_list,
             commands::workbuddy_models_save,
             commands::workbuddy_models_delete,

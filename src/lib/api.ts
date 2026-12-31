@@ -200,6 +200,8 @@ export interface PlatformInfo {
   sessionSource: string;
   /** 是否属于 16 个 AI 工具会话资产（走 agent_sessions 引擎）。 */
   agentTool: boolean;
+  /** 本机是否探测到该平台的用户数据（「只显示有数据的应用」按此过滤）。 */
+  hasData: boolean;
   /** 会话标题写回方式：native = 写回工具原始存储；overlay = 仅本地覆盖层；非 agent 平台为 null。 */
   titleWrite: "native" | "overlay" | null;
   variants: { id: string; label: string }[];
@@ -215,6 +217,8 @@ export interface SettingsPayload {
   theme: Theme;
   checkUpdatesOnStart: boolean;
   backupBeforeWrite: boolean;
+  /** 侧边栏应用栏只显示本机探测到用户数据的应用。 */
+  onlyShowDetectedApps: boolean;
   proxy: string;
   appVersion: string;
   repoUrl: string;
@@ -923,7 +927,43 @@ export interface AgentAccountActionResult {
   payload: AgentAccountsPayload;
 }
 
-/** WorkBuddy 自定义模型（models.json 条目，API Key 仅返回脱敏摘要）。 */
+/** 模型配置目标：WorkBuddy 国内 / 国际版，或 VS Code CodeBuddy 插件。 */
+export type ModelTarget = "workbuddy-cn" | "workbuddy-ai" | "vscode-codebuddy";
+
+/** 自定义模型（models.json 条目，API Key 仅返回脱敏摘要；WorkBuddy 与 VS Code 插件共用格式）。 */
+/** 全平台原生模型配置项（直接对应各平台自己的配置文件）。 */
+export interface NativeModelItem {
+  id: string;
+  name: string;
+  provider: string;
+  url: string;
+  hasApiKey: boolean;
+  apiKeyMasked: string;
+  protocol: string;
+  raw: Record<string, unknown>;
+}
+
+export interface NativeModelsPayload {
+  platform: string;
+  file: string;
+  exists: boolean;
+  format: "json" | "jsonc" | "toml" | "yaml";
+  singleEndpoint: boolean;
+  note: string;
+  count: number;
+  models: NativeModelItem[];
+}
+
+export interface NativeModelDraft {
+  id: string;
+  name?: string;
+  provider?: string;
+  url?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  protocol?: string;
+}
+
 export interface WorkbuddyModelItem {
   id: string;
   name: string;
@@ -953,7 +993,7 @@ export interface WorkbuddyModelItem {
 }
 
 export interface WorkbuddyModelsPayload {
-  variant: Variant;
+  variant: string;
   file: string;
   exists: boolean;
   count: number;
@@ -1048,47 +1088,74 @@ export const api = {
       { platform, uid }
     ),
 
-  // WorkBuddy 自定义模型（models.json / 上游中转站接入）
-  workbuddyModelsList: (variant: Variant) =>
-    invoke<WorkbuddyModelsPayload>("workbuddy_models_list", { variant }),
-  workbuddyModelsSave: (
-    variant: Variant,
+  // 全平台原生模型配置管理
+  nativePlatformModelsList: (platform: string) =>
+    invoke<NativeModelsPayload>("native_platform_models_list", { platform }),
+  nativePlatformModelsSave: (
+    platform: string,
+    model: NativeModelDraft,
+    previousId?: string | null
+  ) =>
+    invoke<{ message: string; backup: string | null; payload: NativeModelsPayload }>(
+      "native_platform_models_save",
+      { platform, model, previousId: previousId ?? null }
+    ),
+  nativePlatformModelsBatchDelete: (platform: string, ids: string[]) =>
+    invoke<{ message: string; backup: string | null; payload: NativeModelsPayload }>(
+      "native_platform_models_batch_delete",
+      { platform, ids }
+    ),
+  nativePlatformModelsTest: (platform: string, modelId: string, url: string, api: string) =>
+    invoke<ModelTestResult>("native_platform_models_test", {
+      platform,
+      modelId,
+      url,
+      api,
+    }),
+
+  // 自定义模型（WorkBuddy / VS Code CodeBuddy 插件，models.json / 上游中转站接入）
+  platformModelsList: (target: ModelTarget) =>
+    invoke<WorkbuddyModelsPayload>("platform_models_list", { target }),
+  platformModelsSave: (
+    target: ModelTarget,
     model: Record<string, unknown>,
     previousId?: string | null
   ) =>
-    invoke<WorkbuddyModelMutation>("workbuddy_models_save", {
-      variant,
+    invoke<WorkbuddyModelMutation>("platform_models_save", {
+      target,
       model,
       previousId: previousId ?? null,
     }),
-  workbuddyModelsDelete: (variant: Variant, id: string) =>
-    invoke<WorkbuddyModelMutation>("workbuddy_models_delete", { variant, id }),
-  workbuddyModelsBatchAdd: (
-    variant: Variant,
+  platformModelsDelete: (target: ModelTarget, id: string) =>
+    invoke<WorkbuddyModelMutation>("platform_models_delete", { target, id }),
+  platformModelsBatchDelete: (target: ModelTarget, ids: string[]) =>
+    invoke<WorkbuddyModelMutation>("platform_models_batch_delete", { target, ids }),
+  platformModelsBatchAdd: (
+    target: ModelTarget,
     entries: { id: string; name?: string }[],
     template: Record<string, unknown>,
     apiKeyFrom?: string | null
   ) =>
-    invoke<WorkbuddyModelBatchResult>("workbuddy_models_batch_add", {
-      variant,
+    invoke<WorkbuddyModelBatchResult>("platform_models_batch_add", {
+      target,
       entries,
       template,
       apiKeyFrom: apiKeyFrom ?? null,
     }),
-  workbuddyModelsFetchUpstream: (
-    variant: Variant,
+  platformModelsFetchUpstream: (
+    target: ModelTarget,
     url: string,
     apiKey?: string | null,
     apiKeyFrom?: string | null
   ) =>
-    invoke<UpstreamModelList>("workbuddy_models_fetch_upstream", {
-      variant,
+    invoke<UpstreamModelList>("platform_models_fetch_upstream", {
+      target,
       url,
       apiKey: apiKey ?? null,
       apiKeyFrom: apiKeyFrom ?? null,
     }),
-  workbuddyModelsTest: (
-    variant: Variant,
+  platformModelsTest: (
+    target: ModelTarget,
     url: string,
     modelId: string,
     useCustomProtocol: boolean,
@@ -1096,8 +1163,8 @@ export const api = {
     apiKey?: string | null,
     apiKeyFrom?: string | null
   ) =>
-    invoke<ModelTestResult>("workbuddy_models_test", {
-      variant,
+    invoke<ModelTestResult>("platform_models_test", {
+      target,
       url,
       modelId,
       useCustomProtocol,
@@ -1109,7 +1176,12 @@ export const api = {
   // 设置 / 更新 / 打开外部资源
   getSettings: () => invoke<SettingsPayload>("get_settings"),
   updateSettings: (
-    patch: Partial<Pick<SettingsPayload, "theme" | "checkUpdatesOnStart" | "backupBeforeWrite" | "proxy">>
+    patch: Partial<
+      Pick<
+        SettingsPayload,
+        "theme" | "checkUpdatesOnStart" | "backupBeforeWrite" | "onlyShowDetectedApps" | "proxy"
+      >
+    >
   ) => invoke<SettingsPayload>("update_settings", { patch }),
   checkUpdate: () => invoke<UpdateInfo>("check_update"),
   openUrl: (url: string) => invoke<void>("open_url", { url }),

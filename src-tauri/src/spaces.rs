@@ -662,8 +662,8 @@ fn relocate_session_bundle(
         return;
     }
     // 冲突预检：目标桶已有同名项时整包跳过，绝不覆盖
-    if let Some(conflict) = names.iter().find(|n| new_bucket.join(n).exists()) {
-        warnings.push(format!("会话 {sid} 的正文目标已存在同名项（{conflict}），已跳过搬移"));
+    if names.iter().any(|n| new_bucket.join(n).exists()) {
+        warnings.push("有会话的正文目标已存在同名项，已跳过搬移".to_string());
         return;
     }
     // 搬移前备份（开启「操作前自动备份」时）
@@ -675,13 +675,13 @@ fn relocate_session_bundle(
         let dst_root = root.join("projects").join(bucket_name);
         for name in &names {
             if let Err(e) = copy_path(&old_bucket.join(name), &dst_root.join(name)) {
-                warnings.push(format!("会话 {sid} 的正文备份失败，已跳过搬移：{e}"));
+                warnings.push(format!("正文备份失败，已跳过搬移：{e}"));
                 return;
             }
         }
     }
     if let Err(e) = std::fs::create_dir_all(new_bucket) {
-        warnings.push(format!("创建新目录桶失败，已跳过搬移：{e}"));
+        warnings.push(format!("创建正文目录失败，已跳过搬移：{e}"));
         return;
     }
     let mut moved: Vec<String> = Vec::new();
@@ -689,7 +689,7 @@ fn relocate_session_bundle(
         match move_entry(&old_bucket.join(name), &new_bucket.join(name)) {
             Ok(()) => moved.push(name.clone()),
             Err(e) => {
-                warnings.push(format!("会话 {sid} 的正文搬移失败：{e}"));
+                warnings.push(format!("正文搬移失败：{e}"));
                 for m in &moved {
                     let _ = move_entry(&new_bucket.join(m), &old_bucket.join(m));
                 }
@@ -700,7 +700,7 @@ fn relocate_session_bundle(
     let jsonl = new_bucket.join(format!("{sid}.jsonl"));
     if jsonl.is_file() {
         if let Err(e) = rewrite_cwd_in_jsonl(&jsonl, target_cwd) {
-            warnings.push(format!("会话 {sid} 正文里的 cwd 改写失败：{e}"));
+            warnings.push(format!("正文里的目录信息改写失败：{e}"));
         }
     }
     // 旧桶已空则顺手移除桶目录（只删空目录）

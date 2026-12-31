@@ -22,6 +22,8 @@ pub struct Settings {
     pub check_updates_on_start: bool,
     /// 修改平台数据前先自动备份（默认开启；关闭后不再产生保护性备份）。
     pub backup_before_write: bool,
+    /// 侧边栏应用栏只显示本机探测到用户数据的应用（默认关闭，显示全部）。
+    pub only_show_detected_apps: bool,
     /// 可选 HTTP 代理（如 http://127.0.0.1:7890），留空表示跟随系统。
     pub proxy: String,
 }
@@ -32,6 +34,7 @@ impl Default for Settings {
             theme: "system".to_string(),
             check_updates_on_start: true,
             backup_before_write: true,
+            only_show_detected_apps: false,
             proxy: String::new(),
         }
     }
@@ -113,6 +116,9 @@ fn apply_patch(s: &mut Settings, patch: &Value) -> Result<(), String> {
     if let Some(enabled) = patch.get("backupBeforeWrite").and_then(Value::as_bool) {
         s.backup_before_write = enabled;
     }
+    if let Some(enabled) = patch.get("onlyShowDetectedApps").and_then(Value::as_bool) {
+        s.only_show_detected_apps = enabled;
+    }
     if let Some(proxy) = patch.get("proxy").and_then(Value::as_str) {
         let proxy = proxy.trim().to_string();
         if !proxy.is_empty() {
@@ -167,6 +173,7 @@ pub fn payload() -> Value {
         "theme": s.theme,
         "checkUpdatesOnStart": s.check_updates_on_start,
         "backupBeforeWrite": s.backup_before_write,
+        "onlyShowDetectedApps": s.only_show_detected_apps,
         "proxy": s.proxy,
         "appVersion": env!("CARGO_PKG_VERSION"),
         "repoUrl": REPO_URL,
@@ -189,6 +196,7 @@ mod tests {
         assert_eq!(s.theme, "system");
         assert!(s.check_updates_on_start);
         assert!(s.backup_before_write);
+        assert!(!s.only_show_detected_apps);
         assert!(s.proxy.is_empty());
     }
 
@@ -206,6 +214,15 @@ mod tests {
         assert!(!s.backup_before_write);
         apply_patch(&mut s, &json!({"backupBeforeWrite": true})).unwrap();
         assert!(s.backup_before_write);
+    }
+
+    #[test]
+    fn only_show_detected_apps_patch_toggles_setting() {
+        let mut s = Settings::default();
+        apply_patch(&mut s, &json!({"onlyShowDetectedApps": true})).unwrap();
+        assert!(s.only_show_detected_apps);
+        apply_patch(&mut s, &json!({"onlyShowDetectedApps": false})).unwrap();
+        assert!(!s.only_show_detected_apps);
     }
 
     #[test]

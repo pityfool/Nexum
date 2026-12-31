@@ -11,7 +11,7 @@ import type {
   ToolSpaceCascade,
   ToolSpaceItem,
 } from "@/lib/api";
-import { formatTime, shortHash } from "@/lib/format";
+import { formatSessionTime, formatTime } from "@/lib/format";
 import { folderKey } from "@/lib/platformManifest";
 import type { AccountRow, BadgeSpec, SessionRow, SpaceRow } from "./types";
 
@@ -47,16 +47,15 @@ export function toolSessionAccounts(sessions: ToolSessionItem[]): { uid: string;
 /** 工具平台会话行。 */
 export function toolSessionRow(s: ToolSessionItem, anyEditable: boolean): SessionRow<ToolSessionItem> {
   const badges: BadgeSpec[] = [];
-  if (s.type) badges.push({ label: s.type, tone: "neutral" });
   if (s.model) badges.push({ label: s.model, tone: "neutral" });
   if (s.deletedAt !== null) badges.push({ label: "回收站", tone: "danger" });
   if (!s.dbBacked && anyEditable) badges.push({ label: "旧版索引", tone: "neutral" });
 
   const meta = [
     s.uid ? s.accountLabel : null,
-    s.cwdLabel ? `工作区 · ${s.cwdLabel}` : `工作区 · ${shortHash(s.workspaceHash)}`,
+    s.cwdLabel ? `工作区 · ${s.cwdLabel}` : "未识别工作区",
     s.messageCount > 0 ? `${s.messageCount} 条消息` : "暂无消息",
-    formatTime(s.lastMessageAt || s.createdAt),
+    formatSessionTime(s.lastMessageAt || s.createdAt),
   ].filter((x): x is string => !!x);
 
   return {
@@ -79,9 +78,8 @@ export function agentSessionRow(s: AgentSessionItem): SessionRow<AgentSessionIte
 
   const meta = [
     s.projectName ? `项目 · ${s.projectName}` : "未识别项目目录",
-    s.sid.length > 12 ? `${s.sid.slice(0, 8)}…` : s.sid,
-    formatTime(s.lastActiveAt || s.createdAt),
-    s.deletedAt !== null ? `${formatTime(s.deletedAt)} 移入回收站` : null,
+    formatSessionTime(s.lastActiveAt || s.createdAt),
+    s.deletedAt !== null ? `${formatSessionTime(s.deletedAt)} 移入回收站` : null,
   ].filter((x): x is string => !!x);
 
   return {
@@ -109,7 +107,7 @@ export function workbuddySessionRow(s: SessionItem): SessionRow<SessionItem> {
     s.spaceName ? `空间 · ${s.spaceName}` : "未归入空间",
     s.groupTitle ? `任务 · ${s.groupTitle}` : null,
     s.cwdLabel ? `目录 · ${s.cwdLabel}` : null,
-    formatTime(s.lastActivityAt ?? s.updatedAt),
+    formatSessionTime(s.lastActivityAt ?? s.updatedAt),
   ].filter((x): x is string => !!x);
 
   return {
@@ -226,7 +224,7 @@ export function toolAccountRow(
     avatarUrl: acc.avatarUrl,
     isCurrent: options.current,
     badges,
-    subtitle: acc.email || acc.phone || acc.note || acc.uid,
+    subtitle: acc.email || acc.phone || acc.note || "本机账号",
     meta: options.targetLabel ? [`目标 ${options.targetLabel}`] : [],
     canSwitch: !options.current,
     switchDisabledReason: options.disabledReason ?? null,

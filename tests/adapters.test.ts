@@ -1115,7 +1115,8 @@ describe("工具平台账号适配器（复用 AccountsView）", () => {
     expect(result.rows[0].switchDisabledReason).toBeNull();
     expect(result.rows[1].badges.map((b) => b.label)).toEqual(["国际版", "加密凭据"]);
     expect(result.rows[1].meta).toEqual(["目标 CodeBuddy"]);
-    expect(result.rows[1].subtitle).toBe("u2");
+    expect(result.rows[1].subtitle).toBe("本机账号");
+    expect(result.rows[1].subtitle).not.toContain("u2");
     expect(result.rows[1].switchDisabledReason).toContain("$wbEncrypted");
     expect(result.primaryAction).toEqual({ key: "detect", label: "检测当前登录" });
     expect(result.secondaryActions?.map((a) => a.key)).toEqual(["refresh"]);
@@ -1158,6 +1159,7 @@ describe("设置 API", () => {
       theme: "system",
       checkUpdatesOnStart: true,
       backupBeforeWrite: false,
+      onlyShowDetectedApps: false,
       proxy: "",
       appVersion: "0.4.1",
       repoUrl: "https://github.com/pityfool/Nexum",
@@ -1172,6 +1174,29 @@ describe("设置 API", () => {
     await expect(api.updateSettings({ backupBeforeWrite: false })).resolves.toEqual(result);
     expect(invokeMock).toHaveBeenCalledWith("update_settings", {
       patch: { backupBeforeWrite: false },
+    });
+  });
+
+  it("可开关「只显示有数据的应用」", async () => {
+    const result = {
+      theme: "system",
+      checkUpdatesOnStart: true,
+      backupBeforeWrite: true,
+      onlyShowDetectedApps: true,
+      proxy: "",
+      appVersion: "0.4.1",
+      repoUrl: "https://github.com/pityfool/Nexum",
+      license: "MIT",
+      dataDir: "C:/data",
+      accountsFile: "C:/data/accounts.json",
+      backupsDir: "C:/data/backups",
+      backupCount: 0,
+      backupBytes: 0,
+    };
+    invokeMock.mockResolvedValue(result);
+    await expect(api.updateSettings({ onlyShowDetectedApps: true })).resolves.toEqual(result);
+    expect(invokeMock).toHaveBeenCalledWith("update_settings", {
+      patch: { onlyShowDetectedApps: true },
     });
   });
 });
@@ -1213,8 +1238,30 @@ describe("OAuth 2.0 API", () => {
   });
 });
 
-describe("WorkBuddy 模型管理 API", () => {
+describe("自定义模型 API（WorkBuddy / VS Code CodeBuddy 插件）", () => {
   beforeEach(() => invokeMock.mockReset());
+
+  it("原生模型管理透传平台与批量删除参数", async () => {
+    invokeMock.mockResolvedValueOnce({ message: "已删除 2 个模型", backup: null, payload: { models: [] } });
+    await expect(api.nativePlatformModelsBatchDelete("codex", ["custom/a", "custom/b"])).resolves.toMatchObject({
+      message: "已删除 2 个模型",
+    });
+    expect(invokeMock).toHaveBeenCalledWith("native_platform_models_batch_delete", {
+      platform: "codex",
+      ids: ["custom/a", "custom/b"],
+    });
+  });
+
+  it("批量删除模型透传目标与所选 ID", async () => {
+    invokeMock.mockResolvedValueOnce({ message: "已删除 2 个模型", backup: null, payload: {} });
+    await expect(api.platformModelsBatchDelete("vscode-codebuddy", ["a", "b"])).resolves.toMatchObject({
+      message: "已删除 2 个模型",
+    });
+    expect(invokeMock).toHaveBeenCalledWith("platform_models_batch_delete", {
+      target: "vscode-codebuddy",
+      ids: ["a", "b"],
+    });
+  });
 
   it("保存模型时透传 previousId，便于编辑改 ID", async () => {
     const payload = {
@@ -1229,18 +1276,25 @@ describe("WorkBuddy 模型管理 API", () => {
     };
     invokeMock.mockResolvedValueOnce({ message: "已保存模型「m1」", backup: null, payload });
     await expect(
-      api.workbuddyModelsSave("cn", { id: "m1", url: "https://relay.example/v1" }, "old-id")
+      api.platformModelsSave("workbuddy-cn", { id: "m1", url: "https://relay.example/v1" }, "old-id")
     ).resolves.toMatchObject({ message: "已保存模型「m1」" });
-    expect(invokeMock).toHaveBeenCalledWith("workbuddy_models_save", {
-      variant: "cn",
+    expect(invokeMock).toHaveBeenCalledWith("platform_models_save", {
+      target: "workbuddy-cn",
       model: { id: "m1", url: "https://relay.example/v1" },
       previousId: "old-id",
     });
     invokeMock.mockResolvedValueOnce({ message: "已保存模型「m2」", backup: null, payload });
-    await api.workbuddyModelsSave("ai", { id: "m2", url: "https://relay.example/v1" });
-    expect(invokeMock).toHaveBeenLastCalledWith("workbuddy_models_save", {
-      variant: "ai",
+    await api.platformModelsSave("workbuddy-ai", { id: "m2", url: "https://relay.example/v1" });
+    expect(invokeMock).toHaveBeenLastCalledWith("platform_models_save", {
+      target: "workbuddy-ai",
       model: { id: "m2", url: "https://relay.example/v1" },
+      previousId: null,
+    });
+    invokeMock.mockResolvedValueOnce({ message: "已保存模型「m3」", backup: null, payload });
+    await api.platformModelsSave("vscode-codebuddy", { id: "m3", url: "https://relay.example/v1" });
+    expect(invokeMock).toHaveBeenLastCalledWith("platform_models_save", {
+      target: "vscode-codebuddy",
+      model: { id: "m3", url: "https://relay.example/v1" },
       previousId: null,
     });
   });
@@ -1253,10 +1307,10 @@ describe("WorkBuddy 模型管理 API", () => {
       models: [{ id: "deepseek-v4.1-flash", ownedBy: "custom" }],
     });
     await expect(
-      api.workbuddyModelsFetchUpstream("cn", "https://relay.example/v1/chat/completions", null, "m-old")
+      api.platformModelsFetchUpstream("workbuddy-cn", "https://relay.example/v1/chat/completions", null, "m-old")
     ).resolves.toMatchObject({ count: 1 });
-    expect(invokeMock).toHaveBeenCalledWith("workbuddy_models_fetch_upstream", {
-      variant: "cn",
+    expect(invokeMock).toHaveBeenCalledWith("platform_models_fetch_upstream", {
+      target: "workbuddy-cn",
       url: "https://relay.example/v1/chat/completions",
       apiKey: null,
       apiKeyFrom: "m-old",
@@ -1272,8 +1326,8 @@ describe("WorkBuddy 模型管理 API", () => {
       reply: "pong",
       note: "",
     });
-    const r = await api.workbuddyModelsTest(
-      "cn",
+    const r = await api.platformModelsTest(
+      "workbuddy-cn",
       "https://relay.example/v1",
       "deepseek-v4.1-flash",
       false,
@@ -1282,8 +1336,8 @@ describe("WorkBuddy 模型管理 API", () => {
       "deepseek-v4.1-flash"
     );
     expect(r.ok).toBe(true);
-    expect(invokeMock).toHaveBeenLastCalledWith("workbuddy_models_test", {
-      variant: "cn",
+    expect(invokeMock).toHaveBeenLastCalledWith("platform_models_test", {
+      target: "workbuddy-cn",
       url: "https://relay.example/v1",
       modelId: "deepseek-v4.1-flash",
       useCustomProtocol: false,
@@ -1295,8 +1349,8 @@ describe("WorkBuddy 模型管理 API", () => {
 
   it("批量添加与删除模型透传参数", async () => {
     const payload = {
-      variant: "cn",
-      file: "C:/Users/x/.workbuddy/models.json",
+      variant: "vscode-codebuddy",
+      file: "C:/Users/x/.codebuddy/models.json",
       exists: true,
       count: 2,
       customCount: 2,
@@ -1312,15 +1366,15 @@ describe("WorkBuddy 模型管理 API", () => {
       skipped: 0,
     });
     await expect(
-      api.workbuddyModelsBatchAdd(
-        "cn",
+      api.platformModelsBatchAdd(
+        "vscode-codebuddy",
         [{ id: "a" }, { id: "b" }],
         { url: "https://relay.example/v1", supportsToolCall: true },
         "old"
       )
     ).resolves.toMatchObject({ added: 2, skipped: 0 });
-    expect(invokeMock).toHaveBeenCalledWith("workbuddy_models_batch_add", {
-      variant: "cn",
+    expect(invokeMock).toHaveBeenCalledWith("platform_models_batch_add", {
+      target: "vscode-codebuddy",
       entries: [{ id: "a" }, { id: "b" }],
       template: { url: "https://relay.example/v1", supportsToolCall: true },
       apiKeyFrom: "old",
@@ -1331,8 +1385,11 @@ describe("WorkBuddy 模型管理 API", () => {
       backup: null,
       payload,
     });
-    await api.workbuddyModelsDelete("cn", "a");
-    expect(invokeMock).toHaveBeenLastCalledWith("workbuddy_models_delete", { variant: "cn", id: "a" });
+    await api.platformModelsDelete("vscode-codebuddy", "a");
+    expect(invokeMock).toHaveBeenLastCalledWith("platform_models_delete", {
+      target: "vscode-codebuddy",
+      id: "a",
+    });
   });
 });
 
@@ -1388,10 +1445,10 @@ describe("WorkBuddy 空间目录变更级联提示", () => {
       spaceFolderCascadeNote({
         sessions: 1,
         target: "E:\\new",
-        warnings: ["会话 s1 的正文搬移失败"],
+        warnings: ["正文搬移失败"],
         backup: "C:\\bak",
       })
-    ).toBe("，1 条会话的目录已同步为「E:\\new」（会话 s1 的正文搬移失败；备份：C:\\bak）");
+    ).toBe("，1 条会话的目录已同步为「E:\\new」（正文搬移失败；备份：C:\\bak）");
   });
 
   it("没有会话需要迁移时返回空串", () => {

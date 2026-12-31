@@ -784,7 +784,120 @@ pub fn tool_space_probe(path: String) -> Value {
 }
 
 // ---------------------------------------------------------------------------
-// WorkBuddy 自定义模型（上游中转站接入）
+// 自定义模型（上游中转站接入）：WorkBuddy / VS Code CodeBuddy 插件共用
+// ---------------------------------------------------------------------------
+
+/// 列出某平台原生模型配置（API Key 脱敏）。
+#[tauri::command]
+pub fn native_platform_models_list(platform: String) -> Result<Value, String> {
+    crate::platform_models::list(&platform)
+}
+
+/// 新增 / 编辑某平台原生模型配置。
+#[tauri::command]
+pub fn native_platform_models_save(
+    platform: String,
+    model: Value,
+    previous_id: Option<String>,
+) -> Result<Value, String> {
+    crate::platform_models::save(&platform, model, previous_id)
+}
+
+/// 批量删除某平台原生模型配置（一次备份、一次写入）。
+#[tauri::command]
+pub fn native_platform_models_batch_delete(
+    platform: String,
+    ids: Vec<String>,
+) -> Result<Value, String> {
+    crate::platform_models::batch_delete(&platform, ids)
+}
+
+/// 测试某平台原生模型的连通性（密钥仅在后端读取）。
+#[tauri::command]
+pub async fn native_platform_models_test(
+    platform: String,
+    model_id: String,
+    url: String,
+    api: String,
+) -> Result<Value, String> {
+    crate::platform_models::test_model(&platform, &model_id, &url, &api).await
+}
+
+/// 列出某个目标（`workbuddy-cn` / `workbuddy-ai` / `vscode-codebuddy`）的自定义模型（API Key 脱敏）。
+#[tauri::command]
+pub fn platform_models_list(target: String) -> Result<Value, String> {
+    crate::workbuddy_models::list(&target)
+}
+
+/// 新增 / 更新一条自定义模型配置（`previousId` 存在表示编辑并允许改 id）。
+#[tauri::command]
+pub fn platform_models_save(
+    target: String,
+    model: Value,
+    previous_id: Option<String>,
+) -> Result<Value, String> {
+    crate::workbuddy_models::save(&target, model, previous_id)
+}
+
+/// 删除一条自定义模型配置。
+#[tauri::command]
+pub fn platform_models_delete(target: String, id: String) -> Result<Value, String> {
+    crate::workbuddy_models::delete(&target, &id)
+}
+
+/// 批量删除自定义模型配置（一次备份、一次写入）。
+#[tauri::command]
+pub fn platform_models_batch_delete(target: String, ids: Vec<String>) -> Result<Value, String> {
+    crate::workbuddy_models::batch_delete(&target, ids)
+}
+
+/// 批量添加自定义模型（从上游拉取的模型列表里勾选的条目）。
+#[tauri::command]
+pub fn platform_models_batch_add(
+    target: String,
+    entries: Vec<Value>,
+    template: Value,
+    api_key_from: Option<String>,
+) -> Result<Value, String> {
+    crate::workbuddy_models::batch_add(&target, entries, template, api_key_from)
+}
+
+/// 从上游中转站拉取可用模型列表（`GET <base>/models`）。
+#[tauri::command]
+pub async fn platform_models_fetch_upstream(
+    target: String,
+    url: String,
+    api_key: Option<String>,
+    api_key_from: Option<String>,
+) -> Result<Value, String> {
+    crate::workbuddy_models::fetch_upstream(&target, &url, api_key, api_key_from).await
+}
+
+/// 测试模型连通性（Chat Completions 发极短对话；Responses 协议探测模型列表接口）。
+#[tauri::command]
+pub async fn platform_models_test(
+    target: String,
+    url: String,
+    model_id: String,
+    use_custom_protocol: bool,
+    api: String,
+    api_key: Option<String>,
+    api_key_from: Option<String>,
+) -> Result<Value, String> {
+    crate::workbuddy_models::test_model(
+        &target,
+        &url,
+        &model_id,
+        use_custom_protocol,
+        &api,
+        api_key,
+        api_key_from,
+    )
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// 兼容旧命令：WorkBuddy 档位值（`cn` / `ai`）
 // ---------------------------------------------------------------------------
 
 /// 列出某档位的自定义模型（API Key 脱敏）。

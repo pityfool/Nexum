@@ -219,6 +219,9 @@ npm run build                             # 前端构建
   新增工具写回时在 `agent_sessions.rs::apply_workspace_change` 加分支并补单测（不碰真实用户目录）。
   写回失败语义：SQLite 更新 0 行 / 列缺失、文件型 0 条字段命中或关键文件缺失都必须报错，不能静默成功；
   按目录分桶的搬移（Claude / Qoder / Gemini）必须在改写和搬移前预检全部目标冲突，搬移失败回滚已搬文件。
+- **Codex rollout 支持 zstd 压缩**：新版 Codex 把会话写成 `~/.codex/sessions/**/*.jsonl.zst`（旧版明文 `.jsonl`），
+  扫描 / 头尾解析 / 正文加载 / `apply_codex_workspace` 必须同时支持两种格式；列表扫描只流式解压前 512KB 取头部
+  （尾时间退回文件 mtime），避免为读最后一行而全量解压；改写压缩 rollout 时保持 zstd 压缩写回，否则 Codex 自身无法读取。
 - **回收站文案按 `agentSessionAdapter.ts::agentTrashMode` 区分**：`file` 文件型（写「移动到 ~/.nexum/trash/」）、
   `virtual` 纯 SQLite 虚拟回收站（MiniMax Code / ZCode：只在本地 state 标记，绝不写搬文件）、`mixed`
   （OpenCode / OpenClaw / Hermes：SQLite 虚拟 + 旧版文件搬移）；确认弹窗、底部说明要与实际行为一致。
@@ -234,17 +237,39 @@ npm run build                             # 前端构建
   `agent_sessions::delete`（`hard = false`）软删，执行前各平台自动备份、不修改正文。
   工具平台按所选账号 `uid` 限定范围，Agent 平台按当前工具限定范围。新增平台无需重写解析 / 去重规则，
   只要 `transcript` 与 `delete` 适配器接入即可。
-- 公共基础设施：`src/lib/format.ts`（`errText` / `formatTime` / `bytesText` / `shortPath` / `shortHash`）、
+- 公共基础设施：`src/lib/format.ts`（`errText` / `formatTime` / `formatSessionTime` / `bytesText` / `shortPath` / `shortHash`；
+  会话相关时间一律用 `formatSessionTime` 保留原始时分秒，非会话时间用 `formatTime` 的相对/日期展示）、
   `src/lib/hooks.ts`（`useFeedback` / `useSelection`）、`ConfirmDialog.tsx`、`SessionEditDialog.tsx`、
   `SessionDedupDialog.tsx`，`ui.tsx` 的 `TabButtons` / `BadgeList` / `smallSelect`；不要在各页面重复定义 `errText` / `folderKey` 等 helper。
 - 前端单测用 Vitest（`npm test`），测试放 `tests/*.test.ts`，覆盖纯函数（`format.ts`、`platformManifest.ts`、
   `adapters/mappers.ts`）与适配器的筛选 / 排序 / 回退 / 确认文案；改动适配器逻辑时同步补测试。
 
-## WorkBuddy 自定义模型（`src-tauri/src/workbuddy_models.rs`）
+## 全平台原生模型管理（`src-tauri/src/platform_models.rs`）
 
-- 管理 WorkBuddy 的模型端点配置（上游中转站接入）：读写 `~/.workbuddy/models.json`（国内版）/
-  `~/.workbuddy-ai/models.json`（国际版），与客户端「设置 → 模型 → 自定义模型」同一份文件。
-  前端入口是 WorkBuddy 平台的「模型管理」页（`src/components/ModelsPage.tsx`，`App.tsx` 的 `Page = "models"`）。
+- 所有 `supported` 平台都必须有「模型管理」入口（`App.tsx`）与原生配置实现（`platform_models::supports`
+  静态守卫逐平台校验）；`cursor` 仍为 `planned`，不得声明该能力。
+- WorkBuddy / CodeBuddy IDE / CodeBuddy CLI / VS Code CodeBuddy 插件沿用 `workbuddy_models.rs` 的
+  `models.json` 核心；其余平台按各自原生格式直改：JSON / JSON5 子集 / TOML / YAML / `.env`，
+  覆盖 Claude Code、Codex、Gemini CLI、Copilot CLI、Qoder CLI、OpenCode、OpenClaw、Hermes、Pi、
+  Oh My Pi、MiniMax Code、Kimi Code、DeepSeek Harness、Antigravity CLI、Grok Build、ZCode。
+- 统一命令 `native_platform_models_list` / `native_platform_models_save` /
+  `native_platform_models_batch_delete` / `native_platform_models_test`；列表只返回 `hasApiKey` +
+  `apiKeyMasked`，测试连接的明文密钥仅在后端从原生配置读取，绝不下发前端。
+- 写前必须走 `settings::backup_enabled()`，备份到 `~/.nexum/backups/platform-models/<platform>/<时间>/`；
+  批量删除一次校验、一次备份、一次写入，任何异常不落半成品。单端点平台（Claude / Gemini / Antigravity）
+  原生只支持一个生效端点，UI 与能力说明必须如实提示。Qoder CLI 的 BYOK 官方要求 `/model` 向导，
+  这里仅管理 `settings.json` 的模型别名。
+- 前端统一入口：`ModelsPage.tsx`（CodeBuddy 家族）与 `NativeModelsPage.tsx`（其它平台），
+  两者都提供多选、全选、批量测试连接与批量删除。
+
+## 自定义模型（`src-tauri/src/workbuddy_models.rs`，WorkBuddy / VS Code CodeBuddy 插件共用）
+
+- 管理模型端点配置（上游中转站接入）：WorkBuddy 国内 / 国际版分别读写 `~/.workbuddy/models.json` /
+  `~/.workbuddy-ai/models.json`；VS Code CodeBuddy 插件读写 `~/.codebuddy/models.json`（与插件自身
+  「设置 → 模型 → 自定义模型」同一份文件）。插件路径与插件同口径：`WORKBUDDY_CONFIG_DIR` 优先于
+  `CODEBUDDY_CONFIG_DIR`，均未设置时用 `~/.codebuddy`。`ModelTarget` 统一解析
+  `workbuddy-cn` / `workbuddy-ai` / `vscode-codebuddy`，旧命令继续接受 `cn` / `ai`。
+  前端入口是 `src/components/ModelsPage.tsx`（接受 `platform`）；其它平台见上一节 `platform_models.rs`。
 - **读-改-写必须保形**：顶层可能是数组或 `{ models: [...] }` 包装对象（其余键保留）；每条记录里未识别的字段
   （本地模型 `local: true` 的 `modelPath` / `mmProjPath` 等）必须原样保留，不得整文件重写丢字段。
   列表过滤只针对展示，写入以原始数组为准。
@@ -255,13 +280,17 @@ npm run build                             # 前端构建
   `Custom`。保存校验失败不得改动文件。
 - 地址口径与 WorkBuddy 客户端一致：未开 `useCustomProtocol` 时 `normalize_chat_url` 自动补一个
   `/chat/completions`（保留 query/hash）；`models_url_for` 去掉尾部 `/chat/completions`、`/responses` 后拼 `/models`。
-- 写前备份必须走 `settings::backup_enabled()`：备份到 `~/.nexum/backups/workbuddy-models/<variant>/<时间>/models.json`，
-  关闭开关时不创建备份目录、返回 `backup: null`（与全局备份约定一致）。
+- 所有模型管理目标必须提供多选批量操作：`platform_models_batch_delete` 先校验全部所选 ID 存在，再一次性备份与写入；任一目标缺失时不得写入半成品。批量测试复用单模型测试逻辑，逐项展示结果。
+- 写前备份必须走 `settings::backup_enabled()`：WorkBuddy 备份到
+  `~/.nexum/backups/workbuddy-models/<variant>/<时间>/models.json`，VS Code 插件备份到
+  `~/.nexum/backups/vscode-codebuddy-models/<时间>/models.json`；关闭开关时不创建备份目录、返回
+  `backup: null`（与全局备份约定一致）。
 - **密钥不外泄**：列表只返回 `hasApiKey` + `apiKeyMasked`（前 3 后 4，短 key 全打码），绝不返回明文 `apiKey`；
   上游探测 / 测试可以在后端用 `apiKeyFrom` 复用已保存到 models.json 的密钥，明文不出后端。
-- 上游命令：`workbuddy_models_fetch_upstream`（`GET /models`，解析 `{data}` / `{models}` / 数组，兼容字符串条目并去重）
-  与 `workbuddy_models_test`（Chat Completions 发 `max_tokens: 8` 的极短对话取回复摘要；`api = openai-responses`
-  时仅探测 `/models` 校验地址与密钥，不冒充对话测试）。批量导入 `workbuddy_models_batch_add` 跳过已存在 / 非法 id，
+- 上游命令统一为 `platform_models_*`（旧 `workbuddy_models_*` 仅作兼容）：`platform_models_fetch_upstream`
+  （`GET /models`，解析 `{data}` / `{models}` / 数组，兼容字符串条目并去重）与 `platform_models_test`
+  （Chat Completions 发 `max_tokens: 8` 的极短对话取回复摘要；`api = openai-responses` 时仅探测 `/models`
+  校验地址与密钥，不冒充对话测试）。批量导入 `platform_models_batch_add` 跳过已存在 / 非法 id，
   只在确有新增时写一次文件并只备一次份。
 - 单测在 `workbuddy_models::tests`（临时目录 + `settings::backup_override`，不碰真实用户目录）。
 
@@ -273,5 +302,18 @@ npm run build                             # 前端构建
 
 ## 其它
 
+- **应用栏过滤与更新入口收敛**：`settings.rs::only_show_detected_apps`（`onlyShowDetectedApps`，默认 `false`）
+  控制侧边栏是否只显示本机有数据的平台；数据判定唯一来源 `app_detect.rs::platform_has_data`（只读路径探测，
+  `providers::platforms_payload` 输出 `hasData`，Gemini CLI 与 Antigravity 共用 `~/.gemini` 时须分别识别各自子目录，
+  Claude Code 与 Codex 按**会话数据**识别（`projects/**/*.jsonl` / `sessions/` / `history.jsonl` / 旧版
+  `~/.claude.json`；Codex 的 `sessions/**/*.jsonl[.zst]` / `archived_sessions/` / `session_index.jsonl` / `history.jsonl`），
+  空目录与 0 字节占位文件不误报），新增平台时同步补探测分支与测试。更新相关入口不重复：偏好开关只在「设置 → 通用」，
+  检查与下载只在侧栏「应用更新」，「关于 Nexum」仅展示版本与开源信息。
+
+- **用户可见界面不暴露内部标识**：列表 meta / 徽章 / 弹窗副标题 / 搜索占位符 / 失败与警告明细里不得出现
+  原始 `sid`、`convId`、账号 `uid`、复合会话键、工作区哈希或内部 kind（如 `chat` / `craft`），统一用标题、
+  项目 / 空间名称、目录名或中文状态描述；后端 `failed` / `warnings` 文案同样不拼接这些标识（纯逻辑层
+  `src/lib/adapters/mappers.ts` 配单测守卫）。仅业务必需字段例外：模型 ID、复制恢复命令、手动添加账号时
+  输入的账号 ID、本机路径与备份路径。
 - 写前端提示/文案用简体中文，与现有 UI 风格保持一致；不引入不必要的新依赖。
 - 不要用脚本重写已有文档结构或大范围格式化无关代码；改完跑上面的回归命令。

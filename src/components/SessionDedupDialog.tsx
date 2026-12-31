@@ -1,4 +1,4 @@
-import { formatTime } from "@/lib/format";
+import { formatSessionTime } from "@/lib/format";
 import type { SessionDedupPreview } from "@/lib/api";
 import { MergeIcon } from "./icons";
 import { Badge, Button, Modal, Notice, Spinner } from "./ui";
@@ -112,7 +112,7 @@ export function SessionDedupDialog({
                         <Badge tone="ok">保留</Badge>
                         <span className="min-w-0 flex-1 truncate">{g.keep.title}</span>
                         <span className="shrink-0" style={{ color: "var(--muted)" }}>
-                          {formatTime(g.keep.lastActivityAt ?? g.keep.updatedAt)}
+                          {formatSessionTime(g.keep.lastActivityAt ?? g.keep.updatedAt)}
                         </span>
                       </div>
                       {g.hide.map((h) => (
@@ -124,7 +124,7 @@ export function SessionDedupDialog({
                           <Badge tone="neutral">移入回收站</Badge>
                           <span className="min-w-0 flex-1 truncate">{h.title}</span>
                           <span className="shrink-0">
-                            {formatTime(h.lastActivityAt ?? h.updatedAt)}
+                            {formatSessionTime(h.lastActivityAt ?? h.updatedAt)}
                           </span>
                         </div>
                       ))}

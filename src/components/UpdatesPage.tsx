@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import type { SettingsPayload, UpdateInfo } from "@/lib/api";
 import { api } from "@/lib/api";
 import { errText } from "@/lib/format";
-import { Badge, Button, Card, Notice, Spinner, Switch } from "./ui";
+import { Badge, Button, Card, Notice, Spinner } from "./ui";
 import { CheckCircleIcon, DownloadIcon, ExternalIcon, RefreshIcon } from "./icons";
 
 function formatDate(iso?: string): string {
@@ -30,13 +30,11 @@ export function UpdatesPage({
   update,
   checking,
   onCheck,
-  onToggleAuto,
 }: {
   settings: SettingsPayload;
   update: UpdateInfo | null;
   checking: boolean;
   onCheck: () => void;
-  onToggleAuto: (v: boolean) => void;
 }) {
   const [openError, setOpenError] = useState<string | null>(null);
 
@@ -211,22 +209,13 @@ export function UpdatesPage({
         {openError ? <Notice tone="danger">{openError}</Notice> : null}
       </Card>
 
-      {/* 更新偏好 */}
-      <Card className="flex items-center justify-between gap-4">
-        <div className="min-w-0">
-          <div className="text-[13px] font-medium">启动时自动检查更新</div>
-          <div className="mt-0.5 text-[11.5px]" style={{ color: "var(--muted)" }}>
-            有新版本时在这里和侧边栏提示，不会自动下载或安装
-          </div>
-        </div>
-        <Switch checked={settings.checkUpdatesOnStart} onChange={onToggleAuto} />
-      </Card>
-
       <div
         className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px]"
         style={{ color: "var(--muted)" }}
       >
-        <span>更新来源：GitHub Releases · {settings.repoUrl.replace(/^https?:\/\//, "")}</span>
+        <span>
+          更新来源：GitHub Releases · {settings.repoUrl.replace(/^https?:\/\//, "")} · 自动检查开关在「设置 → 通用」
+        </span>
         <button
           type="button"
           className="inline-flex items-center gap-1 underline-offset-2 hover:underline"

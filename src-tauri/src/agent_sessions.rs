@@ -5,7 +5,7 @@
 //!
 //! 当前支持的会话来源（对齐 cc-switch 的工具矩阵）：
 //! - `claude-code`：`~/.claude/projects/<project>/<session>.jsonl`
-//! - `codex`：`~/.codex/sessions/**/*.jsonl` 与 `~/.codex/archived_sessions/**/*.jsonl`
+//! - `codex`：`~/.codex/sessions/**/*.jsonl[.zst]` 与 `~/.codex/archived_sessions/**/*.jsonl[.zst]`
 //! - `gemini-cli`：`~/.gemini/tmp/<project>/chats/session-*.json(.jsonl)`
 //! - `copilot-cli`：`~/.copilot/session-state/<sid>/events.jsonl`
 //! - `qoder-cli`：`~/.qoder/projects` 与 `~/.qoder-cn/projects`（Claude Code 同格式）
@@ -38,7 +38,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::db::now_ms;
@@ -762,6 +762,67 @@ fn scan_claude_projects(root: &Path, tool: &'static str, cli: &str, out: &mut Ve
 // Codex
 // ---------------------------------------------------------------------------
 
+/// Codex rollout 新版用 zstd 压缩为 `.jsonl.zst`（兼容 `.jsonl.zstd`），旧版为明文 `.jsonl`。
+fn codex_zstd_path(path: &Path) -> bool {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    name.ends_with(".jsonl.zst") || name.ends_with(".jsonl.zstd")
+}
+
+fn is_codex_rollout(path: &Path) -> bool {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    name.ends_with(".jsonl") || codex_zstd_path(path)
+}
+
+/// 递归收集 Codex 会话文件（明文 .jsonl 与 zstd 压缩 .jsonl.zst）。
+fn collect_codex_files(root: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(read) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            collect_codex_files(&path, out);
+        } else if ft.is_file() && is_codex_rollout(&path) {
+            out.push(path);
+        }
+    }
+}
+
+/// 解压读取 Codex rollout 全文（正文加载 / 改写用）。
+fn read_codex_rollout_text(path: &Path) -> Result<String, String> {
+    if !codex_zstd_path(path) {
+        return read_text(path);
+    }
+    let bytes = fs::read(path).map_err(|e| format!("读取文件失败（{}）：{e}", path.display()))?;
+    Ok(String::from_utf8_lossy(&zstd_decode(&bytes)?).into_owned())
+}
+
+/// 读取 Codex rollout 头尾行。
+///
+/// 压缩文件只流式解压前 512KB 取头部，尾时间退回文件 mtime：本机 269 个 `.jsonl.zst` 合计约 920MB，
+/// 若为了取最后一行 timestamp 而逐个全量解压，列表扫描需要 30 秒以上。
+fn read_codex_head_tail(path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
+    if !codex_zstd_path(path) {
+        return read_head_tail(path, HEAD_LINES, TAIL_LINES).map_err(|e| e.to_string());
+    }
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let decoder = zstd::stream::read::Decoder::new(file).map_err(|e| e.to_string())?;
+    let mut head = Vec::with_capacity(HEAD_LINES);
+    for line in BufReader::new(decoder.take(512 * 1024)).lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        head.push(line);
+        if head.len() >= HEAD_LINES {
+            break;
+        }
+    }
+    Ok((head, Vec::new()))
+}
+
 fn load_codex_titles(index_path: &Path) -> HashMap<String, String> {
     let mut titles = HashMap::new();
     let Ok(text) = fs::read_to_string(index_path) else {
@@ -808,7 +869,7 @@ fn is_codex_subagent(payload: &Value) -> bool {
 }
 
 fn parse_codex_file(path: &Path, titles: &HashMap<String, String>) -> Option<Scanned> {
-    let (head, tail) = read_head_tail(path, HEAD_LINES, TAIL_LINES).ok()?;
+    let (head, tail) = read_codex_head_tail(path).ok()?;
     let mut sid: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut created_at: Option<i64> = None;
@@ -907,8 +968,8 @@ fn parse_codex_file(path: &Path, titles: &HashMap<String, String>) -> Option<Sca
 fn scan_codex(env: &AgentEnv, out: &mut Vec<Scanned>) {
     let titles = load_codex_titles(&env.codex.join("session_index.jsonl"));
     let mut files = Vec::new();
-    collect_files_with_ext(&env.codex.join("sessions"), "jsonl", &mut files);
-    collect_files_with_ext(&env.codex.join("archived_sessions"), "jsonl", &mut files);
+    collect_codex_files(&env.codex.join("sessions"), &mut files);
+    collect_codex_files(&env.codex.join("archived_sessions"), &mut files);
     for path in files {
         if let Some(s) = parse_codex_file(&path, &titles) {
             out.push(s);
@@ -3640,7 +3701,7 @@ pub fn update(tool: &str, sid: &str, patch: &Value) -> Result<Value, String> {
 
 fn update_with_env(env: &AgentEnv, tool: &str, sid: &str, patch: &Value) -> Result<Value, String> {
     if tool_name(tool).is_none() {
-        return Err(format!("不支持的会话来源：{tool}"));
+        return Err("不支持的会话来源".to_string());
     }
     if sid.trim().is_empty() {
         return Err("会话 ID 不能为空".to_string());
@@ -4229,7 +4290,7 @@ pub fn set_title(tool: &str, sid: &str, title: &str) -> Result<Value, String> {
 
 fn set_title_with_env(env: &AgentEnv, tool: &str, sid: &str, title: &str) -> Result<Value, String> {
     if tool_name(tool).is_none() {
-        return Err(format!("不支持的会话来源：{tool}"));
+        return Err("不支持的会话来源".to_string());
     }
     if sid.trim().is_empty() {
         return Err("会话 ID 不能为空".to_string());
@@ -4260,7 +4321,7 @@ fn set_title_with_env(env: &AgentEnv, tool: &str, sid: &str, title: &str) -> Res
     let s = scanned
         .iter()
         .find(|s| s.sid == sid)
-        .ok_or_else(|| format!("未找到会话文件（可能已被移入回收站，请先恢复）：{tool} / {sid}"))?;
+        .ok_or_else(|| "未找到会话文件（可能已被移入回收站，请先恢复）".to_string())?;
 
     // 旧版 OpenClaw JSONL 没有标题字段：不备份，直接落本地覆盖层。
     if tool == "openclaw" && !s.move_paths.is_empty() {
@@ -4352,12 +4413,12 @@ fn durable_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// 逐行改写 JSONL：闭包返回 true 表示该行已改动（重新序列化写回）；解析失败的行原样保留。
-fn rewrite_jsonl_lines<F>(path: &Path, mut f: F) -> Result<usize, String>
+/// 按行改写 JSONL 文本，返回 `(新文本, 改写行数)`；调用方决定按明文还是压缩写回。
+/// 闭包返回 true 表示该行已改动（重新序列化写回）；解析失败的行原样保留。
+fn rewrite_jsonl_content<F>(text: &str, mut f: F) -> Result<(String, usize), String>
 where
     F: FnMut(&mut serde_json::Map<String, Value>) -> bool,
 {
-    let text = read_text(path)?;
     let mut out = String::with_capacity(text.len() + 64);
     let mut changed = 0usize;
     for seg in text.split_inclusive('\n') {
@@ -4383,8 +4444,37 @@ where
             out.push_str(seg);
         }
     }
+    Ok((out, changed))
+}
+
+fn rewrite_jsonl_lines<F>(path: &Path, f: F) -> Result<usize, String>
+where
+    F: FnMut(&mut serde_json::Map<String, Value>) -> bool,
+{
+    let text = read_text(path)?;
+    let (out, changed) = rewrite_jsonl_content(&text, f)?;
     if changed > 0 {
         durable_write_str(path, &out).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+    }
+    Ok(changed)
+}
+
+/// Codex rollout 改写：原文件是 `.jsonl.zst` 时保持 zstd 压缩格式写回，避免 Codex 自身无法读取。
+fn rewrite_codex_jsonl_lines<F>(path: &Path, f: F) -> Result<usize, String>
+where
+    F: FnMut(&mut serde_json::Map<String, Value>) -> bool,
+{
+    let text = read_codex_rollout_text(path)?;
+    let (out, changed) = rewrite_jsonl_content(&text, f)?;
+    if changed > 0 {
+        if codex_zstd_path(path) {
+            let compressed = zstd::stream::encode_all(out.as_bytes(), 1)
+                .map_err(|e| format!("压缩会话记录失败：{e}"))?;
+            durable_write_bytes(path, &compressed)?;
+        } else {
+            durable_write_str(path, &out)
+                .map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+        }
     }
     Ok(changed)
 }
@@ -4510,7 +4600,7 @@ fn apply_claude_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, Str
 
 /// Codex：改写 rollout 记录里 `session_meta.payload.cwd` 等 cwd 字段。
 fn apply_codex_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
-    let n = rewrite_jsonl_lines(&s.read_path, |obj| {
+    let n = rewrite_codex_jsonl_lines(&s.read_path, |obj| {
         let mut dirty = false;
         if obj.get("cwd").is_some_and(Value::is_string) {
             obj.insert("cwd".to_string(), Value::String(new_dir.to_string()));
@@ -4986,13 +5076,13 @@ fn set_workspace_with_env(
     workspace: &str,
 ) -> Result<Value, String> {
     if tool_name(tool).is_none() {
-        return Err(format!("不支持的会话来源：{tool}"));
+        return Err("不支持的会话来源".to_string());
     }
     // 兼容调用方传入 `tool|sid` 复合键（空间级联层的会话 id 口径），统一收敛到纯 sid。
     let sid = match sid.split_once('|') {
         Some((prefix, rest)) if prefix == tool => rest,
-        Some((prefix, _)) => {
-            return Err(format!("会话标识的平台不匹配：{sid}（期望 {tool}，实际 {prefix}）"));
+        Some(_) => {
+            return Err("会话标识的平台不匹配".to_string());
         }
         None => sid,
     };
@@ -5013,7 +5103,7 @@ fn set_workspace_with_env(
     let s = scanned
         .iter()
         .find(|s| s.sid == sid)
-        .ok_or_else(|| format!("未找到会话文件（可能已被移入回收站，请先恢复）：{tool} / {sid}"))?;
+        .ok_or_else(|| "未找到会话文件（可能已被移入回收站，请先恢复）".to_string())?;
     // 回收站里的会话在 state 中标记，扫描不到（文件已移走），上面已报错。
     let previous = s.project_dir.clone().unwrap_or_default();
     if !previous.is_empty() && same_workspace(&previous, new_dir) {
@@ -5205,11 +5295,11 @@ fn delete_with_env(env: &AgentEnv, ids: &[String], hard: bool) -> Result<Value, 
 
     for raw in ids {
         let Some((tool, sid)) = raw.split_once('|') else {
-            failed.push(format!("无效的会话标识：{raw}"));
+            failed.push("无效的会话标识".to_string());
             continue;
         };
         if tool_name(tool).is_none() {
-            failed.push(format!("不支持的会话来源：{tool}"));
+            failed.push("不支持的会话来源".to_string());
             continue;
         }
         let key = key_of(tool, sid);
@@ -5221,7 +5311,7 @@ fn delete_with_env(env: &AgentEnv, ids: &[String], hard: bool) -> Result<Value, 
             }
             let list = scans.get_or_insert_with(|| scan_all(env));
             let Some(s) = list.iter().find(|s| s.tool == tool && s.sid == sid) else {
-                failed.push(format!("未找到会话文件：{tool} / {sid}"));
+                failed.push("未找到会话文件".to_string());
                 continue;
             };
             match move_to_trash(env, s, now) {
@@ -5239,7 +5329,7 @@ fn delete_with_env(env: &AgentEnv, ids: &[String], hard: bool) -> Result<Value, 
         }
 
         if existing.as_ref().is_some_and(|e| e.hidden) {
-            failed.push(format!("会话已彻底删除：{raw}"));
+            failed.push("会话已彻底删除".to_string());
             continue;
         }
 
@@ -5249,7 +5339,7 @@ fn delete_with_env(env: &AgentEnv, ids: &[String], hard: bool) -> Result<Value, 
                 continue;
             };
             let Some(trash) = entry.trash.as_ref() else {
-                failed.push(format!("回收站记录缺少文件位置：{raw}"));
+                failed.push("回收站记录缺少文件位置".to_string());
                 continue;
             };
             if trash.items.is_empty() {
@@ -5311,7 +5401,7 @@ fn delete_with_env(env: &AgentEnv, ids: &[String], hard: bool) -> Result<Value, 
         } else {
             let list = scans.get_or_insert_with(|| scan_all(env));
             let Some(s) = list.iter().find(|s| s.tool == tool && s.sid == sid) else {
-                failed.push(format!("未找到会话文件：{raw}"));
+                failed.push("未找到会话文件".to_string());
                 continue;
             };
             let dir = backup_dir_for(env, tool, sid);
@@ -5379,20 +5469,20 @@ fn restore_with_env(env: &AgentEnv, ids: &[String]) -> Result<Value, String> {
 
     for raw in ids {
         let Some((tool, sid)) = raw.split_once('|') else {
-            failed.push(format!("无效的会话标识：{raw}"));
+            failed.push("无效的会话标识".to_string());
             continue;
         };
         let key = key_of(tool, sid);
         let Some(entry) = state.sessions.get(&key).cloned() else {
-            failed.push(format!("未找到回收站记录：{raw}"));
+            failed.push("未找到回收站记录".to_string());
             continue;
         };
         if !entry.is_deleted() {
-            failed.push(format!("会话不在回收站：{raw}"));
+            failed.push("会话不在回收站".to_string());
             continue;
         }
         let Some(trash) = entry.trash.as_ref() else {
-            failed.push(format!("回收站记录缺少文件位置：{raw}"));
+            failed.push("回收站记录缺少文件位置".to_string());
             continue;
         };
         if trash.items.is_empty() {
@@ -5430,11 +5520,11 @@ fn restore_with_env(env: &AgentEnv, ids: &[String]) -> Result<Value, String> {
             moved_any = true;
         }
         if let Some(e) = err {
-            failed.push(format!("{raw}：{e}"));
+            failed.push(format!("恢复失败：{e}"));
             continue;
         }
         if !moved_any {
-            failed.push(format!("回收站文件已丢失：{raw}"));
+            failed.push("回收站文件已丢失".to_string());
             continue;
         }
         if let Some(first) = trash.items.first() {
@@ -5535,7 +5625,7 @@ fn claude_assistant_text(content: &Value) -> String {
 }
 
 fn load_codex_messages(path: &Path) -> Result<Vec<Value>, String> {
-    let text = read_text(path)?;
+    let text = read_codex_rollout_text(path)?;
     let mut out: Vec<Value> = Vec::new();
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
@@ -5644,7 +5734,7 @@ fn load_copilot_messages(path: &Path) -> Result<Vec<Value>, String> {
 fn load_messages(tool: &str, sid: &str, path: &Path) -> Result<Vec<Value>, String> {
     match adapter_for(tool) {
         Some(a) => (a.load)(sid, path),
-        None => Err(format!("不支持的会话来源：{tool}")),
+        None => Err("不支持的会话来源".to_string()),
     }
 }
 
@@ -5666,7 +5756,7 @@ fn transcript_with_env(
     limit: Option<usize>,
 ) -> Result<Value, String> {
     if tool_name(tool).is_none() {
-        return Err(format!("不支持的会话来源：{tool}"));
+        return Err("不支持的会话来源".to_string());
     }
     if sid.trim().is_empty() {
         return Err("会话 ID 不能为空".to_string());
@@ -6453,6 +6543,46 @@ mod tests {
         assert_eq!(msgs[0]["text"], "Codex 里的第一个提问");
         assert_eq!(msgs[1]["role"], "assistant");
         assert_eq!(msgs[1]["text"], "Codex 的回答");
+    }
+
+    #[test]
+    fn codex_zstd_rollout_list_transcript_and_workspace() {
+        let tmp = TempHome::new("codex-zstd");
+        let env = AgentEnv::at(&tmp.path);
+        let sid = "019eacf3-c1fd-77c2-8205-79b59c396245";
+        let dir = tmp.path.join(".codex/sessions/2026/06/09");
+        fs::create_dir_all(&dir).unwrap();
+        let rollout = dir.join(format!("rollout-2026-06-09T23-15-16-{sid}.jsonl.zst"));
+        let text = format!(
+            "{}\n{}\n{}\n{}\n",
+            format_args!(
+                r#"{{"timestamp":"2026-06-09T23:15:16Z","type":"session_meta","payload":{{"id":"{sid}","cwd":"E:/work/codex-old","source":"cli"}}}}"#
+            ),
+            r#"{"timestamp":"2026-06-09T23:15:16Z","type":"turn_context","payload":{"cwd":"E:/work/codex-old"}}"#,
+            r#"{"timestamp":"2026-06-09T23:15:17Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"压缩会话里的提问"}]}}"#,
+            r#"{"timestamp":"2026-06-09T23:15:18Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"压缩会话里的回答"}]}}"#,
+        );
+        fs::write(&rollout, zstd::stream::encode_all(text.as_bytes(), 1).unwrap()).unwrap();
+
+        let items = list_items(&env);
+        assert_eq!(items.len(), 1);
+        let s = find_item(&items, "codex", sid);
+        assert_eq!(s["projectDir"], "E:/work/codex-old");
+        assert_eq!(s["title"], "压缩会话里的提问");
+
+        let tr = transcript_with_env(&env, "codex", sid, None, None).unwrap();
+        assert_eq!(tr["totalMessages"], 2);
+        assert_eq!(tr["messages"][0]["text"], "压缩会话里的提问");
+        assert_eq!(tr["messages"][1]["text"], "压缩会话里的回答");
+
+        // 修改工作目录后仍保持 zstd 压缩格式，且解码后 cwd 已更新
+        set_workspace_with_env(&env, "codex", sid, "E:/work/codex-new").unwrap();
+        let decoded = zstd_decode(&fs::read(&rollout).unwrap()).unwrap();
+        let decoded = String::from_utf8(decoded).unwrap();
+        assert_eq!(decoded.matches("E:/work/codex-new").count(), 2);
+        assert!(!decoded.contains("codex-old"));
+        assert!(codex_zstd_path(&rollout));
+        assert_eq!(list_items(&env).len(), 1);
     }
 
     #[test]
@@ -7944,3 +8074,6 @@ CREATE TABLE part (message_id TEXT, session_id TEXT, sequence INTEGER, data TEXT
     }
 
 }
+
+
+

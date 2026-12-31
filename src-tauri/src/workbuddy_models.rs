@@ -36,6 +36,75 @@ fn backup_root(variant: Variant) -> PathBuf {
         .join(variant.as_str())
 }
 
+/// 模型配置的目标产品：WorkBuddy 国内 / 国际版，或 VS Code CodeBuddy 插件。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelTarget {
+    Workbuddy(Variant),
+    VscodeCodeBuddy,
+}
+
+impl ModelTarget {
+    /// 同时接受旧命令的档位值（`cn` / `ai`）与统一命令的目标值。
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "cn" | "workbuddy-cn" => Ok(Self::Workbuddy(Variant::Cn)),
+            "ai" | "workbuddy-ai" => Ok(Self::Workbuddy(Variant::Ai)),
+            "vscode-codebuddy" => Ok(Self::VscodeCodeBuddy),
+            _ => Err("不支持的模型配置目标".into()),
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Workbuddy(Variant::Cn) => "cn",
+            Self::Workbuddy(Variant::Ai) => "ai",
+            Self::VscodeCodeBuddy => "vscode-codebuddy",
+        }
+    }
+
+    pub fn path(self) -> PathBuf {
+        match self {
+            Self::Workbuddy(variant) => models_file(variant),
+            Self::VscodeCodeBuddy => vscode_models_file(),
+        }
+    }
+
+    pub fn backup_root(self) -> PathBuf {
+        match self {
+            Self::Workbuddy(variant) => backup_root(variant),
+            Self::VscodeCodeBuddy => accounts::store_dir()
+                .join("backups")
+                .join("vscode-codebuddy-models"),
+        }
+    }
+}
+
+/// 与插件 `customModelsUserConfigPath` 同口径：
+/// `WORKBUDDY_CONFIG_DIR` 优先于 `CODEBUDDY_CONFIG_DIR`，均未设置时使用 `~/.codebuddy`。
+fn resolve_vscode_models_file(
+    home: &Path,
+    workbuddy_dir: Option<&str>,
+    codebuddy_dir: Option<&str>,
+) -> PathBuf {
+    if let Some(dir) = workbuddy_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir).join("models.json");
+    }
+    if let Some(dir) = codebuddy_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir).join("models.json");
+    }
+    home.join(".codebuddy").join("models.json")
+}
+
+fn vscode_models_file() -> PathBuf {
+    let workbuddy_dir = std::env::var("WORKBUDDY_CONFIG_DIR").ok();
+    let codebuddy_dir = std::env::var("CODEBUDDY_CONFIG_DIR").ok();
+    resolve_vscode_models_file(
+        &crate::paths::home_dir(),
+        workbuddy_dir.as_deref(),
+        codebuddy_dir.as_deref(),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // models.json 文档读写（保留形态与未知字段）
 // ---------------------------------------------------------------------------
@@ -250,14 +319,14 @@ fn payload_model(v: &Value) -> Option<Value> {
     }))
 }
 
-fn payload_for(variant: Variant, path: &Path, doc: &Doc) -> Value {
+fn payload_for(target: ModelTarget, path: &Path, doc: &Doc) -> Value {
     let models: Vec<Value> = doc.entries().iter().filter_map(payload_model).collect();
     let local_count = models
         .iter()
         .filter(|m| m.get("local").and_then(Value::as_bool) == Some(true))
         .count();
     json!({
-        "variant": variant.as_str(),
+        "variant": target.key(),
         "file": path.display().to_string(),
         "exists": path.is_file(),
         "count": models.len(),
@@ -268,15 +337,15 @@ fn payload_for(variant: Variant, path: &Path, doc: &Doc) -> Value {
     })
 }
 
-/// 列出某档位的自定义模型（API Key 脱敏）。
-pub fn list(variant_str: &str) -> Result<Value, String> {
-    let variant = Variant::from_str(variant_str);
-    let path = models_file(variant);
+/// 列出某个目标的自定义模型（API Key 脱敏）。
+pub fn list(target_str: &str) -> Result<Value, String> {
+    let target = ModelTarget::parse(target_str)?;
+    let path = target.path();
     let doc = Doc::read(&path)?;
-    Ok(payload_for(variant, &path, &doc))
+    Ok(payload_for(target, &path, &doc))
 }
 
-fn backup_file(path: &Path, backup_root: &Path) -> Result<Option<PathBuf>, String> {
+pub(crate) fn backup_file(path: &Path, backup_root: &Path) -> Result<Option<PathBuf>, String> {
     if !path.is_file() || !settings::backup_enabled() {
         return Ok(None);
     }
@@ -600,6 +669,38 @@ fn delete_inner(path: &Path, backup_root: &Path, id: &str) -> Result<Option<Path
     Ok(backup)
 }
 
+/// 批量删除：校验全部目标存在后，只备份 / 写入一次，避免逐条删除留下半成品。
+fn batch_delete_inner(
+    path: &Path,
+    backup_root: &Path,
+    ids: &[String],
+) -> Result<(usize, Option<PathBuf>), String> {
+    let mut doc = Doc::read(path)?;
+    let ids: std::collections::HashSet<&str> = ids
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .collect();
+    if ids.is_empty() {
+        return Err("请先选择要删除的模型".into());
+    }
+    let existing: std::collections::HashSet<&str> = doc
+        .entries()
+        .iter()
+        .filter_map(entry_id)
+        .collect();
+    if ids.iter().any(|id| !existing.contains(id)) {
+        return Err("部分模型已不存在，请刷新后重试".into());
+    }
+    let deleted = ids.len();
+    let backup = backup_file(path, backup_root)?;
+    doc.entries_mut().retain(|entry| {
+        entry_id(entry).is_some_and(|id| !ids.contains(id))
+    });
+    doc.write(path)?;
+    Ok((deleted, backup))
+}
+
 fn find_api_key(doc: &Doc, model_id: &str) -> Option<String> {
     doc.entries()
         .iter()
@@ -704,7 +805,7 @@ fn batch_add_inner(
 }
 
 fn mutation_result(
-    variant: Variant,
+    target: ModelTarget,
     path: &Path,
     message: String,
     backup: Option<PathBuf>,
@@ -713,52 +814,65 @@ fn mutation_result(
     Ok(json!({
         "message": message,
         "backup": backup.map(|p| p.to_string_lossy().to_string()),
-        "payload": payload_for(variant, path, &doc),
+        "payload": payload_for(target, path, &doc),
     }))
 }
 
 /// 新增 / 更新一条模型配置。
 pub fn save(
-    variant_str: &str,
+    target_str: &str,
     model: Value,
     previous_id: Option<String>,
 ) -> Result<Value, String> {
-    let variant = Variant::from_str(variant_str);
-    let path = models_file(variant);
-    let backup = save_inner(&path, &backup_root(variant), &model, previous_id.as_deref())?;
+    let target = ModelTarget::parse(target_str)?;
+    let path = target.path();
+    let backup = save_inner(&path, &target.backup_root(), &model, previous_id.as_deref())?;
     let id = model
         .get("id")
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    mutation_result(variant, &path, format!("已保存模型「{id}」"), backup)
+    mutation_result(target, &path, format!("已保存模型「{id}」"), backup)
 }
 
 /// 删除一条模型配置。
-pub fn delete(variant_str: &str, id: &str) -> Result<Value, String> {
-    let variant = Variant::from_str(variant_str);
-    let path = models_file(variant);
-    let backup = delete_inner(&path, &backup_root(variant), id)?;
+pub fn delete(target_str: &str, id: &str) -> Result<Value, String> {
+    let target = ModelTarget::parse(target_str)?;
+    let path = target.path();
+    let backup = delete_inner(&path, &target.backup_root(), id)?;
     mutation_result(
-        variant,
+        target,
         &path,
         format!("已删除模型「{}」", id.trim()),
         backup,
     )
 }
 
+/// 批量删除模型配置。
+pub fn batch_delete(target_str: &str, ids: Vec<String>) -> Result<Value, String> {
+    let target = ModelTarget::parse(target_str)?;
+    let path = target.path();
+    let (deleted, backup) = batch_delete_inner(&path, &target.backup_root(), &ids)?;
+    mutation_result(
+        target,
+        &path,
+        format!("已删除 {deleted} 个模型"),
+        backup,
+    )
+}
+
 /// 批量添加模型（从上游拉取的模型列表里勾选的条目），跳过已存在 / 非法条目。
 pub fn batch_add(
-    variant_str: &str,
+    target_str: &str,
     entries: Vec<Value>,
     template: Value,
     api_key_from: Option<String>,
 ) -> Result<Value, String> {
-    let variant = Variant::from_str(variant_str);
-    let path = models_file(variant);
+    let target = ModelTarget::parse(target_str)?;
+    let path = target.path();
     let (added, skipped, backup) = batch_add_inner(
         &path,
-        &backup_root(variant),
+        &target.backup_root(),
         &entries,
         &template,
         api_key_from.as_deref(),
@@ -776,7 +890,7 @@ pub fn batch_add(
         "added": added,
         "skipped": skipped,
         "backup": backup.map(|p| p.to_string_lossy().to_string()),
-        "payload": payload_for(variant, &path, &doc),
+        "payload": payload_for(target, &path, &doc),
     }))
 }
 
@@ -785,7 +899,7 @@ pub fn batch_add(
 // ---------------------------------------------------------------------------
 
 fn resolve_api_key(
-    variant: Variant,
+    target: ModelTarget,
     explicit: Option<&str>,
     from_model: Option<&str>,
 ) -> Result<Option<String>, String> {
@@ -793,7 +907,7 @@ fn resolve_api_key(
         return Ok(Some(k.to_string()));
     }
     if let Some(id) = from_model.map(str::trim).filter(|s| !s.is_empty()) {
-        let doc = Doc::read(&models_file(variant))?;
+        let doc = Doc::read(&target.path())?;
         let key = find_api_key(&doc, id)
             .ok_or_else(|| format!("模型「{id}」没有保存 API Key，无法复用"))?;
         return Ok(Some(key));
@@ -921,14 +1035,14 @@ fn extract_reply(v: &Value) -> String {
 
 /// 从上游中转站拉取可用模型列表（`GET <base>/models`）。
 pub async fn fetch_upstream(
-    variant_str: &str,
+    target_str: &str,
     url: &str,
     api_key: Option<String>,
     api_key_from: Option<String>,
 ) -> Result<Value, String> {
-    let variant = Variant::from_str(variant_str);
+    let target = ModelTarget::parse(target_str)?;
     let models_url = models_url_for(url)?;
-    let key = resolve_api_key(variant, api_key.as_deref(), api_key_from.as_deref())?;
+    let key = resolve_api_key(target, api_key.as_deref(), api_key_from.as_deref())?;
     let client = net::client(settings::proxy().as_deref())?;
 
     let mut req = client
@@ -961,7 +1075,7 @@ pub async fn fetch_upstream(
 
 /// 测试模型连通性：Chat Completions 发一条极短对话；Responses 协议改为探测模型列表接口。
 pub async fn test_model(
-    variant_str: &str,
+    target_str: &str,
     url: &str,
     model_id: &str,
     use_custom_protocol: bool,
@@ -969,13 +1083,13 @@ pub async fn test_model(
     api_key: Option<String>,
     api_key_from: Option<String>,
 ) -> Result<Value, String> {
-    let variant = Variant::from_str(variant_str);
+    let target = ModelTarget::parse(target_str)?;
     validate_url(url)?;
     let model_id = model_id.trim();
     if model_id.is_empty() {
         return Err("模型 ID 不能为空".into());
     }
-    let key = resolve_api_key(variant, api_key.as_deref(), api_key_from.as_deref())?;
+    let key = resolve_api_key(target, api_key.as_deref(), api_key_from.as_deref())?;
     let client = net::client(settings::proxy().as_deref())?;
     let started = std::time::Instant::now();
 
@@ -1062,6 +1176,35 @@ mod tests {
     }
 
     #[test]
+    fn model_target_parses_workbuddy_and_vscode_codebuddy() {
+        assert_eq!(ModelTarget::parse("cn").unwrap(), ModelTarget::Workbuddy(Variant::Cn));
+        assert_eq!(ModelTarget::parse("ai").unwrap(), ModelTarget::Workbuddy(Variant::Ai));
+        assert_eq!(ModelTarget::parse("workbuddy-cn").unwrap(), ModelTarget::Workbuddy(Variant::Cn));
+        assert_eq!(ModelTarget::parse("workbuddy-ai").unwrap(), ModelTarget::Workbuddy(Variant::Ai));
+        assert_eq!(ModelTarget::parse("vscode-codebuddy").unwrap(), ModelTarget::VscodeCodeBuddy);
+        assert!(ModelTarget::parse("unknown").is_err());
+        assert_eq!(ModelTarget::VscodeCodeBuddy.key(), "vscode-codebuddy");
+    }
+
+    #[test]
+    fn vscode_models_path_matches_plugin_override_priority() {
+        let home = PathBuf::from("C:/Users/tester");
+        assert_eq!(
+            resolve_vscode_models_file(&home, None, None),
+            home.join(".codebuddy").join("models.json")
+        );
+        assert_eq!(
+            resolve_vscode_models_file(&home, Some("  "), Some("D:/codebuddy-config")),
+            PathBuf::from("D:/codebuddy-config").join("models.json")
+        );
+        // 与插件一致：两个环境变量都存在时 WORKBUDDY_CONFIG_DIR 优先。
+        assert_eq!(
+            resolve_vscode_models_file(&home, Some("C:/wb-config"), Some("D:/cb-config")),
+            PathBuf::from("C:/wb-config").join("models.json")
+        );
+    }
+
+    #[test]
     fn normalize_and_models_url_match_workbuddy() {
         assert_eq!(
             normalize_chat_url("https://relay.example/v1"),
@@ -1115,7 +1258,7 @@ mod tests {
         )
         .unwrap();
         let doc = Doc::read(&path).unwrap();
-        let payload = payload_for(Variant::Cn, &path, &doc);
+        let payload = payload_for(ModelTarget::Workbuddy(Variant::Cn), &path, &doc);
         assert_eq!(payload["count"], 2);
         assert_eq!(payload["localCount"], 1);
         assert_eq!(payload["customCount"], 1);
@@ -1140,7 +1283,7 @@ mod tests {
         .unwrap();
         let doc = Doc::read(&wrapped).unwrap();
         assert!(doc.wrapped);
-        let payload = payload_for(Variant::Ai, &wrapped, &doc);
+        let payload = payload_for(ModelTarget::Workbuddy(Variant::Ai), &wrapped, &doc);
         assert_eq!(payload["shape"], "wrapped");
         assert_eq!(payload["count"], 1);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1296,6 +1439,34 @@ mod tests {
         assert!(raw[0].get("onlyReasoning").is_none());
         assert!(raw[0].get("maxInputTokens").is_none());
         assert!(raw[0].get("temperature").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_delete_is_atomic_and_backs_up_once() {
+        let dir = temp_dir("batch-delete");
+        let path = dir.join("models.json");
+        let broot = dir.join("backups");
+        std::fs::write(
+            &path,
+            r#"[{"id":"a","url":"https://a/v1"},{"id":"b","url":"https://b/v1"},{"id":"c","url":"https://c/v1"}]"#,
+        )
+        .unwrap();
+        let _g = settings::backup_override(true);
+        let (deleted, backup) = batch_delete_inner(
+            &path,
+            &broot,
+            &["a".into(), "c".into(), "a".into()],
+        )
+        .unwrap();
+        assert_eq!(deleted, 2);
+        assert!(backup.is_some());
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw.as_array().unwrap().len(), 1);
+        assert_eq!(raw[0]["id"], "b");
+        assert!(batch_delete_inner(&path, &broot, &["a".into(), "b".into()]).is_err());
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw.as_array().unwrap().len(), 1, "失败时不得写入半成品");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

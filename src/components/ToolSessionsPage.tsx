@@ -5,7 +5,7 @@ import {
   type ToolSessionItem,
   type WorkspaceMigrateResult,
 } from "@/lib/api";
-import { formatTime } from "@/lib/format";
+import { formatSessionTime } from "@/lib/format";
 import { useFeedback } from "@/lib/hooks";
 import { folderKey, toolSourceOf } from "@/lib/platformManifest";
 import { createToolSessionAdapter, type ToolSessionMeta } from "@/lib/adapters/toolSessionAdapter";
@@ -379,7 +379,7 @@ function ToolSessionViewer({
     session.uid ? session.accountLabel : null,
     session.workspace ? `工作区 · ${session.workspace}` : null,
     session.messageCount > 0 ? `${session.messageCount} 条消息` : null,
-    formatTime(session.lastMessageAt || session.createdAt),
+    formatSessionTime(session.lastMessageAt || session.createdAt),
   ]
     .filter(Boolean)
     .join(" · ");

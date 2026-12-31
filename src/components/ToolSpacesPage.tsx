@@ -7,7 +7,7 @@ import {
   type ToolSpaceItem,
 } from "@/lib/api";
 import { createToolSpaceAdapter } from "@/lib/adapters/toolSpaceAdapter";
-import { errText, formatTime } from "@/lib/format";
+import { errText, formatSessionTime } from "@/lib/format";
 import { folderKey, isAgentToolPlatform, toolSourceOf } from "@/lib/platformManifest";
 import { Badge, Button, Field, Modal, Notice, Spinner, Switch, TextButton, inputStyle } from "./ui";
 import { ScopeBarShell } from "./AccountScope";
@@ -283,7 +283,7 @@ function SpaceDetailDialog({
             .map((s) => ({
               id: s.id,
               title: s.title,
-              sub: `${s.projectName ?? "项目"} · ${formatTime(s.lastActiveAt || s.createdAt)}`,
+              sub: `${s.projectName ?? "项目"} · ${formatSessionTime(s.lastActiveAt || s.createdAt)}`,
               kind: "agent" as const,
               raw: s,
             }));
@@ -296,7 +296,7 @@ function SpaceDetailDialog({
             .map((s) => ({
               id: s.id,
               title: s.title,
-              sub: `${s.cwdLabel ?? "工作区"} · ${formatTime(s.lastMessageAt || s.createdAt)}`,
+              sub: `${s.cwdLabel ?? "工作区"} · ${formatSessionTime(s.lastMessageAt || s.createdAt)}`,
               kind: "tool" as const,
               raw: s,
             }));
@@ -389,7 +389,7 @@ function SessionModal({
         open
         onClose={onClose}
         title={<span className="min-w-0 break-words">{s.title}</span>}
-        subtitle={`${s.toolName} · ${s.projectName ?? "项目"} · ${formatTime(s.lastActiveAt || s.createdAt)}`}
+        subtitle={`${s.toolName} · ${s.projectName ?? "项目"} · ${formatSessionTime(s.lastActiveAt || s.createdAt)}`}
         width={760}
         footer={
           <Button variant="soft" onClick={onClose}>
@@ -414,7 +414,7 @@ function SessionModal({
       open
       onClose={onClose}
       title={<span className="min-w-0 break-words">{s.title}</span>}
-      subtitle={`${s.workspace ?? "工作区"} · ${formatTime(s.lastMessageAt || s.createdAt)}`}
+      subtitle={`${s.workspace ?? "工作区"} · ${formatSessionTime(s.lastMessageAt || s.createdAt)}`}
       width={760}
       footer={
         <Button variant="soft" onClick={onClose}>

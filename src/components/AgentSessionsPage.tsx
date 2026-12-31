@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, type AgentSessionItem, type SessionDedupPreview } from "@/lib/api";
-import { formatTime } from "@/lib/format";
+import { formatSessionTime } from "@/lib/format";
 import { useFeedback } from "@/lib/hooks";
 import { agentTitleWriteMode, folderKey, platformMeta } from "@/lib/platformManifest";
 import {
@@ -107,7 +107,7 @@ export function AgentSessionsPage({ platformId }: { platformId: string }) {
       description={(r) =>
         `按工具管理本机会话：重命名、置顶、调整所属空间（修改工作目录），删除后可随时从回收站恢复。当前工具 ${toolNameOf(r)} 的会话保存在 ${dataPath}。`
       }
-      searchPlaceholder="搜索标题、项目目录或会话 ID…"
+      searchPlaceholder="搜索标题或项目目录…"
       loadingLabel="正在读取会话…"
       clear={{ label: "清空搜索" }}
       renderScopeBar={({ reload, loading, busy }) => (
@@ -232,7 +232,7 @@ function AgentSessionViewer({
   const meta = [
     session.toolName,
     session.projectName ? `项目 · ${session.projectName}` : null,
-    formatTime(session.lastActiveAt || session.createdAt),
+    formatSessionTime(session.lastActiveAt || session.createdAt),
   ]
     .filter(Boolean)
     .join(" · ");

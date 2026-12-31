@@ -1,6 +1,6 @@
 [package]
 name = "nexum"
-version = "0.4.1"
+version = "0.4.2"
 description = "Nexum — 多智能体平台 · 账号与会话管理面板"
 authors = ["Nexum Contributors"]
 edition = "2021"
@@ -39,6 +39,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 base64 = "0.22"
 # Gemini CLI 按 sha256(项目目录) 命名临时项目桶：修改会话所属空间 / 工作目录时需据此搬移会话文件。
 sha2 = "0.11"
+toml = "0.8"
+serde_yaml = "0.9"
 
 # CodeBuddy IDE / VS Code CodeBuddy 插件：Chromium Safe Storage 加解密（state.vscdb 注入）。
 # Windows 走 DPAPI + AES-256-GCM（v10），macOS/Linux 走 PBKDF2-SHA1 + AES-128-CBC。

@@ -18,14 +18,28 @@ export function formatTime(ms?: number | null): string {
     : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+/**
+ * 会话时间展示：保留原始时间戳的精度（到时分秒），不做相对时间或日期截断。
+ * 仅当本地时分秒全为 0（原始数据只有日期粒度）时省略时钟部分。
+ */
+export function formatSessionTime(ms?: number | null): string {
+  if (!ms || ms <= 0) return "";
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const sameYear = d.getFullYear() === new Date().getFullYear();
+  const date = sameYear
+    ? `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+    : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const hasClock = d.getHours() !== 0 || d.getMinutes() !== 0 || d.getSeconds() !== 0;
+  return hasClock
+    ? `${date} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+    : date;
+}
+
 /** 把 unknown 错误统一转成可展示文本（Tauri 命令通常抛字符串）。 */
 export function errText(e: unknown): string {
   return typeof e === "string" ? e : String(e);
-}
-
-/** 复合会话 / 工作区哈希的短展示：过长时截断为前 8 位加省略号。 */
-export function shortHash(hash: string): string {
-  return hash.length > 10 ? `${hash.slice(0, 8)}…` : hash;
 }
 
 /** 文件大小展示（账号快照文件列表用）。 */

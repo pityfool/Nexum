@@ -457,7 +457,7 @@ export function AgentAccountsPanel({ platformId }: { platformId: string }) {
             open={!!detail}
             onClose={() => !busy && setDetailId(null)}
             title="账号详情"
-            subtitle={detail ? detail.id : undefined}
+            subtitle={detail ? detail.summary || `${detail.files.length} 个配置文件` : undefined}
             width={540}
             dismissible={!busy}
             footer={

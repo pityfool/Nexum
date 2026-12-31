@@ -11,7 +11,6 @@ import {
   PaletteIcon,
   SettingsIcon,
   ShieldIcon,
-  DownloadIcon,
 } from "./icons";
 
 function formatBytes(bytes: number): string {
@@ -31,13 +30,16 @@ const THEME_OPTIONS: { value: Theme; label: string }[] = [
 export function SettingsPage({
   settings,
   onChange,
-  onOpenUpdates,
 }: {
   settings: SettingsPayload;
   onChange: (
-    patch: Partial<Pick<SettingsPayload, "theme" | "checkUpdatesOnStart" | "backupBeforeWrite" | "proxy">>
+    patch: Partial<
+      Pick<
+        SettingsPayload,
+        "theme" | "checkUpdatesOnStart" | "backupBeforeWrite" | "onlyShowDetectedApps" | "proxy"
+      >
+    >
   ) => Promise<SettingsPayload | null>;
-  onOpenUpdates: () => void;
 }) {
   const [proxyDraft, setProxyDraft] = useState(settings.proxy);
   const [savingProxy, setSavingProxy] = useState(false);
@@ -90,6 +92,22 @@ export function SettingsPage({
             value={settings.theme}
             options={THEME_OPTIONS}
             onChange={(v) => void onChange({ theme: v })}
+          />
+        </div>
+
+        <div className="h-px" style={{ background: "var(--border)" }} />
+
+        <div className="flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <div className="text-[13px] font-medium">侧边栏只显示有数据的应用</div>
+            <div className="mt-0.5 text-[11.5px]" style={{ color: "var(--muted)" }}>
+              按本机是否存在该平台的用户数据过滤应用栏（例如识别到 WorkBuddy 数据才显示 WorkBuddy）；
+              关闭时显示全部已适配应用
+            </div>
+          </div>
+          <Switch
+            checked={settings.onlyShowDetectedApps}
+            onChange={(v) => void onChange({ onlyShowDetectedApps: v })}
           />
         </div>
       </Card>
@@ -221,15 +239,11 @@ export function SettingsPage({
               <Badge tone="ok">MIT License</Badge>
             </div>
             <div className="mt-1 text-[11.5px]" style={{ color: "var(--muted)" }}>
-              AI AGENT CONTROL · 当前完整支持 WorkBuddy，预留 Claude Code / Codex 等平台
+              AI AGENT CONTROL · 已适配 WorkBuddy、CodeBuddy 系列及 16 个 AI 工具
             </div>
           </div>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button size="sm" variant="soft" onClick={onOpenUpdates}>
-            <DownloadIcon size={14} />
-            检查更新
-          </Button>
           <Button size="sm" variant="soft" onClick={() => void openRepo()}>
             <ExternalIcon size={14} />
             GitHub 仓库

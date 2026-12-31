@@ -2692,7 +2692,7 @@ fn soft_delete_ext(env: &ToolEnv, source: &str, keys: &[ExtKey]) -> Result<Value
             Ok(())
         })();
         if let Err(e) = one {
-            failed.push(format!("{}: {}", key.conv_id, e));
+            failed.push(format!("会话处理失败：{e}"));
         }
     }
     if state_dirty {
