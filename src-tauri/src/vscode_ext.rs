@@ -255,10 +255,12 @@ pub fn build_ext_session_json(acc: &Value, existing: Option<&str>) -> String {
 // ---------------------------------------------------------------------------
 
 /// 精确映像名：`Code`（忽略 .exe / 路径 / 大小写），排除 Insiders / CodeBuddy 等。
+#[cfg_attr(not(windows), allow(dead_code))]
 fn is_code_image_name(name: &str) -> bool {
     tool_process::image_stem(name).eq_ignore_ascii_case("Code")
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn keep_code_row(row: &tool_process::ProcRow) -> bool {
     let file_name = row
         .exe
@@ -334,6 +336,7 @@ impl RunningInstance {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn windows_fallback_code_exe() -> Option<PathBuf> {
     #[cfg(windows)]
     {

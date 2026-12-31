@@ -95,6 +95,29 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # macOS runner 的 hdiutil 偶发 "Resource busy" / "DiskArbitration expired"
+      # （actions/runner-images#7522）。Tauri 内置 bundle_dmg.sh（create-dmg 1.2.1）
+      # 只重试 detach 的 exit 16，且失败后留下残留挂载与 rw 镜像，导致重跑继续失败。
+      # 这里在 PATH 前列挂一个同名 hdiutil 包装：只对已知瞬时故障重试，其余错误原样失败。
+      - name: Enable hdiutil retry wrapper (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          chmod +x scripts/hdiutil-retry/hdiutil
+          echo "${{ github.workspace }}/scripts/hdiutil-retry" >> "$GITHUB_PATH"
+
+      - name: Pre-bundle cleanup (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          sync || true
+          sudo mdutil -a -i off || true
+          hdiutil info || true
+          for volume in /Volumes/Nexum*; do
+            [ -d "$volume" ] && hdiutil detach "$volume" -force || true
+          done
+          rm -f src-tauri/target/release/bundle/macos/rw.*.dmg || true
+
       - name: Typecheck
         run: npm run typecheck
 

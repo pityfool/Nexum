@@ -4,6 +4,14 @@
 
 ## [0.4.2] — 全平台模型管理 · 插件 5.1 兼容与数据迁移
 
+### 修复（CI 检查与 macOS 打包稳定性）
+
+- 修复 `cargo clippy -- -D warnings` 报错（冗余闭包、`while let` 迭代器、多余借用与 `mut`），并清理
+  macOS 编译时只在 Windows 使用的未使用函数告警。
+- 发布工作流为 macOS 构建增加 `hdiutil` 重试包装（`scripts/hdiutil-retry/hdiutil`，仅重试
+  `Resource busy` / `DiskArbitration` 等瞬时故障）与打包前清理（卸载残留卷、删除半成品 rw 镜像、
+  关闭 Spotlight 索引），规避 runner 上 `hdiutil: create failed - Resource busy` 导致的 dmg 偶发失败。
+
 ### 优化（会话时间显示到时分秒）
 
 - 会话列表 / 详情 / 正文 / 空间会话条目等统一改用 `formatSessionTime`：保留原始时间戳的时分秒

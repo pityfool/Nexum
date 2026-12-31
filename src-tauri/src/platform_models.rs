@@ -51,7 +51,7 @@ fn strip_jsonc(text: &str) -> String {
             match chars.peek() {
                 Some('/') => {
                     chars.next();
-                    while let Some(n) = chars.next() {
+                    for n in chars.by_ref() {
                         if n == '\n' {
                             out.push('\n');
                             break;
@@ -62,7 +62,7 @@ fn strip_jsonc(text: &str) -> String {
                 Some('*') => {
                     chars.next();
                     let mut prev = '\0';
-                    while let Some(n) = chars.next() {
+                    for n in chars.by_ref() {
                         if prev == '*' && n == '/' {
                             break;
                         }
@@ -633,7 +633,7 @@ fn save_nested(l: &ProviderLayout, root: &mut Value, model: &Value) -> Result<()
     let key = model.get("apiKey").and_then(Value::as_str).map(str::trim);
     let clear_key = model.get("clearApiKey").and_then(Value::as_bool).unwrap_or(false);
 
-    let mut providers = ensure_path(root, l.providers_path);
+    let providers = ensure_path(root, l.providers_path);
     let provider = if providers.is_array() {
         let arr = providers.as_array_mut().expect("checked");
         let idx = arr.iter().position(|p| get_str(p, l.provider_id_keys).as_deref() == Some(pkey.as_str()));
@@ -644,7 +644,7 @@ fn save_nested(l: &ProviderLayout, root: &mut Value, model: &Value) -> Result<()
             arr.last_mut().expect("pushed")
         }
     } else {
-        obj_mut(&mut providers)
+        obj_mut(providers)
             .entry(pkey.clone())
             .or_insert_with(|| json!({}))
     };

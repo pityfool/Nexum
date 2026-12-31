@@ -1,0 +1,71 @@
+#!/bin/bash
+# hdiutil 抖动重试包装（仅用于 macOS CI）。
+#
+# 背景：GitHub Actions 的 macOS runner 上 hdiutil create / detach 偶发
+# "hdiutil: create failed - Resource busy" 与 "hdiutil: detach: timeout for
+# DiskArbitration expired"（actions/runner-images#7522）。Tauri 内置的
+# bundle_dmg.sh 是 create-dmg 1.2.1：只对 detach 的 exit 16 重试，且失败后
+# 不清理残留挂载与 rw 镜像，导致后续重跑继续失败。
+#
+# 本包装只拦截 `create` / `detach` 两条子命令，只对上述瞬时故障重试：
+#   - create 失败前若留下半成品镜像，先删除再重试（避免 File exists）
+#   - detach 从第二次尝试起追加 -force
+# 其他子命令与其他错误保持原样立即失败，不掩盖真实问题。
+set -u
+
+REAL_HDIUTIL="/usr/bin/hdiutil"
+MAX_ATTEMPTS="${HDIUTIL_RETRY_ATTEMPTS:-8}"
+
+cmd="${1:-}"
+case "$cmd" in
+  create | detach) ;;
+  *)
+    exec "$REAL_HDIUTIL" "$@"
+    ;;
+esac
+
+# create 的最后一个参数是输出镜像路径；detach 失败时用于日志。
+last_arg=""
+for arg in "$@"; do
+  last_arg="$arg"
+done
+
+stderr_file="$(mktemp "${TMPDIR:-/tmp}/hdiutil-stderr.XXXXXX")"
+trap 'rm -f "$stderr_file"' EXIT
+
+is_transient_error() {
+  grep -Eq "Resource busy|DiskArbitration expired|drive not detached|couldn't unmount" "$stderr_file"
+}
+
+attempt=1
+while [ "$attempt" -le "$MAX_ATTEMPTS" ]; do
+  : >"$stderr_file"
+  if [ "$cmd" = "detach" ] && [ "$attempt" -gt 1 ]; then
+    "$REAL_HDIUTIL" "$@" -force 2>"$stderr_file"
+  else
+    "$REAL_HDIUTIL" "$@" 2>"$stderr_file"
+  fi
+  status=$?
+  if [ "$status" -eq 0 ]; then
+    exit 0
+  fi
+
+  # stdout 已直通；stderr 只在最终失败或下一次成功前读到才算数，这里先缓冲。
+  if ! is_transient_error; then
+    cat "$stderr_file" >&2
+    exit "$status"
+  fi
+
+  echo "hdiutil $cmd busy (attempt $attempt/$MAX_ATTEMPTS), retrying..." >&2
+  cat "$stderr_file" >&2
+
+  if [ "$cmd" = "create" ] && [ -n "$last_arg" ] && [ -f "$last_arg" ]; then
+    rm -f "$last_arg"
+  fi
+
+  sleep "$attempt"
+  attempt=$((attempt + 1))
+done
+
+echo "hdiutil $cmd 在 $MAX_ATTEMPTS 次尝试后仍失败（Resource busy）" >&2
+exit 1

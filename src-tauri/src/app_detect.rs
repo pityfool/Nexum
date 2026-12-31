@@ -18,7 +18,6 @@ struct Env {
     codebuddy_ide_roots: Vec<PathBuf>,
     codebuddy_cli_root: PathBuf,
     vscode_ext_dir: Option<PathBuf>,
-    cursor_root: Option<PathBuf>,
 }
 
 impl Env {
@@ -43,7 +42,6 @@ impl Env {
             vscode_ext_dir: app_data
                 .as_ref()
                 .map(|d| d.join("Code").join("User").join("globalStorage").join("tencent-cloud.coding-copilot")),
-            cursor_root: app_data.as_ref().map(|d| d.join("Cursor")),
         }
     }
 
@@ -59,7 +57,6 @@ impl Env {
             vscode_ext_dir: Some(
                 app_data.join("Code").join("User").join("globalStorage").join("tencent-cloud.coding-copilot"),
             ),
-            cursor_root: Some(app_data.join("Cursor")),
         }
     }
 }
@@ -163,7 +160,7 @@ fn has_data_in(id: &str, env: &Env) -> bool {
         "vscode-codebuddy" => env
             .vscode_ext_dir
             .as_deref()
-            .map(|p| has_files(p))
+            .map(has_files)
             .unwrap_or(false),
         // Claude Code：会话正文（projects/**/*.jsonl、sessions/）与会话历史索引
         // （history.jsonl、旧版 ~/.claude.json）。只装了 settings.json 不含会话数据，不算「用过」。

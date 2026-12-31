@@ -39,6 +39,7 @@ fn no_window(cmd: &mut Command) {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 fn no_window(_cmd: &mut Command) {}
 
 /// 运行 PowerShell 脚本并返回 stdout；失败 / 超时返回 `None`。
@@ -65,6 +66,7 @@ pub fn run_powershell(script: &str, timeout_secs: u64) -> Option<String> {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 pub fn run_powershell(_script: &str, _timeout_secs: u64) -> Option<String> {
     None
 }

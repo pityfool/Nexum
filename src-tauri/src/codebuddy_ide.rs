@@ -103,6 +103,7 @@ fn set_active_account_id(flavor: CodeBuddyIdeFlavor, uid: &str) -> Result<(), St
     save_state(&state)
 }
 
+#[cfg(windows)]
 fn cached_app_path(flavor: CodeBuddyIdeFlavor) -> Option<PathBuf> {
     let key = variant_key(flavor_variant(flavor));
     load_state()
@@ -113,6 +114,7 @@ fn cached_app_path(flavor: CodeBuddyIdeFlavor) -> Option<PathBuf> {
         .filter(|p| p.is_file())
 }
 
+#[cfg(windows)]
 fn save_app_path(flavor: CodeBuddyIdeFlavor, path: &Path) {
     let key = variant_key(flavor_variant(flavor));
     let mut state = load_state();

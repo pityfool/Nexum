@@ -212,7 +212,8 @@ fn running_exe_path_windows(variant: Variant) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// 扫描常见安装目录下 `versions/*/` 里最新的 `<Name>-app.exe`。
+/// 扫描常见安装目录下 `versions/*/` 里最新的 `<Name>-app.exe`（仅 Windows 安装形态）。
+#[cfg(windows)]
 fn scan_install_dirs(variant: Variant) -> Option<PathBuf> {
     let main = image_names(variant)[0];
     let app_exe = format!("{main}-app.exe");
