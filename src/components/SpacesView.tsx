@@ -83,8 +83,10 @@ export function SpacesView<T>({
   const seq = useRef(0);
   const blocked = blockedNotice ?? null;
 
-  // 切换平台 / 账号（适配器变化）时重置查询、页签与弹窗
+  // 切换平台 / 账号（适配器变化）时重置查询、页签与弹窗，并清掉旧平台列表
   useEffect(() => {
+    seq.current += 1;
+    setResult(null);
     setQuery("");
     setTab("active");
     setConfirm(null);
@@ -92,6 +94,15 @@ export function SpacesView<T>({
     setDetail(null);
     setMergeNotice(null);
   }, [adapter]);
+
+  // 页签 / 搜索变化时递增序号并清空旧列表，避免「回收站」页签下短暂显示正常空间行与操作按钮
+  useEffect(() => {
+    seq.current += 1;
+    setResult(null);
+    setConfirm(null);
+    setEditing(null);
+    setDetail(null);
+  }, [tab, query]);
 
   const reload = useCallback(async () => {
     if (blocked) {

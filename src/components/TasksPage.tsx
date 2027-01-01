@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   type AccountsPayload,
@@ -30,26 +30,34 @@ export function TasksPage({ payload }: { payload: AccountsPayload }) {
     setCreateOpen(false);
   }, [scope.variant, scope.uid]);
 
+  const seq = useRef(0);
+
   const reload = useCallback(async () => {
+    const my = ++seq.current;
     if (!scope.uid) {
       setData(null);
       setSessions([]);
+      setLoading(false);
       return;
     }
     setLoading(true);
+    setData(null);
+    setSessions([]);
     try {
       const [groups, list] = await Promise.all([
         api.taskGroupsList(scope.variant, scope.uid),
         api.sessionsList(scope.variant, scope.uid, { limit: 500 }),
       ]);
+      if (my !== seq.current) return;
       setData(groups);
       setSessions(list.sessions.filter((s) => !s.deleted));
       setError(null);
     } catch (e) {
+      if (my !== seq.current) return;
       setError(errText(e));
       setData(null);
     } finally {
-      setLoading(false);
+      if (my === seq.current) setLoading(false);
     }
   }, [scope.variant, scope.uid]);
 

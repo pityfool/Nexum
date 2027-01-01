@@ -184,6 +184,7 @@ export function ModelsPage({ platform = "workbuddy" }: { platform?: "workbuddy" 
   useEffect(() => {
     let alive = true;
     setLoading(true);
+    setData(null);
     setError(null);
     setHint(null);
     setBackup(null);

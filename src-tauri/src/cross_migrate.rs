@@ -1452,7 +1452,7 @@ pub struct RunInput {
     pub source_variant: Option<String>,
     /// WorkBuddy 作为目标时的版本（cn / ai）；其它目标忽略。
     pub target_variant: Option<String>,
-    /// 迁到 WorkBuddy 时是否按工作目录归入 / 新建空间（其它目标始终登记目标平台空间）。
+    /// 是否在目标平台按来源空间名 / 工作目录归入或新建空间（默认开启；Antigravity 无空间概念）。
     pub with_groups: bool,
 }
 
@@ -1632,12 +1632,33 @@ fn run_core(
                         }
                     }
                     if !patch.is_empty() {
-                        let _ = agent_sessions::update_with_env(
+                        if let Err(e) = agent_sessions::update_with_env(
                             env,
                             &target,
                             &w.sid,
                             &Value::Object(patch),
-                        );
+                        ) {
+                            // 标题 / 置顶覆盖层写不进去时不能报成功：清掉刚写入的目标文件，
+                            // 避免「来源已进回收站、目标标题 / 置顶丢失」的半截迁移。
+                            for p in &w.paths {
+                                if p.is_dir() {
+                                    let _ = fs::remove_dir_all(p);
+                                } else {
+                                    let _ = fs::remove_file(p);
+                                }
+                            }
+                            if target == "codex" {
+                                let _ = agent_sessions::remove_codex_title_index(
+                                    &env.codex.join("session_index.jsonl"),
+                                    &w.sid,
+                                );
+                            }
+                            failed.push(json!({
+                                "title": meta.title,
+                                "error": format!("写入目标标题 / 置顶状态失败：{e}"),
+                            }));
+                            continue;
+                        }
                     }
                 }
                 let target_paths: Vec<String> = w

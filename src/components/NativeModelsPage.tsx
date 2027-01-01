@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   type ModelTestResult,
@@ -64,18 +64,24 @@ export function NativeModelsPage({ platform, productName }: { platform: string; 
   const [form, setForm] = useState<FormState>(emptyForm());
   const [formError, setFormError] = useState<string | null>(null);
 
+  const seq = useRef(0);
+
   const reload = useCallback(async () => {
+    const my = ++seq.current;
     setLoading(true);
     setError(null);
+    setData(null);
     try {
       const r = await api.nativePlatformModelsList(platform);
+      if (my !== seq.current) return;
       setData(r);
       setSelected((prev) => new Set([...prev].filter((id) => r.models.some((m) => m.id === id))));
     } catch (e) {
+      if (my !== seq.current) return;
       setError(errText(e));
       setData(null);
     } finally {
-      setLoading(false);
+      if (my === seq.current) setLoading(false);
     }
   }, [platform]);
 
@@ -98,6 +104,7 @@ export function NativeModelsPage({ platform, productName }: { platform: string; 
     backup: string | null;
     payload: NativeModelsPayload;
   }) {
+    seq.current += 1;
     setData(res.payload);
     setSelected(new Set());
     setBatchDeleteOpen(false);

@@ -132,8 +132,11 @@ export function SessionsView<T>({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [adapter]);
 
-  // 页签 / 搜索 / 筛选变化时清空选择与查看弹窗
+  // 页签 / 搜索 / 筛选变化时清空选择与查看弹窗，并清掉上一个条件下的旧列表，
+  // 避免「回收站」页签下短暂（或异常）显示正常会话行与操作按钮。
   useEffect(() => {
+    seq.current += 1;
+    setResult(null);
     clearSelection();
     setViewing(null);
   }, [tab, queryInput, filtersKey, adapter, clearSelection]);

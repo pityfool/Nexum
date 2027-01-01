@@ -95,10 +95,14 @@ export function CrossMigratePanel({ platforms }: { platforms: PlatformInfo[] }) 
     setTargetId(pick?.id ?? "");
   }, [sources, sourceId, targetId]);
 
-  // 来源 / 目标 / 版本变化时重新读取来源会话（已迁移标记按当前目标平台统计）
+  // 来源 / 目标 / 版本变化时先清掉旧平台的会话列表与结果，
+  // 再重新读取来源会话（已迁移标记按当前目标平台统计）
   useEffect(() => {
     if (!sourceId) return;
     let alive = true;
+    setSessions(null);
+    setResult(null);
+    clearSelection();
     setLoadingSessions(true);
     setSessionsError(null);
     api

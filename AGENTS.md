@@ -9,7 +9,7 @@ Nexum 是 Tauri v2 桌面应用（Rust 后端 `src-tauri/` + React/TS 前端 `sr
 `docs/cc-switch-adaptation.md`、`CHANGELOG.md`。
 
 ```bash
-cd src-tauri && cargo test --lib          # 后端单测（当前基线 266 passed）
+cd src-tauri && cargo test --lib          # 后端单测（当前基线 267 passed）
 cd src-tauri && cargo check --all-targets # 后端全目标编译告警检查
 npm test                                  # 前端单测（Vitest：tests/*.test.ts，当前基线 118 passed）
 npx tsc --noEmit                          # 前端类型检查
@@ -196,16 +196,19 @@ npm run build                             # 前端构建
 
 ## 跨平台迁移（`src-tauri/src/cross_migrate.rs`）
 
-- 口径：来源为全部支持会话管理的平台（只读），目标限定 12 个文件 / JSONL / JSON 存储的平台
+- 口径：来源为全部支持会话管理的平台（写入成功的来源会话会移入来源平台回收站），目标限定 12 个文件 / JSONL / JSON 存储的平台
   （`TARGETS`：workbuddy、claude-code、qoder-cli、codex、gemini-cli、copilot-cli、pi、omp、kimi、dsh、agy、grokbuild）；
   其余平台会话在第三方数据库里，只可迁出，选为目标时返回明确错误。新增目标必须同步 `TARGETS`、`write_agent_target`
   分支与 `every_file_target_roundtrips_through_its_reader` 回读单测；`providers.rs` 的能力矩阵自动按
   `cross_migrate::supports_target` 为 12 个平台声明「可迁入 / 可迁出」、其余声明「仅可迁出」。
 - 迁移语义：写入成功的来源会话一律移入来源平台回收站（WorkBuddy `sessions::delete(..., false)`、
-  agent 平台 `agent_sessions::delete_with_env(env, &["tool|sid"], false)`、tool 平台
+  agent 平台   `agent_sessions::delete_with_env(env, &["tool|sid"], false)`、tool 平台
   `tool_sessions::delete(source_key, ids, false)`），之后可在来源平台回收站恢复；软删失败计入
   `trashFailed` / `trashError` 不中断，`ok = failed.is_empty() && trashFailed == 0`；前端接口与面板已无
   `move_source` / 复制 / 两边都留口径。
+- Codex 回收站与 `session_index.jsonl` 同步：软删 / 彻底删除时备份并移除该会话在 `~/.codex/session_index.jsonl`
+  的标题行（备份受全局备份开关控制），移动正文失败时补回索引行；恢复时先备份索引再补回标题行，
+  避免迁移迁出后 Codex 侧仍显示已进回收站的会话。
 - 字段映射（来源有对应字段的值必须带到目标，新增字段同步 `SourceMeta` / `FullSession`、各平台读写分支与
   `every_file_target_roundtrips_through_its_reader`）：标题、置顶与置顶时间（`pinnedAt`）、创建时间与最后活跃时间
   （`session_times` 优先会话级 `created_at` / `updated_at`，缺失才回退首末消息时间）、工作目录、来源空间名

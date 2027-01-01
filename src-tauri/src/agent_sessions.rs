@@ -25,7 +25,7 @@
 //! 软删只在 `~/.nexum/agent-sessions-state.json` 标记，彻底删除前先备份数据库文件再尽力清理库内记录并留隐藏标记。
 //!
 //! 每条会话都是可管理的资产：
-//! - 重命名（自定义标题保存在 `~/.nexum/agent-sessions-state.json`，不改原始文件）
+//! - 重命名（有原生标题字段的工具写回原始存储，其余保存在 `~/.nexum/agent-sessions-state.json` 覆盖层）
 //! - 置顶
 //! - 移入回收站：把会话文件 / 目录移动到 `~/.nexum/trash/agent-sessions/<tool>/<sid>/`
 //! - 恢复：按记录的原路径移回
@@ -3913,6 +3913,66 @@ fn apply_codex_title(env: &AgentEnv, s: &Scanned, title: Option<&str>) -> Result
     }])
 }
 
+/// Codex：`~/.codex/session_index.jsonl` 中移除某个会话的索引行（软删 / 彻底删除 / 迁移回滚时同步清理）。
+pub(crate) fn remove_codex_title_index(index: &Path, sid: &str) -> Result<usize, String> {
+    remove_jsonl_lines(index, |obj| obj.get("id").and_then(Value::as_str) == Some(sid))
+}
+
+/// Codex：回收站恢复时把标题记录补回 `session_index.jsonl`（已有则不重复追加）。
+fn append_codex_title_index(index: &Path, sid: &str, title: &str) -> Result<(), String> {
+    let text = fs::read_to_string(index).unwrap_or_default();
+    let exists = text.lines().any(|line| {
+        serde_json::from_str::<Value>(line.trim())
+            .ok()
+            .and_then(|v| v.get("id").and_then(Value::as_str).map(str::to_string))
+            == Some(sid.to_string())
+    });
+    if exists {
+        return Ok(());
+    }
+    if let Some(parent) = index.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建 Codex 配置目录失败：{e}"))?;
+    }
+    let mut out = text;
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(
+        &serde_json::to_string(&json!({ "id": sid, "thread_name": title }))
+            .map_err(|e| format!("序列化 Codex 会话索引失败：{e}"))?,
+    );
+    out.push('\n');
+    durable_write_str(index, &out).map_err(|e| format!("写入 session_index.jsonl 失败：{e}"))
+}
+
+/// 备份并清理 Codex 的 session_index.jsonl 标题记录（备份受全局备份开关控制）。
+fn cleanup_codex_title_index(
+    env: &AgentEnv,
+    tool: &str,
+    sid: &str,
+    dir: &Path,
+    backups: &mut Vec<String>,
+) -> Result<(), String> {
+    if tool != "codex" {
+        return Ok(());
+    }
+    let index = env.codex.join("session_index.jsonl");
+    if !index.exists() {
+        return Ok(());
+    }
+    match backup_paths(dir, tool, sid, std::slice::from_ref(&index)) {
+        Ok(b) => {
+            if let Some(b) = b {
+                backups.push(b);
+            }
+        }
+        Err(e) => return Err(format!("备份 Codex 会话索引失败：{e}")),
+    }
+    remove_codex_title_index(&index, sid)
+        .map(|_| ())
+        .map_err(|e| format!("清理 Codex 会话索引失败：{e}"))
+}
+
 /// GitHub Copilot CLI：会话目录内 `workspace.yaml` 的 `name:` 行。
 fn apply_copilot_title(s: &Scanned, title: Option<&str>) -> Result<Vec<String>, String> {
     let dir = s
@@ -5322,6 +5382,25 @@ pub(crate) fn delete_with_env(env: &AgentEnv, ids: &[String], hard: bool) -> Res
                 failed.push("未找到会话文件".to_string());
                 continue;
             };
+            // Codex 标题保存在 session_index.jsonl：软删时同步清理该索引行，
+            // 否则 Codex 侧仍会显示已进回收站的会话（跨平台迁移迁出后同样生效）。
+            let codex_index = if tool == "codex" {
+                let index = env.codex.join("session_index.jsonl");
+                if index.exists() {
+                    let dir = backup_dir_for(env, tool, sid);
+                    match cleanup_codex_title_index(env, tool, sid, &dir, &mut backups) {
+                        Ok(()) => Some(index),
+                        Err(e) => {
+                            failed.push(format!("{}：{e}", s.raw_title));
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             match move_to_trash(env, s, now) {
                 Ok((trash, meta)) => {
                     let mut entry = existing.unwrap_or_default();
@@ -5331,7 +5410,16 @@ pub(crate) fn delete_with_env(env: &AgentEnv, ids: &[String], hard: bool) -> Res
                     state.sessions.insert(key, entry);
                     changed += 1;
                 }
-                Err(e) => failed.push(format!("{}：{e}", s.raw_title)),
+                Err(e) => {
+                    if let Some(index) = codex_index {
+                        let title = existing
+                            .as_ref()
+                            .and_then(|e| e.custom_title.as_deref())
+                            .unwrap_or(&s.raw_title);
+                        let _ = append_codex_title_index(&index, sid, title);
+                    }
+                    failed.push(format!("{}：{e}", s.raw_title));
+                }
             }
             continue;
         }
@@ -5390,6 +5478,10 @@ pub(crate) fn delete_with_env(env: &AgentEnv, ids: &[String], hard: bool) -> Res
                     continue;
                 }
             }
+            if let Err(e) = cleanup_codex_title_index(env, tool, sid, &dir, &mut backups) {
+                failed.push(e);
+                continue;
+            }
             for p in &paths {
                 if p.exists() {
                     if let Err(e) = remove_path(p) {
@@ -5440,6 +5532,10 @@ pub(crate) fn delete_with_env(env: &AgentEnv, ids: &[String], hard: bool) -> Res
                     failed.push(format!("备份失败：{e}"));
                     continue;
                 }
+            }
+            if let Err(e) = cleanup_codex_title_index(env, tool, sid, &dir, &mut backups) {
+                failed.push(e);
+                continue;
             }
             for p in &s.move_paths {
                 if p.exists() {
@@ -5506,34 +5602,69 @@ pub(crate) fn restore_with_env(env: &AgentEnv, ids: &[String]) -> Result<Value, 
             changed += 1;
             continue;
         }
+        // 先预检原位置冲突，避免移到一半才发现冲突、留下半截状态
+        let conflict = trash.items.iter().any(|item| {
+            PathBuf::from(&item.stored).exists() && PathBuf::from(&item.original).exists()
+        });
+        if conflict {
+            failed.push("恢复失败：原位置已存在同名文件".to_string());
+            continue;
+        }
+        let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut moved_any = false;
         let mut err: Option<String> = None;
+        let codex_title = if tool == "codex" {
+            Some(
+                entry
+                    .custom_title
+                    .clone()
+                    .or_else(|| entry.meta.as_ref().map(|m| m.raw_title.clone()))
+                    .unwrap_or_else(|| sid.to_string()),
+            )
+        } else {
+            None
+        };
         for item in &trash.items {
             let stored = PathBuf::from(&item.stored);
             let original = PathBuf::from(&item.original);
             if !stored.exists() {
                 continue;
             }
-            if original.exists() {
-                err = Some(format!("原位置已存在同名文件：{}", original.display()));
-                break;
-            }
             if let Some(parent) = original.parent() {
                 let _ = fs::create_dir_all(parent);
             }
             if let Err(e) = move_path(&stored, &original) {
-                err = Some(format!("恢复失败：{e}"));
+                err = Some(e);
                 break;
             }
+            done.push((stored, original));
             moved_any = true;
         }
         if let Some(e) = err {
+            // 移动中途失败时把已移回的文件放回回收站，避免「文件在原位、状态仍在回收站」
+            for (stored, original) in done.iter().rev() {
+                let _ = move_path(original, stored);
+            }
             failed.push(format!("恢复失败：{e}"));
             continue;
         }
         if !moved_any {
             failed.push("回收站文件已丢失".to_string());
             continue;
+        }
+        // 先备份并补回 Codex 索引；失败时一并回滚已移回的文件，保证文件与状态一致
+        if let Some(title) = codex_title {
+            let index = env.codex.join("session_index.jsonl");
+            let dir = backup_dir_for(env, tool, sid);
+            let idx_res = backup_paths(&dir, tool, sid, std::slice::from_ref(&index))
+                .and_then(|_| append_codex_title_index(&index, sid, &title));
+            if let Err(e) = idx_res {
+                for (stored, original) in done.iter().rev() {
+                    let _ = move_path(original, stored);
+                }
+                failed.push(format!("恢复 Codex 会话索引失败：{e}"));
+                continue;
+            }
         }
         if let Some(first) = trash.items.first() {
             if let Some(parent) = PathBuf::from(&first.stored).parent() {
@@ -6551,6 +6682,75 @@ mod tests {
         assert_eq!(msgs[0]["text"], "Codex 里的第一个提问");
         assert_eq!(msgs[1]["role"], "assistant");
         assert_eq!(msgs[1]["text"], "Codex 的回答");
+    }
+
+    #[test]
+    fn codex_trash_syncs_session_index_and_restore() {
+        let tmp = TempHome::new("codex-trash-index");
+        let env = AgentEnv::at(&tmp.path);
+        let sid = "019cc369-bd7c-7891-b371-7b20b4fe0b18";
+        let other = "019cc369-bd7c-7891-b371-7b20b4fe0b19";
+        let index = tmp.path.join(".codex/session_index.jsonl");
+        write_file(
+            &index,
+            &format!(
+                "{{\"id\":\"{sid}\",\"thread_name\":\"待迁移的会话\"}}\n{{\"id\":\"{other}\",\"thread_name\":\"保留的会话\"}}\n"
+            ),
+        );
+        let rollout = tmp
+            .path
+            .join(".codex/sessions/2026/01/02")
+            .join(format!("rollout-2026-01-02T03-04-05-{sid}.jsonl"));
+        write_file(
+            &rollout,
+            &format!(
+                "{}\n{}\n",
+                format_args!(
+                    r#"{{"timestamp":"2026-01-02T03:04:05Z","type":"session_meta","payload":{{"id":"{sid}","cwd":"E:/work/codex-demo","timestamp":"2026-01-02T03:04:05Z"}}}}"#
+                ),
+                r#"{"timestamp":"2026-01-02T03:04:07Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"提问"}]}}"#,
+            ),
+        );
+
+        let key = format!("codex|{sid}");
+        let r = delete_with_env(&env, std::slice::from_ref(&key), false).unwrap();
+        assert_eq!(r["changed"], 1, "{r}");
+        assert!(!rollout.exists());
+        let idx = fs::read_to_string(&index).unwrap();
+        assert!(!idx.contains(sid), "软删后 session_index 不应再包含该会话：{idx}");
+        assert!(idx.contains(other), "其它会话的索引必须保留：{idx}");
+        let items = list_items(&env);
+        assert_eq!(items.len(), 1);
+        assert!(items[0]["deletedAt"].as_i64().is_some());
+        assert_eq!(items[0]["title"], "待迁移的会话");
+        assert_eq!(
+            items[0]["sourcePath"],
+            rollout.to_string_lossy().replace('/', "\\")
+        );
+
+        let r = restore_with_env(&env, std::slice::from_ref(&key)).unwrap();
+        assert_eq!(r["changed"], 1, "{r}");
+        assert!(rollout.exists());
+        let idx = fs::read_to_string(&index).unwrap();
+        assert!(idx.contains(&format!("\"id\":\"{sid}\"")), "恢复后应补回索引：{idx}");
+        assert!(idx.contains("待迁移的会话"), "恢复后应补回标题：{idx}");
+        assert!(idx.contains(other));
+        let items = list_items(&env);
+        assert_eq!(items.len(), 1);
+        assert!(items[0]["deletedAt"].is_null());
+
+        // 原位置被占用时恢复失败：不得补回索引行，也不能把回收站条目误清掉
+        let r = delete_with_env(&env, std::slice::from_ref(&key), false).unwrap();
+        assert_eq!(r["changed"], 1);
+        write_file(&rollout, "占位文件");
+        let r = restore_with_env(&env, std::slice::from_ref(&key)).unwrap();
+        assert_eq!(r["changed"], 0, "{r}");
+        assert_eq!(r["failed"].as_array().unwrap().len(), 1);
+        let idx = fs::read_to_string(&index).unwrap();
+        assert!(!idx.contains(&format!("\"id\":\"{sid}\"")), "恢复失败不应补回索引：{idx}");
+        let items = list_items(&env);
+        assert_eq!(items.len(), 1);
+        assert!(items[0]["deletedAt"].as_i64().is_some());
     }
 
     #[test]
