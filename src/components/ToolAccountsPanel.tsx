@@ -6,10 +6,13 @@ import {
   type AccountsPayload,
   type CodebuddyCliStatus,
   type IdeFlavorStatus,
+  type ProbeResult,
   type VscodeExtStatus,
 } from "@/lib/api";
 import { createToolAccountAdapter, type ToolAccountSnapshot } from "@/lib/adapters/toolAccountAdapter";
 import type { AccountRow } from "@/lib/adapters/types";
+import { credentialBadge, credentialStatusText, probeLine, probeTone } from "@/lib/credential";
+import { errText } from "@/lib/format";
 import {
   getToolStatus,
   isToolStatusPending,
@@ -256,6 +259,8 @@ function ToolAccountDetailDialog({
   onClose: () => void;
 }) {
   const a = row.raw;
+  const credBadge = credentialBadge(a.credential);
+
   return (
     <Modal
       open
@@ -269,6 +274,7 @@ function ToolAccountDetailDialog({
               当前
             </Badge>
           ) : null}
+          {credBadge ? <Badge tone={credBadge.tone ?? "warn"}>{credBadge.label}</Badge> : null}
         </span>
       }
       subtitle={TOOL_DESC[platformId] ?? undefined}
@@ -297,6 +303,7 @@ function ToolAccountDetailDialog({
           <StateLine label="登录凭据">
             {a.plainToken ? "明文 token，可注入此工具" : "加密凭据（$wbEncrypted），需重新登录"}
           </StateLine>
+          <StateLine label="凭据状态">{credentialStatusText(a.credential)}</StateLine>
           <StateLine label="目标">
             {platformId === "codebuddy-ide"
               ? a.variant === "cn"
@@ -343,12 +350,33 @@ export function ToolAccountsPanel({
   const [restart, setRestart] = useState(false);
   const [detectLines, setDetectLines] = useState<string[]>([]);
   const [detail, setDetail] = useState<AccountRow<AccountItem> | null>(null);
+  /** 行内「刷新 Token」的最近一次联网校验结果（按账号 uid）。 */
+  const [probeResults, setProbeResults] = useState<Record<string, ProbeResult>>({});
 
   const snapshot: ToolAccountSnapshot = useMemo(
     () => ({ payload, ide, cli, vscode }),
     [payload, ide, cli, vscode]
   );
-  const adapter = useMemo(() => createToolAccountAdapter(platformId, snapshot), [platformId, snapshot]);
+  const adapter = useMemo(
+    () => createToolAccountAdapter(platformId, snapshot, probeResults),
+    [platformId, snapshot, probeResults]
+  );
+
+  // 切换平台或账号库变化后，旧的联网校验结果不再可信。
+  useEffect(() => {
+    setProbeResults((prev) => (Object.keys(prev).length > 0 ? {} : prev));
+  }, [platformId, payload]);
+
+  /** 列表行内「刷新 Token」：向平台官方接口重新校验该账号的令牌是否仍有效。 */
+  async function doRefreshToken(row: AccountRow<AccountItem>, h: AccountsViewHelpers) {
+    try {
+      const res = await api.accountProbe(row.raw.uid);
+      setProbeResults((prev) => ({ ...prev, [row.raw.uid]: res }));
+      h.notify(probeTone(res), `${row.name}：${probeLine(res)}`);
+    } catch (e) {
+      h.notify("danger", errText(e));
+    }
+  }
 
   const onRefreshedRef = useRef(onRefreshed);
   onRefreshedRef.current = onRefreshed;
@@ -430,6 +458,7 @@ export function ToolAccountsPanel({
         }}
         onSwitch={(row, h) => void doSwitch(row, h)}
         onOpenDetail={(row) => setDetail(row)}
+        onRefreshToken={(row, h) => void doRefreshToken(row, h)}
         renderFeedback={() =>
           detectLines.length > 0 ? (
             <Notice tone="info">

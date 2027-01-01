@@ -64,7 +64,7 @@ const PAGE_META: Record<Page, { title: string; desc: string }> = {
     title: "模型管理",
     desc: "管理自定义模型：上游中转站的接口地址、API Key、协议、能力与上下文参数",
   },
-  cross: { title: "跨平台迁移", desc: "把会话记录与项目分组在不同 AI 智能体平台之间迁移（例如 WorkBuddy ↔ Codex），规划中" },
+  cross: { title: "跨平台迁移", desc: "把会话记录与工作目录在不同 AI 智能体平台之间复制迁移（例如 WorkBuddy ↔ Codex）" },
   sessions: { title: "会话管理", desc: "查看、搜索、改标题、置顶、换空间 / 任务分组，软删可恢复" },
   "tool-sessions": {
     title: "会话管理",

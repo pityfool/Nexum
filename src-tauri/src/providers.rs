@@ -539,6 +539,19 @@ fn all_platforms() -> Vec<PlatformDef> {
             p.capabilities
                 .push(("模型管理（原生配置 / 批量操作）", true));
         }
+        // 跨平台迁移：只有会话以文件 / JSONL / JSON 存放的平台能作为接收方（其余平台的会话在
+        // 第三方 SQLite / 扩展数据库里，直接写入有损坏风险），但仍可作为迁出来源。
+        if p.sessions {
+            let can_target = crate::cross_migrate::supports_target(p.id);
+            p.capabilities.push((
+                if can_target {
+                    "跨平台迁移（可迁入 / 可迁出）"
+                } else {
+                    "跨平台迁移（仅可迁出）"
+                },
+                true,
+            ));
+        }
         p
     })
     .collect()
@@ -706,6 +719,21 @@ mod tests {
         for id in ["claude-code", "codex", "gemini-cli", "copilot-cli", "qoder-cli", "opencode", "pi", "omp", "mcode", "kimi", "agy", "grokbuild"] {
             assert!(has(id, "复制恢复命令", true), "{id} 应声明复制恢复命令能力");
         }
+        // 跨平台迁移：12 个文件型平台可作接收方；数据库型平台仅可迁出
+        for id in [
+            "workbuddy", "claude-code", "qoder-cli", "codex", "gemini-cli", "copilot-cli",
+            "pi", "omp", "kimi", "dsh", "agy", "grokbuild",
+        ] {
+            assert!(has(id, "跨平台迁移（可迁入", true), "{id} 应声明可接收迁移");
+        }
+        for id in [
+            "codebuddy-ide", "codebuddy-cli", "vscode-codebuddy",
+            "opencode", "openclaw", "hermes", "mcode", "zcode",
+        ] {
+            assert!(has(id, "跨平台迁移（仅可迁出", true), "{id} 只应声明可迁出");
+            assert!(!has(id, "跨平台迁移（可迁入", true), "{id} 不应声明可迁入");
+        }
+        assert!(!has("cursor", "跨平台迁移", true), "未适配平台不应声明跨平台迁移");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type AccountItem, type AccountsPayload } from "@/lib/api";
+import { credentialBadge, credentialNotice, credentialStatusText } from "@/lib/credential";
 import { errText } from "@/lib/format";
 import { Avatar, Badge, Button, Field, Modal, Notice, Spinner, inputStyle } from "./ui";
 
@@ -37,6 +38,8 @@ export function AccountDetailDialog({
       : account.hasToken
       ? "本机捕获或导入"
       : "手动添加";
+  const credBadge = credentialBadge(account.credential);
+  const credNotice = credentialNotice(account.credential);
 
   async function save() {
     if (!account) return;
@@ -118,6 +121,7 @@ export function AccountDetailDialog({
                 </Badge>
               ) : null}
               {!account.hasToken ? <Badge tone="warn">仅迁移</Badge> : null}
+              {credBadge ? <Badge tone={credBadge.tone ?? "warn"}>{credBadge.label}</Badge> : null}
             </div>
             <div className="mt-1 text-[11.5px]" style={{ color: "var(--muted)" }}>
               {account.email || account.phone || sourceLabel}
@@ -138,7 +142,10 @@ export function AccountDetailDialog({
             label="登录凭据"
             value={account.hasToken ? "已保存，可一键切换" : "未保存，仅作迁移目标"}
           />
+          <InfoRow label="凭据状态" value={credentialStatusText(account.credential)} />
         </div>
+
+        {credNotice ? <Notice tone={credNotice.tone}>{credNotice.text}</Notice> : null}
 
         {/* 编辑 */}
         <div className="flex flex-col gap-2.5">

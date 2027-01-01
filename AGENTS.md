@@ -9,9 +9,9 @@ Nexum 是 Tauri v2 桌面应用（Rust 后端 `src-tauri/` + React/TS 前端 `sr
 `docs/cc-switch-adaptation.md`、`CHANGELOG.md`。
 
 ```bash
-cd src-tauri && cargo test --lib          # 后端单测（当前基线 229 passed）
+cd src-tauri && cargo test --lib          # 后端单测（当前基线 266 passed）
 cd src-tauri && cargo check --all-targets # 后端全目标编译告警检查
-npm test                                  # 前端单测（Vitest：tests/*.test.ts，当前基线 81 passed）
+npm test                                  # 前端单测（Vitest：tests/*.test.ts，当前基线 118 passed）
 npx tsc --noEmit                          # 前端类型检查
 npm run build                             # 前端构建
 ```
@@ -169,6 +169,72 @@ npm run build                             # 前端构建
   （这些分支为后端通用能力保留；在对应平台补齐配置与写回格式前，账号页不会暴露入口。）
 - **开放新平台前先做完**：在 `oauth2.rs` 补内置端点与 Scope + 原生凭据写回格式 + 单测，再登记
   `OAUTH2_LOGIN_PLATFORM_IDS` 并补前端白名单测试；只配置了端点但没有可用客户端配置入口 / 写回格式的平台继续不放入口。
+- **登录凭据有效期探测（本机时间判断，不联网）**：`credential_expiry.rs` 是唯一判定口径——能解析出到期时间
+  （`expiresAt` / `expiry_date` / `expires` 等，秒 / 毫秒 / RFC 3339 自动归一）时按当前时间比较：剩余超过 7 天
+  `valid`、7 天内 `expiring`、已过期但仍有未过期（或未记录到期时间）的刷新令牌 `refreshable`、否则 `expired`；
+  保存了凭据但无到期时间（API Key / 加密信封）为 `unknown`，没有凭据为 `missing`。
+  `accounts::list_payload` 每条账号附 `credential`；`tool_accounts::payload_ctx` 按账号快照文件内容
+  （JSON / JSONC / TOML / YAML / `.env`，最后回退逐行扫描）附 `credential`，只读快照、不联网、不改写文件。
+  前端 `src/lib/credential.ts` 统一徽章与详情文案（`登录已过期` danger；`凭据即将过期` / `已到期 · 可续期` warn），
+  列表映射与三个账号详情弹窗直接复用，不要在页面里另写一套判定或重复展示正常 / 无法判断的状态。
+- **行内「刷新 Token / 掉线」控件**：`src/lib/credential.ts::tokenControlOf` 是唯一口径——把 `credential` 与
+  最近一次联网校验结果映射为 `AccountRow.tokenControl`（凭据已过期 / 可续期，或联网判定 `invalid` 时
+  `offline = true`，控件显示「掉线」；联网判定 `valid` 覆盖本机过期判定；`missing` 不显示；不支持联网刷新时
+  禁用并在悬停提示原因）。三个账号页把最近一次校验结果（按账号 id / uid）传给适配器，
+  `AccountsView` 行内渲染控件并在点击时回调 `onRefreshToken`，结果通过 `AccountsViewHelpers.notify` 提示；
+  详情弹窗不再放联网检测按钮。
+- **登录凭据联网校验（第二层，用户主动触发）**：`credential_probe.rs` 是唯一口径——只对内置稳定校验端点的
+  平台发只读 GET（WorkBuddy 国内 `www.codebuddy.cn` / 国际 `www.workbuddy.ai` 的 `/v2/chat/completions`
+  网关鉴权；claude-code `api.anthropic.com/v1/me`；gemini-cli Google userinfo 或 API Key 模型列表；
+  codex `api.openai.com/v1/models`），其余平台返回 `unsupported` 并说明原因。凭据只发给签发方官方端点，
+  请求头 / 响应正文不进日志、不回前端、不落盘；不刷新令牌、不改写任何账号文件；只在用户点账号列表行内
+  「刷新 Token」控件（或掉线的「掉线」控件）时执行，绝不在列表加载时自动联网。结果 `outcome` 分 `valid` / `invalid` / `indeterminate`（网络失败、
+  403 地区限制、429、5xx、未知状态）/ `unsupported`，`httpStatus` 与 `message` 均不含凭据；
+  WorkBuddy 网关卡点：401 判失效，其它 4xx 说明已通过鉴权（有效），403 / 429 / 5xx 一律 `indeterminate`。
+  新增平台校验规格时在 `tool_probe_spec` 增加分支、同步 `supports_tool` 并补单测（分类与快照提取是纯函数，
+  单测不联网）；`tool_accounts::payload_ctx` 的 `probeSupported` 控制行内控件是否可联网刷新。
+
+## 跨平台迁移（`src-tauri/src/cross_migrate.rs`）
+
+- 口径：来源为全部支持会话管理的平台（只读），目标限定 12 个文件 / JSONL / JSON 存储的平台
+  （`TARGETS`：workbuddy、claude-code、qoder-cli、codex、gemini-cli、copilot-cli、pi、omp、kimi、dsh、agy、grokbuild）；
+  其余平台会话在第三方数据库里，只可迁出，选为目标时返回明确错误。新增目标必须同步 `TARGETS`、`write_agent_target`
+  分支与 `every_file_target_roundtrips_through_its_reader` 回读单测；`providers.rs` 的能力矩阵自动按
+  `cross_migrate::supports_target` 为 12 个平台声明「可迁入 / 可迁出」、其余声明「仅可迁出」。
+- 迁移语义：写入成功的来源会话一律移入来源平台回收站（WorkBuddy `sessions::delete(..., false)`、
+  agent 平台 `agent_sessions::delete_with_env(env, &["tool|sid"], false)`、tool 平台
+  `tool_sessions::delete(source_key, ids, false)`），之后可在来源平台回收站恢复；软删失败计入
+  `trashFailed` / `trashError` 不中断，`ok = failed.is_empty() && trashFailed == 0`；前端接口与面板已无
+  `move_source` / 复制 / 两边都留口径。
+- 字段映射（来源有对应字段的值必须带到目标，新增字段同步 `SourceMeta` / `FullSession`、各平台读写分支与
+  `every_file_target_roundtrips_through_its_reader`）：标题、置顶与置顶时间（`pinnedAt`）、创建时间与最后活跃时间
+  （`session_times` 优先会话级 `created_at` / `updated_at`，缺失才回退首末消息时间）、工作目录、来源空间名
+  （WorkBuddy 取空间名；agent / tool 来源先查 Nexum 空间定义 `tool_spaces::space_name_for_folder_at`，否则目录名）、
+  模型（Claude / Qoder 助手消息 `model`、WorkBuddy `sessions.model`）、正文与消息时间戳。Pi / OMP 标题写
+  `session_info` 记录（不再写头部 `title`），Kimi `state.json.lastPrompt` 取最后一条用户消息。
+- 幂等：`~/.nexum/cross-migrate.json` 按 `(source, sourceId, target)` 记录 `targetId` 与 `targetPaths`；
+  `targetPaths` 全部存在才算有效，再次迁移跳过（`skipped`），目标文件缺失时重新迁移并替换旧记录。
+  `sessions_payload(source, variant, target)` 的 `migrated` 只按给定目标统计，前端切换目标后已迁移标记不串台。
+- 目标格式必须与 `agent_sessions` 读取器逐字段对齐（参考各 `write_*` 与回读单测）：Claude / Qoder `projects/<slug>/<sid>.jsonl`；
+  Codex `sessions/YYYY/MM/DD/rollout-*.jsonl` + `session_index.jsonl` 标题；Gemini `tmp/<sha256(cwd)>/chats/session-*.json`；
+  Copilot `session-state/<sid>/workspace.yaml` + `events.jsonl`；Pi / Oh My Pi `sessions/<slug>/<sid>.jsonl`；
+  Kimi `sessions/<slug>/<sid>/state.json` + `agents/main/wire.jsonl`；DSH `sessions/<slug>/<sid>/session.jsonl`；
+  Antigravity `brain/<sid>/.system_generated/logs/transcript_full.jsonl`；Grok `sessions/<sid>/summary.json` + `chat_history.jsonl`。
+  无原生标题字段的平台（gemini-cli / dsh / agy）与置顶统一通过 `agent_sessions::update_with_env` 写本地覆盖层。
+- WorkBuddy 目标：要求当前已登录对应版本（`auth::current_uid`）；写 `sessions` 表行（字段按 `table_info` 容错，
+  含 `model` / `created_at` / `updated_at` / `space_id`）+ `projects/<workbuddy_project_dir_name(cwd)>/<sid>.jsonl`；
+  `with_groups` 打开时用 `spaces::ensure_space_for_folder` 按工作目录复用或新建空间并回填 `space_id`
+  （同名活跃空间命中时把新目录并入其 `space_folders`，不丢来源空间的多目录分组）；关闭时不建空间。
+- 非 WorkBuddy 目标空间登记：`with_groups` 打开且目标不是 `agy`（Antigravity 不保存工作目录、无空间概念）时，
+  用 `tool_spaces::ensure_space_for_folder_at(spaces_path, target, 来源空间名, cwd, now)` 复用（复用含该目录的活跃空间）/
+  并入（同名活跃空间）/ 新建空间并写入 `tool-spaces.json`；`groups` 按 `(target|space_id)` 去重计数。
+- 备份受 `settings::backup_enabled()` 控制：开启时只备份会被改写的既有文件（目标 WorkBuddy 数据库、Codex
+  `session_index.jsonl`、来源 WorkBuddy 数据库，以及非 WorkBuddy 目标时存在的 `tool-spaces.json`）并写
+  `manifest.json`（记录 `sourceTrashed` / `trashFailed` / `trashError`）；关闭时不建目录、返回 `backup: null`。
+- 命令：`cross_migrate_targets` / `cross_migrate_sessions(source, variant, target)` /
+  `cross_migrate_run(source, target, ids, source_variant, target_variant, with_groups)`；
+  前端封装在 `src/lib/api.ts`，纯文案与校验口径在 `src/lib/crossMigrate.ts`（含 `tests/crossMigrate.test.ts`），
+  页面为 `src/components/CrossMigratePanel.tsx`（默认开启空间分组、无「来源放进回收站」勾选项，文案按迁移语义说明来源会话会进入回收站）。
 
 ## 前端页面复用层（视图 + 适配器）
 

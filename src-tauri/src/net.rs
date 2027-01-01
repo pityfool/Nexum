@@ -8,9 +8,18 @@ use std::time::Duration;
 use serde_json::Value;
 
 pub fn client(proxy: Option<&str>) -> Result<reqwest::Client, String> {
+    client_with_timeout(proxy, Duration::from_secs(20), Duration::from_secs(10))
+}
+
+/// 自定义超时的客户端（账号凭据联网校验等不希望长时间卡住界面的场景）。
+pub fn client_with_timeout(
+    proxy: Option<&str>,
+    timeout: Duration,
+    connect_timeout: Duration,
+) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .connect_timeout(Duration::from_secs(10))
+        .timeout(timeout)
+        .connect_timeout(connect_timeout)
         .user_agent(format!("Nexum/{}", env!("CARGO_PKG_VERSION")));
     if let Some(proxy) = proxy.map(str::trim).filter(|p| !p.is_empty()) {
         let px = reqwest::Proxy::all(proxy).map_err(|e| format!("代理地址无效：{e}"))?;

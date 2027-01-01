@@ -1,4 +1,4 @@
-import type { AgentAccountItem, AgentAccountsPayload } from "@/lib/api";
+import type { AgentAccountItem, AgentAccountsPayload, ProbeResult } from "@/lib/api";
 import { agentAccountRow } from "./mappers";
 import type { AccountAdapter, AccountListResult } from "./types";
 
@@ -8,6 +8,8 @@ export const AGENT_CAPTURE_DISABLED_HINT = "未检测到本机账号文件，请
 export interface AgentAccountListOptions {
   /** 该平台是否已支持 OAuth 2.0 登录（`platformManifest.ts::supportsOAuth2Login`）。 */
   oauth2?: boolean;
+  /** 最近一次联网校验结果（按账号 id）。 */
+  probeResults?: Record<string, ProbeResult>;
 }
 
 /** AI 工具应用账号列表视图数据（纯函数，便于单元测试）。 */
@@ -15,7 +17,12 @@ export function agentAccountList(
   data: AgentAccountsPayload,
   opts: AgentAccountListOptions = {}
 ): AccountListResult<AgentAccountItem> {
-  const rows = data.accounts.map(agentAccountRow);
+  const rows = data.accounts.map((a) =>
+    agentAccountRow(a, {
+      canRefresh: !!data.probeSupported,
+      probe: opts.probeResults?.[a.id],
+    })
+  );
   const current = data.accounts.find((a) => a.isCurrent) ?? null;
   const canCapture = !!data.hasLiveConfig;
   const reason = canCapture ? null : AGENT_CAPTURE_DISABLED_HINT;

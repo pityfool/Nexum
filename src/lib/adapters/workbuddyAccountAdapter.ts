@@ -1,10 +1,13 @@
-import type { AccountItem, AccountsPayload } from "@/lib/api";
+import type { AccountItem, AccountsPayload, ProbeResult } from "@/lib/api";
 import { workbuddyAccountRow } from "./mappers";
 import type { AccountAdapter, AccountListResult } from "./types";
 
-/** WorkBuddy 账号列表视图数据（纯函数，便于单元测试）。 */
-export function workbuddyAccountList(payload: AccountsPayload): AccountListResult<AccountItem> {
-  const rows = payload.accounts.map(workbuddyAccountRow);
+/** WorkBuddy 账号列表视图数据（纯函数，便于单元测试）。`probeResults` 为最近一次联网校验结果（按账号）。 */
+export function workbuddyAccountList(
+  payload: AccountsPayload,
+  probeResults: Record<string, ProbeResult> = {}
+): AccountListResult<AccountItem> {
+  const rows = payload.accounts.map((a) => workbuddyAccountRow(a, probeResults[a.uid]));
   const uids = new Set(payload.accounts.map((a) => a.uid));
   const currentMissing =
     (!!payload.currentUidCn && !uids.has(payload.currentUidCn)) ||
@@ -43,10 +46,13 @@ export function workbuddyAccountList(payload: AccountsPayload): AccountListResul
   };
 }
 
-export function createWorkbuddyAccountAdapter(payload: AccountsPayload): AccountAdapter<AccountItem> {
+export function createWorkbuddyAccountAdapter(
+  payload: AccountsPayload,
+  probeResults: Record<string, ProbeResult> = {}
+): AccountAdapter<AccountItem> {
   return {
     async list() {
-      return workbuddyAccountList(payload);
+      return workbuddyAccountList(payload, probeResults);
     },
   };
 }

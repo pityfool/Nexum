@@ -5,12 +5,14 @@ import type {
   AccountItem,
   AgentAccountItem,
   AgentSessionItem,
+  ProbeResult,
   SessionItem,
   SpaceItem,
   ToolSessionItem,
   ToolSpaceCascade,
   ToolSpaceItem,
 } from "@/lib/api";
+import { credentialBadge, tokenControlOf } from "@/lib/credential";
 import { formatSessionTime, formatTime } from "@/lib/format";
 import { folderKey } from "@/lib/platformManifest";
 import type { AccountRow, BadgeSpec, SessionRow, SpaceRow } from "./types";
@@ -181,7 +183,7 @@ export function cascadeHint(base: string, cascade: ToolSpaceCascade | undefined)
 }
 
 /** WorkBuddy 账号行（版本徽章 / 当前登录 / 仅迁移标记 + 邮箱或来源副标题）。 */
-export function workbuddyAccountRow(a: AccountItem): AccountRow<AccountItem> {
+export function workbuddyAccountRow(a: AccountItem, probe?: ProbeResult | null): AccountRow<AccountItem> {
   const sourceLabel = a.source === "oauth" ? "OAuth 登录添加" : a.hasToken ? "已保存登录凭据" : "仅作迁移目标";
   const rawSubtitle = a.email || a.phone || "";
   // 手机号脱敏后常与展示名相同，避免重复显示同一串字符
@@ -192,6 +194,8 @@ export function workbuddyAccountRow(a: AccountItem): AccountRow<AccountItem> {
   ];
   if (a.isCurrent) badges.push({ label: "当前登录", tone: "ok", dot: true });
   if (!a.hasToken) badges.push({ label: "仅迁移", tone: "warn" });
+  const credential = credentialBadge(a.credential);
+  if (credential) badges.push(credential);
 
   return {
     id: a.uid,
@@ -203,19 +207,30 @@ export function workbuddyAccountRow(a: AccountItem): AccountRow<AccountItem> {
     subtitle,
     meta: a.note ? [a.note] : [],
     canSwitch: a.hasToken,
+    tokenControl: tokenControlOf(a.credential, probe, {
+      canRefresh: !!a.plainToken,
+      disabledReason: "该账号只保存了加密凭据，无法联网刷新 Token",
+    }),
   };
 }
 
 /** 工具平台账号行（版本 / 当前 / 加密凭据徽章；明文 token 才可切换）。 */
 export function toolAccountRow(
   acc: AccountItem,
-  options: { current: boolean; targetLabel?: string | null; disabledReason?: string | null }
+  options: {
+    current: boolean;
+    targetLabel?: string | null;
+    disabledReason?: string | null;
+    probe?: ProbeResult | null;
+  }
 ): AccountRow<AccountItem> {
   const badges: BadgeSpec[] = [
     { label: acc.variant === "cn" ? "国内版" : "国际版", tone: acc.variant === "cn" ? "neutral" : "accent" },
   ];
   if (options.current) badges.push({ label: "当前", tone: "ok", dot: true });
   if (!acc.plainToken) badges.push({ label: "加密凭据", tone: "warn" });
+  const credential = credentialBadge(acc.credential);
+  if (credential) badges.push(credential);
 
   return {
     id: acc.uid,
@@ -228,13 +243,22 @@ export function toolAccountRow(
     meta: options.targetLabel ? [`目标 ${options.targetLabel}`] : [],
     canSwitch: !options.current,
     switchDisabledReason: options.disabledReason ?? null,
+    tokenControl: tokenControlOf(acc.credential, options.probe, {
+      canRefresh: !!acc.plainToken,
+      disabledReason: "该账号只保存了加密凭据，无法联网刷新 Token",
+    }),
   };
 }
 
 /** AI 工具应用账号行（快照摘要 / 备注 / 文件数 / 更新时间）。 */
-export function agentAccountRow(a: AgentAccountItem): AccountRow<AgentAccountItem> {
+export function agentAccountRow(
+  a: AgentAccountItem,
+  options: { canRefresh?: boolean; probe?: ProbeResult | null } = {}
+): AccountRow<AgentAccountItem> {
   const badges: BadgeSpec[] = [];
   if (a.isCurrent) badges.push({ label: "当前使用", tone: "ok", dot: true });
+  const credential = credentialBadge(a.credential);
+  if (credential) badges.push(credential);
 
   const meta: string[] = [];
   if (a.note) meta.push(a.note);
@@ -250,5 +274,9 @@ export function agentAccountRow(a: AgentAccountItem): AccountRow<AgentAccountIte
     subtitle: a.summary || `${a.files.length} 个配置文件`,
     meta,
     canSwitch: !a.isCurrent,
+    tokenControl: tokenControlOf(a.credential, options.probe, {
+      canRefresh: options.canRefresh ?? false,
+      disabledReason: "该平台没有统一的校验接口，暂不支持联网刷新 Token",
+    }),
   };
 }

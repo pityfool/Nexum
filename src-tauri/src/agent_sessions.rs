@@ -3639,7 +3639,7 @@ fn list_with_env(env: &AgentEnv) -> Value {
     list_scoped_with_env(env, None)
 }
 
-fn list_scoped_with_env(env: &AgentEnv, tool_filter: Option<&str>) -> Value {
+pub(crate) fn list_scoped_with_env(env: &AgentEnv, tool_filter: Option<&str>) -> Value {
     let state = load_state(&env.state_path);
     let scanned = match tool_filter {
         Some(tool) => scan_tool(env, tool),
@@ -3699,7 +3699,7 @@ pub fn update(tool: &str, sid: &str, patch: &Value) -> Result<Value, String> {
     update_with_env(&AgentEnv::real(), tool, sid, patch)
 }
 
-fn update_with_env(env: &AgentEnv, tool: &str, sid: &str, patch: &Value) -> Result<Value, String> {
+pub(crate) fn update_with_env(env: &AgentEnv, tool: &str, sid: &str, patch: &Value) -> Result<Value, String> {
     if tool_name(tool).is_none() {
         return Err("不支持的会话来源".to_string());
     }
@@ -3730,6 +3730,14 @@ fn update_with_env(env: &AgentEnv, tool: &str, sid: &str, patch: &Value) -> Resu
             } else {
                 entry.pinned = false;
                 entry.pinned_at = None;
+            }
+        }
+        // 跨平台迁移等场景可附带原置顶时间，保留来源会话的置顶先后顺序（仅已置顶时生效）。
+        if entry.pinned {
+            if let Some(ts) = obj.get("pinnedAt").and_then(Value::as_i64) {
+                if ts > 0 {
+                    entry.pinned_at = Some(ts);
+                }
             }
         }
     }
@@ -5282,7 +5290,7 @@ pub fn delete(ids: &[String], hard: bool) -> Result<Value, String> {
     delete_with_env(&AgentEnv::real(), ids, hard)
 }
 
-fn delete_with_env(env: &AgentEnv, ids: &[String], hard: bool) -> Result<Value, String> {
+pub(crate) fn delete_with_env(env: &AgentEnv, ids: &[String], hard: bool) -> Result<Value, String> {
     if ids.is_empty() {
         return Err("未选择会话".to_string());
     }
@@ -5459,7 +5467,7 @@ pub fn restore(ids: &[String]) -> Result<Value, String> {
     restore_with_env(&AgentEnv::real(), ids)
 }
 
-fn restore_with_env(env: &AgentEnv, ids: &[String]) -> Result<Value, String> {
+pub(crate) fn restore_with_env(env: &AgentEnv, ids: &[String]) -> Result<Value, String> {
     if ids.is_empty() {
         return Err("未选择会话".to_string());
     }
@@ -5748,7 +5756,7 @@ pub fn transcript(
     transcript_with_env(&AgentEnv::real(), tool, sid, before, limit)
 }
 
-fn transcript_with_env(
+pub(crate) fn transcript_with_env(
     env: &AgentEnv,
     tool: &str,
     sid: &str,

@@ -1182,6 +1182,68 @@ fn create_conn(
     insert_space_conn(conn, uid, &name, &clean, &device_id, now)
 }
 
+/// 跨平台迁移落库用：为某个工作目录找到（或新建）归属空间，返回空间 id。
+/// 优先复用目录集合已包含该目录的活跃空间；其次复用同名活跃空间；否则新建同名空间。
+pub(crate) fn ensure_space_for_folder(
+    conn: &Connection,
+    uid: &str,
+    preferred_name: &str,
+    folder: &str,
+    v: Variant,
+    now: i64,
+) -> Result<String, String> {
+    let Some(target_key) = norm_path(folder) else {
+        return Err("工作目录无效".to_string());
+    };
+    let spaces = fetch_spaces(conn, uid)?;
+    for s in spaces.iter().filter(|s| s.active()) {
+        if folders_of(conn, &s.id)
+            .iter()
+            .filter_map(|f| norm_path(f))
+            .any(|k| k == target_key)
+        {
+            return Ok(s.id.clone());
+        }
+    }
+    let base = clean_name(preferred_name)
+        .or_else(|| {
+            let trimmed = folder.trim().trim_end_matches(['/', '\\']);
+            trimmed
+                .rsplit(['/', '\\'])
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "迁移空间".to_string());
+    let lower = base.to_lowercase();
+    if let Some(existing) = spaces
+        .iter()
+        .find(|s| s.active() && s.name.trim().to_lowercase() == lower)
+    {
+        let mut dirs = folders_of(conn, &existing.id);
+        if !dirs
+            .iter()
+            .filter_map(|f| norm_path(f))
+            .any(|k| k == target_key)
+        {
+            dirs.push(folder.to_string());
+            replace_space_folders(conn, &existing.id, &dirs)?;
+        }
+        return Ok(existing.id.clone());
+    }
+    let mut name = base.clone();
+    let mut n = 2;
+    while spaces
+        .iter()
+        .any(|s| s.active() && s.name.trim().to_lowercase() == name.to_lowercase())
+    {
+        name = format!("{base} {n}");
+        n += 1;
+    }
+    create_conn(conn, uid, &name, &[folder.to_string()], v, now)
+}
+
 pub fn create(variant: &str, uid: &str, name: &str, folders: &[String]) -> Result<Value, String> {
     let v = Variant::from_str(variant);
     if uid.trim().is_empty() {

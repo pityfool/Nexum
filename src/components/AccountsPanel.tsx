@@ -7,10 +7,14 @@ import {
   type AccountsPayload,
   type MergeScope,
   type MigrationReport,
+  type ProbeResult,
 } from "@/lib/api";
 import { createWorkbuddyAccountAdapter } from "@/lib/adapters/workbuddyAccountAdapter";
+import type { AccountRow } from "@/lib/adapters/types";
+import { probeLine, probeTone } from "@/lib/credential";
+import { errText } from "@/lib/format";
 import { useFeedback } from "@/lib/hooks";
-import { AccountsView } from "./AccountsView";
+import { AccountsView, type AccountsViewHelpers } from "./AccountsView";
 import { AddAccountDialog } from "./AddAccountDialog";
 import { AccountDetailDialog } from "./AccountDetailDialog";
 import { Avatar, Badge, Button, Modal, Notice, Spinner, Switch } from "./ui";
@@ -34,7 +38,12 @@ export function AccountsPanel({
   onRefreshed?: () => void | Promise<void>;
 }) {
   const fb = useFeedback();
-  const adapter = useMemo(() => createWorkbuddyAccountAdapter(payload), [payload]);
+  /** 行内「刷新 Token」的最近一次联网校验结果（按账号 uid）。 */
+  const [probeResults, setProbeResults] = useState<Record<string, ProbeResult>>({});
+  const adapter = useMemo(
+    () => createWorkbuddyAccountAdapter(payload, probeResults),
+    [payload, probeResults]
+  );
   const [addOpen, setAddOpen] = useState(false);
   const [detailUid, setDetailUid] = useState<string | null>(null);
   const [pendingSwitch, setPendingSwitch] = useState<AccountItem | null>(null);
@@ -50,6 +59,22 @@ export function AccountsPanel({
     migration?: MigrationReport;
   } | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // 账号数据变化（切换 / 导入 / 重新捕获）后，旧的联网校验结果不再可信，统一清空。
+  useEffect(() => {
+    setProbeResults((prev) => (Object.keys(prev).length > 0 ? {} : prev));
+  }, [payload]);
+
+  /** 列表行内「刷新 Token」：向平台官方接口重新校验该账号的令牌是否仍有效。 */
+  async function doRefreshToken(row: AccountRow<AccountItem>, h: AccountsViewHelpers) {
+    try {
+      const res = await api.accountProbe(row.raw.uid);
+      setProbeResults((prev) => ({ ...prev, [row.raw.uid]: res }));
+      h.notify(probeTone(res), `${row.name}：${probeLine(res)}`);
+    } catch (e) {
+      h.notify("danger", errText(e));
+    }
+  }
 
   // 打开切换确认弹窗时，读取合并范围：目标账号 + 本机所有其它账号的数据量
   useEffect(() => {
@@ -178,6 +203,7 @@ export function AccountsPanel({
       }}
       onSwitch={(row) => void openSwitch(row.raw)}
       onOpenDetail={(row) => setDetailUid(row.id)}
+      onRefreshToken={(row, h) => void doRefreshToken(row, h)}
       renderFeedback={() =>
         switchReport ? (
           switchReport.migration && (switchReport.migration.accountsMerged ?? 0) > 0 ? (

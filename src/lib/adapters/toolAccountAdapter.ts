@@ -8,6 +8,7 @@ import type {
   AccountsPayload,
   CodebuddyCliStatus,
   CodebuddyIdeStatus,
+  ProbeResult,
   VscodeExtStatus,
 } from "@/lib/api";
 import { toolAccountRow } from "./mappers";
@@ -56,7 +57,8 @@ export function toolSwitchDisabledReason(
 /** 工具平台账号列表视图数据（纯函数，便于单元测试）。 */
 export function toolAccountList(
   platformId: string,
-  snap: ToolAccountSnapshot
+  snap: ToolAccountSnapshot,
+  probeResults: Record<string, ProbeResult> = {}
 ): AccountListResult<AccountItem> | null {
   const payload = snap.payload;
   if (!payload) return null;
@@ -66,6 +68,7 @@ export function toolAccountList(
       targetLabel:
         platformId === "codebuddy-ide" ? (a.variant === "cn" ? "CodeBuddy CN" : "CodeBuddy") : null,
       disabledReason: toolSwitchDisabledReason(platformId, a, snap),
+      probe: probeResults[a.uid],
     })
   );
   return {
@@ -86,11 +89,12 @@ export function toolAccountList(
 
 export function createToolAccountAdapter(
   platformId: string,
-  snap: ToolAccountSnapshot
+  snap: ToolAccountSnapshot,
+  probeResults: Record<string, ProbeResult> = {}
 ): AccountAdapter<AccountItem> {
   return {
     async list() {
-      return toolAccountList(platformId, snap);
+      return toolAccountList(platformId, snap, probeResults);
     },
   };
 }

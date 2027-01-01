@@ -145,6 +145,18 @@ export interface SpaceAdapter<T = unknown> {
 
 /* ============ 账号管理 ============ */
 
+/** 列表行内「刷新 Token」控件状态：凭据过期或被平台判定失效时显示「掉线」。 */
+export interface TokenControl {
+  /** 是否显示「掉线」：凭据已过期（含可续期的过期访问令牌）或联网校验判定失效。 */
+  offline: boolean;
+  /** 是否可联网刷新（false 时按钮禁用，以 `disabledReason` 说明原因）。 */
+  canRefresh: boolean;
+  /** 不可联网刷新时的原因。 */
+  disabledReason?: string | null;
+  /** 悬停提示：凭据状态与最近一次联网校验结论。 */
+  hint: string;
+}
+
 export interface AccountRow<T = unknown> {
   id: string;
   raw: T;
@@ -160,6 +172,8 @@ export interface AccountRow<T = unknown> {
   canSwitch: boolean;
   /** 切换按钮禁用原因（非空时按钮保留但禁用，并作为悬停提示）。 */
   switchDisabledReason?: string | null;
+  /** 行内「刷新 Token / 掉线」控件；`null` / 未提供表示该行不显示。 */
+  tokenControl?: TokenControl | null;
 }
 
 export interface AccountAction {

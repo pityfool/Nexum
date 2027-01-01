@@ -195,6 +195,76 @@ describe("账号适配器（纯列表构建）", () => {
     expect(result.overviewExtra).toBeNull();
     expect(result.rows[0].canSwitch).toBe(false);
   });
+
+  it("列表行内控件带入联网校验结果（过期掉线 / 校验通过恢复）", () => {
+    const expiredCred = {
+      state: "expired" as const,
+      expiresAt: 1_700_000_000_000,
+      refreshExpiresAt: null,
+      hasRefresh: false,
+    };
+    const wbPayload: AccountsPayload = {
+      accounts: [account("u1", { plainToken: true, credential: expiredCred })],
+      currentUidCn: null,
+      currentUidAi: null,
+      accountsFile: "accounts.json",
+    };
+    expect(workbuddyAccountList(wbPayload).rows[0].tokenControl).toMatchObject({
+      offline: true,
+      canRefresh: true,
+    });
+    const wbProbed = workbuddyAccountList(wbPayload, {
+      u1: { outcome: "valid", httpStatus: 200, message: "联网校验通过", checkedAt: 1 },
+    });
+    expect(wbProbed.rows[0].tokenControl?.offline).toBe(false);
+
+    const agentData: AgentAccountsPayload = {
+      tool: "claude-code",
+      accounts: [
+        {
+          id: "a1",
+          name: "公司账号",
+          note: "",
+          createdAt: 1,
+          updatedAt: 2,
+          summary: "",
+          files: [],
+          isCurrent: false,
+          credential: expiredCred,
+        },
+      ],
+      currentId: null,
+      hasLiveConfig: true,
+      probeSupported: true,
+      entries: [],
+      notes: [],
+      stateFile: "state.json",
+      snapshotRoot: "snap",
+      backupRoot: "bak",
+    };
+    expect(agentAccountList(agentData).rows[0].tokenControl?.offline).toBe(true);
+    const agentProbed = agentAccountList(agentData, {
+      probeResults: { a1: { outcome: "valid", httpStatus: 200, message: "联网校验通过", checkedAt: 1 } },
+    });
+    expect(agentProbed.rows[0].tokenControl?.offline).toBe(false);
+
+    // 不支持联网校验的平台：控件禁用并说明原因，过期时显示掉线
+    const unsupported = { ...agentData, probeSupported: false };
+    expect(agentAccountList(unsupported).rows[0].tokenControl).toMatchObject({
+      offline: true,
+      canRefresh: false,
+    });
+    const validAgent: AgentAccountsPayload = {
+      ...unsupported,
+      accounts: [
+        { ...agentData.accounts[0], credential: { state: "valid", expiresAt: null, refreshExpiresAt: null, hasRefresh: false } },
+      ],
+    };
+    expect(agentAccountList(validAgent).rows[0].tokenControl).toMatchObject({
+      offline: false,
+      canRefresh: false,
+    });
+  });
 });
 
 describe("工具平台会话适配器", () => {
@@ -1123,6 +1193,30 @@ describe("工具平台账号适配器（复用 AccountsView）", () => {
     expect(result.empty.title).toBe("账号库为空");
     expect(result.empty.description).toContain("WorkBuddy");
     expect(result.loadingLabel).toContain("账号");
+  });
+
+  it("toolAccountList 带入联网校验结果刷新行内控件", () => {
+    const snap: ToolAccountSnapshot = {
+      payload: {
+        accounts: [
+          account("u1", {
+            plainToken: true,
+            credential: { state: "expired", expiresAt: 1, refreshExpiresAt: null, hasRefresh: false },
+          }),
+        ],
+        currentUidCn: null,
+        currentUidAi: null,
+        accountsFile: "accounts.json",
+      },
+      ide: null,
+      cli: null,
+      vscode: null,
+    };
+    expect(toolAccountList("codebuddy-cli", snap)!.rows[0].tokenControl?.offline).toBe(true);
+    const probed = toolAccountList("codebuddy-cli", snap, {
+      u1: { outcome: "valid", httpStatus: 200, message: "联网校验通过", checkedAt: 1 },
+    });
+    expect(probed!.rows[0].tokenControl?.offline).toBe(false);
   });
 });
 

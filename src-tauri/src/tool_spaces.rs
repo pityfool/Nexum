@@ -106,8 +106,11 @@ fn lock_store() -> MutexGuard<'static, ()> {
 }
 
 fn load_store() -> Store {
-    let path = state_file();
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    load_store_at(&state_file())
+}
+
+fn load_store_at(path: &Path) -> Store {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return Store::default();
     };
     let mut store: Store = serde_json::from_str(&text).unwrap_or_default();
@@ -118,12 +121,99 @@ fn load_store() -> Store {
 }
 
 fn save_store(store: &Store) -> Result<(), String> {
-    let path = state_file();
+    save_store_at(store, &state_file())
+}
+
+fn save_store_at(store: &Store, path: &Path) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("创建空间状态目录失败：{e}"))?;
     }
     let text = serde_json::to_string_pretty(store).map_err(|e| format!("序列化空间状态失败：{e}"))?;
-    durable_write_str(&path, &text).map_err(|e| format!("写入空间状态失败：{e}"))
+    durable_write_str(path, &text).map_err(|e| format!("写入空间状态失败：{e}"))
+}
+
+/// 跨平台迁移用：读取指定空间状态文件中，某平台下包含该目录的活跃空间名。
+/// 没有匹配的活跃空间时返回 `None`（调用方退回目录名）。
+pub(crate) fn space_name_for_folder_at(
+    store_path: &Path,
+    platform_id: &str,
+    folder: &str,
+) -> Option<String> {
+    let key = norm_dir(folder);
+    if key.is_empty() {
+        return None;
+    }
+    let _guard = lock_store();
+    let store = load_store_at(store_path);
+    store.platforms.get(platform_id).and_then(|list| {
+        list.iter()
+            .filter(|s| s.deleted_at.is_none())
+            .find(|s| s.folders.iter().any(|f| norm_dir(f) == key))
+            .map(|s| s.name.trim().to_string())
+            .filter(|name| !name.is_empty())
+    })
+}
+
+/// 跨平台迁移用：在目标平台确保一个包含 `folder` 的活跃空间，并返回空间 id。
+///
+/// - 已有活跃空间包含该目录 → 直接复用（保留目标平台原有的空间名）；
+/// - 否则若存在同名活跃空间（来源空间含多个目录时）→ 把该目录并入同名空间，保持来源分组关系；
+/// - 否则按 `name`（空则取目录名）新建空间并落盘。
+pub(crate) fn ensure_space_for_folder_at(
+    store_path: &Path,
+    platform_id: &str,
+    name: &str,
+    folder: &str,
+    ts: i64,
+) -> Result<String, String> {
+    let key = norm_dir(folder);
+    if key.is_empty() {
+        return Err("工作目录为空，无法归入空间".to_string());
+    }
+    let _guard = lock_store();
+    let mut store = load_store_at(store_path);
+    if let Some(existing) = store.platforms.get(platform_id).and_then(|list| {
+        list.iter()
+            .find(|s| s.deleted_at.is_none() && s.folders.iter().any(|f| norm_dir(f) == key))
+    }) {
+        return Ok(existing.id.clone());
+    }
+    let base = {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            last_segment(folder)
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let list = store.platforms.entry(platform_id.to_string()).or_default();
+    let lower = base.to_lowercase();
+    let merged = list
+        .iter_mut()
+        .find(|s| s.deleted_at.is_none() && s.name.trim().to_lowercase() == lower);
+    let id = if let Some(same) = merged {
+        if !same.folders.iter().any(|f| norm_dir(f) == key) {
+            same.folders.push(folder.to_string());
+            same.updated_at = ts;
+        }
+        same.id.clone()
+    } else {
+        let id = format!("sp-{ts}-{}", uuid::Uuid::new_v4().simple());
+        list.push(Space {
+            id: id.clone(),
+            name: base,
+            folders: vec![folder.to_string()],
+            pinned: false,
+            sort_order: None,
+            deleted_at: None,
+            cascaded_sessions: Vec::new(),
+            created_at: ts,
+            updated_at: ts,
+        });
+        id
+    };
+    save_store_at(&store, store_path)?;
+    Ok(id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1981,4 +2071,44 @@ mod tests {
         let out = with_cascade(json!({}), "purge", 0, vec![], Some("b.json".into()));
         assert_eq!(out["cascade"]["backup"], "b.json");
     }
+    #[test]
+    fn ensure_space_for_folder_at_reuses_or_creates_and_keeps_source_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexum-tool-spaces-ensure-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tool-spaces.json");
+
+        // 新建：按来源空间名建空间并绑定目录
+        let a = ensure_space_for_folder_at(&path, "codex", "项目组", "E:/work/demo", 1000).unwrap();
+        assert_eq!(
+            space_name_for_folder_at(&path, "codex", "e:\\WORK\\Demo\\").as_deref(),
+            Some("项目组")
+        );
+        // 同目录复用已有空间，不因传入别名新建
+        let b = ensure_space_for_folder_at(&path, "codex", "别名", "E:/work/demo", 2000).unwrap();
+        assert_eq!(a, b);
+        // 同名空间并入第二个目录，保持来源分组
+        let c = ensure_space_for_folder_at(&path, "codex", "项目组", "E:/work/other", 3000).unwrap();
+        assert_eq!(a, c);
+        assert_eq!(
+            space_name_for_folder_at(&path, "codex", "E:/work/other").as_deref(),
+            Some("项目组")
+        );
+        // 不同名自动创建另一个空间
+        let d = ensure_space_for_folder_at(&path, "codex", "别的项目", "E:/work/third", 4000).unwrap();
+        assert_ne!(a, d);
+        let store = load_store_at(&path);
+        let list = &store.platforms["codex"];
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.iter().find(|s| s.id == a).unwrap().folders.len(), 2);
+        // 未配置的平台 / 未绑定目录不误报
+        assert!(space_name_for_folder_at(&path, "claude-code", "E:/work/demo").is_none());
+        assert!(space_name_for_folder_at(&path, "codex", "E:/work/none").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

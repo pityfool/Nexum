@@ -4,12 +4,15 @@ import {
   type AgentAccountActionResult,
   type AgentAccountItem,
   type AgentAccountsPayload,
+  type ProbeResult,
 } from "@/lib/api";
 import { createAgentAccountAdapter } from "@/lib/adapters/agentAccountAdapter";
+import type { AccountRow } from "@/lib/adapters/types";
+import { credentialNotice, credentialStatusText, probeLine, probeTone } from "@/lib/credential";
 import { supportsOAuth2Login } from "@/lib/platformManifest";
 import { bytesText, errText, formatTime, shortPath } from "@/lib/format";
 import { useFeedback } from "@/lib/hooks";
-import { AccountsView } from "./AccountsView";
+import { AccountsView, type AccountsViewHelpers } from "./AccountsView";
 import { OAuth2LoginDialog } from "./OAuth2LoginDialog";
 import { CaptureIcon, GlobeIcon, RefreshIcon, TrashIcon } from "./icons";
 import { Badge, Button, Card, Field, Modal, Notice, OptionCard, Spinner, TextButton, inputStyle } from "./ui";
@@ -42,6 +45,8 @@ export function AgentAccountsPanel({ platformId }: { platformId: string }) {
   const [editName, setEditName] = useState("");
   const [editNote, setEditNote] = useState("");
   const [editError, setEditError] = useState<string | null>(null);
+  // 行内「刷新 Token」的最近一次联网校验结果（按账号 id）
+  const [probeResults, setProbeResults] = useState<Record<string, ProbeResult>>({});
 
   // 二次确认弹窗
   const [pendingSwitch, setPendingSwitch] = useState<AgentAccountItem | null>(null);
@@ -74,16 +79,24 @@ export function AgentAccountsPanel({ platformId }: { platformId: string }) {
     setFilesOpen(false);
     setAddOpen(false);
     setOauth2Open(false);
+    setProbeResults({});
     void reload();
   }, [reload, clear]);
 
+  // 账号数据变化（捕获 / 切换 / 更新快照 / 删除）后，旧的联网校验结果不再可信。
+  useEffect(() => {
+    setProbeResults((prev) => (Object.keys(prev).length > 0 ? {} : prev));
+  }, [data]);
+
   const adapter = useMemo(
-    () => createAgentAccountAdapter(data, { oauth2: oauth2Available }),
-    [data, oauth2Available]
+    () => createAgentAccountAdapter(data, { oauth2: oauth2Available, probeResults }),
+    [data, oauth2Available, probeResults]
   );
 
   const accounts = useMemo(() => data?.accounts ?? [], [data]);
   const detail = useMemo(() => accounts.find((a) => a.id === detailId) ?? null, [accounts, detailId]);
+  const detailCredentialNotice = detail ? credentialNotice(detail.credential) : null;
+  const switchCredentialNotice = pendingSwitch ? credentialNotice(pendingSwitch.credential) : null;
   const liveEntries = useMemo(() => data?.entries ?? [], [data]);
   const existingEntries = useMemo(() => liveEntries.filter((e) => e.exists), [liveEntries]);
   const canCapture = !!data?.hasLiveConfig;
@@ -205,6 +218,23 @@ export function AgentAccountsPanel({ platformId }: { platformId: string }) {
     }
   }
 
+  /** 列表行内「刷新 Token」：向平台官方接口重新校验该账号快照里的令牌是否仍有效。 */
+  async function doRefreshToken(row: AccountRow<AgentAccountItem>, h: AccountsViewHelpers) {
+    try {
+      if (data?.probeSupported) {
+        const res = await api.agentAccountProbe(platformId, row.raw.id);
+        setProbeResults((prev) => ({ ...prev, [row.raw.id]: res }));
+        h.notify(probeTone(res), `${row.name}：${probeLine(res)}`);
+      } else {
+        // 该平台没有内置校验端点：重新读取快照按本机时间判断一次。
+        await reload();
+        h.notify("info", `${row.name}：该平台不支持联网校验，已按本机时间重新检查凭据状态`);
+      }
+    } catch (e) {
+      h.notify("danger", errText(e));
+    }
+  }
+
   return (
     <AccountsView
       adapter={adapter}
@@ -217,6 +247,7 @@ export function AgentAccountsPanel({ platformId }: { platformId: string }) {
       }}
       onSwitch={(row) => setPendingSwitch(row.raw)}
       onOpenDetail={(row) => openDetail(row.raw)}
+      onRefreshToken={(row, h) => void doRefreshToken(row, h)}
       hintAction={
         lastBackup ? (
           <TextButton tone="accent" onClick={() => void api.openBackupPath(lastBackup)}>
@@ -428,10 +459,19 @@ export function AgentAccountsPanel({ platformId }: { platformId: string }) {
                     </div>
                   ) : null}
                   <div className="flex items-start justify-between gap-3">
+                    <span style={{ color: "var(--muted)" }}>凭据状态</span>
+                    <span className="text-right">{credentialStatusText(pendingSwitch.credential)}</span>
+                  </div>
+                  <div className="flex items-start justify-between gap-3">
                     <span style={{ color: "var(--muted)" }}>保存时间</span>
                     <span className="text-right">{formatTime(pendingSwitch.updatedAt)}</span>
                   </div>
                 </div>
+                {switchCredentialNotice ? (
+                  <Notice tone={switchCredentialNotice.tone}>
+                    {switchCredentialNotice.text}重新登录后点「用当前状态更新」即可刷新该账号快照。
+                  </Notice>
+                ) : null}
                 <div
                   className="rounded-xl border p-3"
                   style={{ borderColor: "var(--border)", background: "var(--panel-2)" }}
@@ -500,6 +540,11 @@ export function AgentAccountsPanel({ platformId }: { platformId: string }) {
                     本机当前状态与该账号快照不一致；切换到该账号会写回下面的配置文件（写回前自动备份当前文件）。
                   </Notice>
                 )}
+                {detailCredentialNotice ? (
+                  <Notice tone={detailCredentialNotice.tone}>
+                    {detailCredentialNotice.text}重新登录后点「用当前状态更新」即可刷新该账号快照。
+                  </Notice>
+                ) : null}
                 <Field label="账号名称">
                   <input
                     value={editName}
@@ -524,6 +569,10 @@ export function AgentAccountsPanel({ platformId }: { platformId: string }) {
                       <span className="text-right break-all">{detail.summary}</span>
                     </div>
                   ) : null}
+                  <div className="flex items-start justify-between gap-3">
+                    <span style={{ color: "var(--muted)" }}>凭据状态</span>
+                    <span className="text-right">{credentialStatusText(detail.credential)}</span>
+                  </div>
                   <div className="flex items-start justify-between gap-3">
                     <span style={{ color: "var(--muted)" }}>捕获时间</span>
                     <span className="text-right">{formatTime(detail.createdAt)}</span>

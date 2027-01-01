@@ -366,6 +366,59 @@ describe("workbuddyAccountRow", () => {
     );
     expect(row.subtitle).toBe("已保存登录凭据");
   });
+
+  it("凭据异常时追加有效期徽章，正常 / 无法判断时不加", () => {
+    const expired = workbuddyAccountRow(
+      wbAccount({
+        credential: { state: "expired", expiresAt: 1_700_000_000_000, refreshExpiresAt: null, hasRefresh: false },
+      })
+    );
+    expect(expired.badges.map((b) => b.label)).toEqual(["国内版", "登录已过期"]);
+    expect(expired.badges.find((b) => b.label === "登录已过期")?.tone).toBe("danger");
+
+    const refreshable = workbuddyAccountRow(
+      wbAccount({ credential: { state: "refreshable", expiresAt: 1, refreshExpiresAt: null, hasRefresh: true } })
+    );
+    expect(refreshable.badges.map((b) => b.label)).toEqual(["国内版", "已到期 · 可续期"]);
+
+    const valid = workbuddyAccountRow(wbAccount({ credential: { state: "valid", hasRefresh: false } }));
+    expect(valid.badges.map((b) => b.label)).toEqual(["国内版"]);
+
+    const unknown = workbuddyAccountRow(wbAccount({ credential: { state: "unknown", hasRefresh: false } }));
+    expect(unknown.badges.map((b) => b.label)).toEqual(["国内版"]);
+  });
+
+  it("行内「刷新 Token」控件：过期显示掉线，联网校验通过后恢复", () => {
+    const expired = workbuddyAccountRow(
+      wbAccount({
+        plainToken: true,
+        credential: { state: "expired", expiresAt: 1_700_000_000_000, refreshExpiresAt: null, hasRefresh: false },
+      })
+    );
+    expect(expired.tokenControl).toMatchObject({ offline: true, canRefresh: true });
+
+    const refreshed = workbuddyAccountRow(
+      wbAccount({
+        plainToken: true,
+        credential: { state: "expired", expiresAt: 1_700_000_000_000, refreshExpiresAt: null, hasRefresh: false },
+      }),
+      { outcome: "valid", httpStatus: 200, message: "联网校验通过：平台确认该凭据有效", checkedAt: 1 }
+    );
+    expect(refreshed.tokenControl?.offline).toBe(false);
+    expect(refreshed.tokenControl?.hint).toContain("联网校验通过");
+
+    // 加密凭据无法联网刷新：控件禁用并给出原因（本地过期时显示掉线）
+    const encryptedValid = workbuddyAccountRow(
+      wbAccount({ plainToken: false, credential: { state: "valid", hasRefresh: false } })
+    );
+    expect(encryptedValid.tokenControl).toMatchObject({ offline: false, canRefresh: false });
+    expect(encryptedValid.tokenControl?.disabledReason).toContain("加密");
+    const encryptedExpired = workbuddyAccountRow(
+      wbAccount({ plainToken: false, credential: { state: "expired", hasRefresh: false } })
+    );
+    expect(encryptedExpired.tokenControl).toMatchObject({ offline: true, canRefresh: false });
+    expect(encryptedExpired.tokenControl?.disabledReason).toContain("加密");
+  });
 });
 
 describe("agentAccountRow", () => {
@@ -383,6 +436,48 @@ describe("agentAccountRow", () => {
     const row = agentAccountRow(agentAccount({ summary: "", files: [] }));
     expect(row.subtitle).toBe("0 个配置文件");
     expect(row.canSwitch).toBe(true);
+  });
+
+  it("凭据即将过期时追加提醒徽章", () => {
+    const row = agentAccountRow(
+      agentAccount({
+        credential: { state: "expiring", expiresAt: 1_800_000_000_000, refreshExpiresAt: null, hasRefresh: true },
+      })
+    );
+    expect(row.badges.map((b) => b.label)).toEqual(["凭据即将过期"]);
+    expect(row.badges[0].tone).toBe("warn");
+  });
+
+  it("行内「刷新 Token」控件依据平台是否支持联网校验决定", () => {
+    const expired = agentAccount({
+      credential: { state: "expired", expiresAt: 1_700_000_000_000, refreshExpiresAt: null, hasRefresh: false },
+    });
+    const supported = agentAccountRow(expired, { canRefresh: true });
+    expect(supported.tokenControl).toMatchObject({ offline: true, canRefresh: true });
+
+    // 联网校验判定失效 → 掉线；平台确认有效 → 恢复
+    expect(
+      agentAccountRow(agentAccount({ credential: { state: "valid", hasRefresh: false } }), {
+        canRefresh: true,
+        probe: { outcome: "invalid", httpStatus: 401, message: "平台判定该凭据已失效", checkedAt: 1 },
+      }).tokenControl?.offline
+    ).toBe(true);
+    expect(
+      agentAccountRow(expired, {
+        canRefresh: true,
+        probe: { outcome: "valid", httpStatus: 200, message: "联网校验通过", checkedAt: 1 },
+      }).tokenControl?.offline
+    ).toBe(false);
+
+    // 不支持的平台：保留禁用控件并说明原因；过期时显示掉线
+    expect(
+      agentAccountRow(agentAccount({ credential: { state: "valid", hasRefresh: false } }), {
+        canRefresh: false,
+      }).tokenControl
+    ).toMatchObject({ offline: false, canRefresh: false });
+    const unsupportedExpired = agentAccountRow(expired, { canRefresh: false });
+    expect(unsupportedExpired.tokenControl).toMatchObject({ offline: true, canRefresh: false });
+    expect(unsupportedExpired.tokenControl?.disabledReason).toContain("不支持");
   });
 });
 
@@ -445,5 +540,31 @@ describe("工具平台账号行", () => {
     expect(enc.meta).toEqual([]);
     expect(enc.canSwitch).toBe(true);
     expect(enc.switchDisabledReason).toBeNull();
+  });
+
+  it("toolAccountRow 对过期凭据追加徽章", () => {
+    const row = toolAccountRow(
+      account({
+        credential: { state: "expired", expiresAt: 1_700_000_000_000, refreshExpiresAt: null, hasRefresh: false },
+      }),
+      { current: false }
+    );
+    expect(row.badges.map((b) => b.label)).toEqual(["国内版", "登录已过期"]);
+    expect(row.badges.find((b) => b.label === "登录已过期")?.tone).toBe("danger");
+    expect(row.tokenControl?.offline).toBe(true);
+  });
+
+  it("toolAccountRow 支持带入联网校验结果刷新控件状态", () => {
+    const row = toolAccountRow(
+      account({
+        plainToken: true,
+        credential: { state: "expired", expiresAt: 1_700_000_000_000, refreshExpiresAt: null, hasRefresh: false },
+      }),
+      {
+        current: false,
+        probe: { outcome: "valid", httpStatus: 200, message: "联网校验通过：平台确认该凭据有效", checkedAt: 1 },
+      }
+    );
+    expect(row.tokenControl).toMatchObject({ offline: false, canRefresh: true });
   });
 });

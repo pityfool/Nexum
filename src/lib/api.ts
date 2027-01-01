@@ -3,6 +3,42 @@ import { invoke } from "@tauri-apps/api/core";
 export type Variant = "cn" | "ai";
 export type Theme = "system" | "light" | "dark";
 
+/**
+ * 凭据有效期状态（后端按本机时间判断，不联网）：
+ * `valid` 有效 / `expiring` 即将过期 / `refreshable` 访问令牌已过期但可续期 /
+ * `expired` 已过期 / `unknown` 未记录有效期（API Key、加密凭据等）/ `missing` 未保存凭据。
+ */
+export type CredentialState = "valid" | "expiring" | "refreshable" | "expired" | "unknown" | "missing";
+
+/** 账号凭据有效期探测结果。 */
+export interface CredentialInfo {
+  state: CredentialState;
+  /** 访问令牌到期时间（毫秒时间戳）；未记录时为 null。 */
+  expiresAt?: number | null;
+  /** 刷新令牌到期时间（毫秒时间戳）；未记录时为 null。 */
+  refreshExpiresAt?: number | null;
+  /** 是否保存了刷新令牌。 */
+  hasRefresh: boolean;
+}
+
+/**
+ * 凭据联网校验结论（后端向平台官方接口发一次只读请求后判定）：
+ * `valid` 平台确认有效 / `invalid` 平台判定失效 / `indeterminate` 暂时无法判断
+ * （网络不可达、403 地区限制、429、5xx 等）/ `unsupported` 该平台或凭据形态不支持联网校验。
+ */
+export type ProbeOutcome = "valid" | "invalid" | "indeterminate" | "unsupported";
+
+/** 凭据联网校验结果。 */
+export interface ProbeResult {
+  outcome: ProbeOutcome;
+  /** 平台返回的 HTTP 状态码；网络失败或未发送请求时为 null。 */
+  httpStatus?: number | null;
+  /** 面向用户的中文结论（不含凭据或响应正文）。 */
+  message: string;
+  /** 检测时间（毫秒时间戳）。 */
+  checkedAt: number;
+}
+
 export interface AccountItem {
   uid: string;
   name: string;
@@ -18,6 +54,8 @@ export interface AccountItem {
   hasToken: boolean;
   /** 是否保存了明文 token（可注入 CodeBuddy IDE / CLI / VS Code 插件）；加密信封账号为 false。 */
   plainToken?: boolean;
+  /** 凭据有效期探测结果（本机时间判断）。 */
+  credential?: CredentialInfo | null;
   createdAt?: number | null;
 }
 
@@ -896,6 +934,8 @@ export interface AgentAccountItem {
   files: AgentAccountStoredFile[];
   /** 本机当前文件与该账号快照逐文件一致时为 true。 */
   isCurrent: boolean;
+  /** 凭据有效期探测结果（按快照内保存的凭据与本机时间判断）。 */
+  credential?: CredentialInfo | null;
 }
 
 /** 本机某工具的一个账号相关文件（含尚未生成的）。 */
@@ -912,6 +952,8 @@ export interface AgentAccountsPayload {
   currentId: string | null;
   /** 本机是否已存在可捕获的账号文件。 */
   hasLiveConfig: boolean;
+  /** 该平台是否内置联网校验端点（false 时界面不显示「联网检测」）。 */
+  probeSupported?: boolean;
   entries: AgentAccountEntry[];
   notes: string[];
   stateFile: string;
@@ -1035,6 +1077,86 @@ export interface ModelTestResult {
   latencyMs: number;
   reply: string;
   note: string;
+}
+
+/* ============ 跨平台迁移 ============ */
+
+/** 跨平台迁移可用的平台（来源均可用；能否作为接收方见 `canTarget`）。 */
+export interface CrossMigratePlatform {
+  id: string;
+  name: string;
+  /** 是否支持作为迁移接收方（会话以文件 / JSONL / JSON 存储的平台）。 */
+  canTarget: boolean;
+  variants: { id: string; label: string }[];
+}
+
+export interface CrossMigrateTargetsPayload {
+  sources: CrossMigratePlatform[];
+}
+
+/** 来源平台的一条可迁移会话。 */
+export interface CrossMigrateSession {
+  id: string;
+  title: string;
+  /** 会话工作目录；来源未记录时为 null。 */
+  cwd: string | null;
+  /** 来源分组名（WorkBuddy 空间名；其它平台为目录名）。 */
+  spaceName: string | null;
+  createdAt: number;
+  updatedAt: number;
+  pinned: boolean;
+  /** 是否已经迁移到当前选中的目标平台（目标文件仍在）。 */
+  migrated: boolean;
+}
+
+export interface CrossMigrateSessionsPayload {
+  platform: string;
+  /** WorkBuddy 来源实际读取的版本（cn / ai）；其它平台为 null。 */
+  variant: string | null;
+  sessions: CrossMigrateSession[];
+}
+
+export interface CrossMigrateFailure {
+  title?: string;
+  error: string;
+}
+
+export interface CrossMigrateCreated {
+  sourceId: string;
+  targetId: string;
+  title: string;
+}
+
+/** 跨平台迁移执行结果。 */
+export interface CrossMigrateRunResult {
+  ok: boolean;
+  source: string;
+  target: string;
+  targetName: string;
+  migrated: number;
+  skipped: number;
+  failed: CrossMigrateFailure[];
+  /** 被归入或新建的目标平台空间数（目标支持分组时按来源空间名归组；不支持分组的目标为 0）。 */
+  groups: number;
+  /** 已移入来源平台回收站的会话数（迁移成功的来源会话）。 */
+  sourceTrashed: number;
+  /** 来源移入回收站失败的条数。 */
+  trashFailed: number;
+  /** 来源整体移入回收站失败时的错误信息。 */
+  trashError: string | null;
+  /** 备份目录；关闭「操作前自动备份」时为 null。 */
+  backup: string | null;
+  created: CrossMigrateCreated[];
+}
+
+export interface CrossMigrateRunOptions {
+  source: string;
+  target: string;
+  ids: string[];
+  sourceVariant?: string | null;
+  targetVariant?: string | null;
+  /** 迁入目标时按来源空间名 / 工作目录归入或新建空间（支持分组的目标默认 true）。 */
+  withGroups?: boolean;
 }
 
 export const api = {
@@ -1420,6 +1542,11 @@ export const api = {
   /** 删除账号档案（只删 Nexum 保存的快照，不改动本机当前配置）。 */
   agentAccountRemove: (tool: string, id: string) =>
     invoke<AgentAccountActionResult>("agent_account_remove", { tool, id }),
+  /** 联网校验某账号档案保存的凭据是否仍有效（只读，仅访问平台官方接口）。 */
+  agentAccountProbe: (tool: string, id: string) =>
+    invoke<ProbeResult>("agent_account_probe", { tool, id }),
+  /** 联网校验 WorkBuddy 账号库中某账号的登录凭据是否仍有效。 */
+  accountProbe: (uid: string) => invoke<ProbeResult>("account_probe", { uid }),
 
   // 工具 / AI Agent 平台空间管理（工作空间 = 一组工作目录）
   /** 列出某平台的空间（含实时聚合的未归入目录虚拟分组与回收站）。 */
@@ -1452,4 +1579,26 @@ export const api = {
     invoke<ToolSpaceMergeReport>("tool_spaces_merge_duplicates", { platform }),
   /** 探测目录是否存在 / 是否为空。 */
   toolSpaceProbe: (path: string) => invoke<ToolSpaceProbe>("tool_space_probe", { path }),
+
+  // 跨平台迁移
+  /** 跨平台迁移可用平台清单与能否作为接收方。 */
+  crossMigrateTargets: () =>
+    invoke<CrossMigrateTargetsPayload>("cross_migrate_targets"),
+  /** 列出某来源平台的会话；传入 target 时「已迁移」按该目标平台统计。 */
+  crossMigrateSessions: (source: string, variant?: string | null, target?: string | null) =>
+    invoke<CrossMigrateSessionsPayload>("cross_migrate_sessions", {
+      source,
+      variant: variant ?? null,
+      target: target ?? null,
+    }),
+  /** 执行跨平台迁移（写入目标平台原始存储后，成功的来源会话移入来源平台回收站）。 */
+  crossMigrateRun: (opts: CrossMigrateRunOptions) =>
+    invoke<CrossMigrateRunResult>("cross_migrate_run", {
+      source: opts.source,
+      target: opts.target,
+      ids: opts.ids,
+      sourceVariant: opts.sourceVariant ?? null,
+      targetVariant: opts.targetVariant ?? null,
+      withGroups: opts.withGroups ?? true,
+    }),
 };

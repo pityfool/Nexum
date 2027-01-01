@@ -722,6 +722,64 @@ pub async fn agent_account_remove(tool: String, id: String) -> Result<Value, Str
     run_blocking(move || crate::tool_accounts::remove(&tool, &id)).await
 }
 
+/// 联网校验 AI 工具账号档案保存的凭据是否仍有效（只读 GET，仅访问平台官方接口）。
+#[tauri::command]
+pub async fn agent_account_probe(tool: String, id: String) -> Result<Value, String> {
+    crate::credential_probe::probe_tool(&tool, &id).await
+}
+
+/// 联网校验 WorkBuddy 账号库中某账号的登录凭据是否仍有效（只读 GET，仅访问平台官方接口）。
+#[tauri::command]
+pub async fn account_probe(uid: String) -> Result<Value, String> {
+    crate::credential_probe::probe_workbuddy(&uid).await
+}
+
+// ---------------------------------------------------------------------------
+// 跨平台迁移（复制会话到其它平台的原始存储）
+// ---------------------------------------------------------------------------
+
+/// 跨平台迁移可用平台清单：来源（全部支持会话的平台）与能否作为接收方。
+#[tauri::command]
+pub async fn cross_migrate_targets() -> Result<Value, String> {
+    run_blocking(|| Ok(crate::cross_migrate::targets_payload())).await
+}
+
+/// 列出某来源平台可迁移的会话（带上目标平台的「已迁移」标记）。
+#[tauri::command]
+pub async fn cross_migrate_sessions(
+    source: String,
+    variant: Option<String>,
+    target: Option<String>,
+) -> Result<Value, String> {
+    run_blocking(move || {
+        crate::cross_migrate::sessions_payload(&source, variant.as_deref(), target.as_deref())
+    })
+    .await
+}
+
+/// 执行跨平台迁移（迁移语义：写入成功的来源会话移入来源平台回收站）。
+#[tauri::command]
+pub async fn cross_migrate_run(
+    source: String,
+    target: String,
+    ids: Vec<String>,
+    source_variant: Option<String>,
+    target_variant: Option<String>,
+    with_groups: bool,
+) -> Result<Value, String> {
+    run_blocking(move || {
+        crate::cross_migrate::run(crate::cross_migrate::RunInput {
+            source,
+            target,
+            ids,
+            source_variant,
+            target_variant,
+            with_groups,
+        })
+    })
+    .await
+}
+
 // ---------------------------------------------------------------------------
 // 工具 / AI Agent 平台空间管理（工作空间 = 一组工作目录）
 // ---------------------------------------------------------------------------

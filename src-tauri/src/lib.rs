@@ -6,6 +6,9 @@ mod auth_file;
 mod codebuddy_cli;
 mod codebuddy_ide;
 mod commands;
+mod credential_expiry;
+mod credential_probe;
+mod cross_migrate;
 mod db;
 mod dedup;
 mod fsutil;
@@ -147,6 +150,12 @@ pub fn run() {
             commands::agent_account_update,
             commands::agent_account_recapture,
             commands::agent_account_remove,
+            commands::agent_account_probe,
+            commands::account_probe,
+            // 跨平台迁移
+            commands::cross_migrate_targets,
+            commands::cross_migrate_sessions,
+            commands::cross_migrate_run,
             // 工具 / AI Agent 平台空间管理（工作空间 = 一组工作目录）
             commands::tool_spaces_list,
             commands::tool_space_create,

@@ -288,6 +288,7 @@ pub fn list_payload() -> Value {
     let current_ai = crate::auth::current_uid(Variant::Ai);
     // 加密信封读不出昵称时，从本机 WorkBuddy 日志补齐并写回，避免展示成 uid。
     let list = load_vec_with_names();
+    let now = now_ms();
     let items: Vec<Value> = list
         .iter()
         .filter_map(|acc| {
@@ -297,6 +298,7 @@ pub fn list_payload() -> Value {
                 Variant::Cn => current_cn.as_deref() == Some(uid.as_str()),
                 Variant::Ai => current_ai.as_deref() == Some(uid.as_str()),
             };
+            let credential = crate::credential_expiry::workbuddy_account_info(acc, now);
             Some(json!({
                 "uid": uid,
                 "name": display_name(acc),
@@ -312,6 +314,7 @@ pub fn list_payload() -> Value {
                 "shortUid": short(&uid),
                 "hasToken": has_token(acc),
                 "plainToken": plain_access_token(acc).is_some(),
+                "credential": credential.to_json(),
                 "createdAt": acc.get("createdAt").and_then(Value::as_i64),
             }))
         })

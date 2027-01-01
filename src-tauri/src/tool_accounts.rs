@@ -884,6 +884,36 @@ fn find_account_index(store: &Store, tool: &str, id: &str) -> Result<usize, Stri
 // 公共 API（命令层调用）
 // ---------------------------------------------------------------------------
 
+/// 读取某份账号档案保存的快照内容（`(文件 key, 文件字节)`，按 `files` 顺序）。
+fn read_snapshot(ctx: &Ctx, tool: &str, acc: &AccountRecord) -> Vec<(String, Vec<u8>)> {
+    let dir = ctx.snapshot_dir(tool, &acc.id);
+    let mut blobs: Vec<(String, Vec<u8>)> = Vec::with_capacity(acc.files.len());
+    for (index, file) in acc.files.iter().enumerate() {
+        if let Ok(bytes) = std::fs::read(dir.join(index.to_string())) {
+            blobs.push((file.key.clone(), bytes));
+        }
+    }
+    blobs
+}
+
+/// 读取某档案保存的全部快照文件（供联网校验提取凭据；只读，不改写任何文件）。
+pub(crate) fn snapshot_blobs(tool: &str, id: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let ctx = Ctx::real();
+    let store = load_store(&ctx)?;
+    let acc = store
+        .tools
+        .get(tool)
+        .and_then(|t| t.accounts.iter().find(|a| a.id == id))
+        .ok_or_else(|| "未找到该账号档案，可能已被删除".to_string())?;
+    Ok(read_snapshot(&ctx, tool, acc))
+}
+
+/// 读取某份账号档案保存的快照内容，按本机时间判定凭据是否过期（不联网、不读本机现状）。
+fn credential_info(ctx: &Ctx, tool: &str, acc: &AccountRecord) -> crate::credential_expiry::CredentialInfo {
+    let blobs = read_snapshot(ctx, tool, acc);
+    crate::credential_expiry::scan_snapshot(&blobs, now_ms())
+}
+
 /// 列出某工具的账号档案、当前生效档案与账号相关文件清单。
 pub fn list(tool: &str) -> Result<Value, String> {
     payload_ctx(&Ctx::real(), tool)
@@ -911,6 +941,7 @@ fn payload_ctx(ctx: &Ctx, tool: &str) -> Result<Value, String> {
             let mut item = serde_json::to_value(acc).map_err(|e| e.to_string())?;
             if let Some(obj) = item.as_object_mut() {
                 obj.insert("isCurrent".to_string(), json!(is_current));
+                obj.insert("credential".to_string(), credential_info(ctx, tool, acc).to_json());
             }
             accounts_out.push(item);
         }
@@ -945,6 +976,7 @@ fn payload_ctx(ctx: &Ctx, tool: &str) -> Result<Value, String> {
         "accounts": accounts_out,
         "currentId": current_id,
         "hasLiveConfig": !live.is_empty(),
+        "probeSupported": crate::credential_probe::supports_tool(tool),
         "entries": entries,
         "notes": notes,
         "stateFile": ctx.state_path().display().to_string(),
@@ -1642,5 +1674,47 @@ mod tests {
         write(&tmp.path.join(".nexum/tool-accounts.json"), "{not json");
         let err = payload_ctx(&ctx, "openclaw").unwrap_err();
         assert!(err.contains("解析失败"), "{err}");
+    }
+
+    #[test]
+    fn payload_reports_credential_expiry_from_snapshot() {
+        let tmp = TempHome::new("credential");
+        let ctx = Ctx::at(&tmp.path);
+        let claude = tmp.path.join(".claude");
+        let now = now_ms();
+
+        // 访问令牌已过期但带刷新令牌 → 可续期
+        let expired_at = now - 60_000;
+        write(
+            &claude.join(".credentials.json"),
+            &format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"tok-a","refreshToken":"ref-a","expiresAt":{expired_at}}}}}"#
+            ),
+        );
+        let res = capture_ctx(&ctx, "claude-code", "可续期账号", "").unwrap();
+        let acc = &res["payload"]["accounts"][0];
+        assert_eq!(acc["credential"]["state"], "refreshable");
+        assert_eq!(acc["credential"]["hasRefresh"], true);
+        assert_eq!(acc["credential"]["expiresAt"], expired_at);
+
+        // 无刷新令牌的过期凭据 → 已过期
+        write(
+            &claude.join(".credentials.json"),
+            &format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"tok-b","expiresAt":{expired_at}}}}}"#
+            ),
+        );
+        let res = capture_ctx(&ctx, "claude-code", "已过期账号", "").unwrap();
+        let acc_b = &res["payload"]["accounts"][1];
+        assert_eq!(acc_b["credential"]["state"], "expired");
+        assert_eq!(acc_b["credential"]["hasRefresh"], false);
+
+        // 只存 API Key、没有到期时间 → 无法判断
+        write(&claude.join("settings.json"), r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"sk-ant-12345678"}}"#);
+        write(&claude.join(".credentials.json"), "{}");
+        let res = capture_ctx(&ctx, "claude-code", "Key 账号", "").unwrap();
+        let acc_c = &res["payload"]["accounts"][2];
+        assert_eq!(acc_c["credential"]["state"], "unknown");
+        assert_eq!(acc_c["credential"]["expiresAt"], Value::Null);
     }
 }

@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import type { AccountAdapter, AccountListResult, AccountRow } from "@/lib/adapters/types";
+import type {
+  AccountAdapter,
+  AccountListResult,
+  AccountRow,
+  TokenControl,
+} from "@/lib/adapters/types";
 import { useFeedback } from "@/lib/hooks";
 import { CaptureIcon, MoreIcon, PlusIcon, RefreshIcon } from "./icons";
 import { Avatar, Badge, BadgeList, Button, Card, IconButton, Notice, Spinner } from "./ui";
@@ -12,6 +17,8 @@ export interface AccountsViewHelpers {
   ok: (text: string) => void;
   fail: (e: unknown) => void;
   clear: () => void;
+  /** 在列表下方显示一条独立提示（不影响成功 / 错误提示状态）。 */
+  notify: (tone: "ok" | "warn" | "info" | "danger", text: string) => void;
 }
 
 export interface AccountsViewProps<T> {
@@ -30,6 +37,8 @@ export interface AccountsViewProps<T> {
   onSwitch?: (row: AccountRow<T>, h: AccountsViewHelpers) => void;
   /** 点击账号行 / 详情按钮。 */
   onOpenDetail?: (row: AccountRow<T>, h: AccountsViewHelpers) => void;
+  /** 点击账号行的「刷新 Token」控件（由页面发起联网校验并回写结果）。 */
+  onRefreshToken?: (row: AccountRow<T>, h: AccountsViewHelpers) => void | Promise<void>;
   /** 成功提示里附带的附加操作（如「打开备份目录」）。 */
   hintAction?: ReactNode;
   /** 列表与提示之间的附加反馈（如切换报告）。 */
@@ -38,6 +47,44 @@ export interface AccountsViewProps<T> {
   renderAfter?: (h: AccountsViewHelpers & { result: AccountListResult<T> | null }) => ReactNode;
   /** 弹窗区。 */
   renderExtra?: (h: AccountsViewHelpers & { result: AccountListResult<T> | null }) => ReactNode;
+}
+
+/** 账号行内「刷新 Token」控件：凭据过期或联网校验判定失效时显示「掉线」。 */
+function TokenRefreshButton({
+  control,
+  busy,
+  disabled,
+  onClick,
+}: {
+  control: TokenControl;
+  busy: boolean;
+  disabled: boolean;
+  onClick: () => void;
+}) {
+  const title = control.canRefresh
+    ? `${control.hint}｜点击向平台官方接口重新校验 Token（只读，不改写本机凭据）`
+    : `${control.hint}${control.disabledReason ? `｜${control.disabledReason}` : ""}`;
+  return (
+    <Button
+      size="sm"
+      variant="soft"
+      onClick={onClick}
+      disabled={disabled || !control.canRefresh}
+      title={title}
+    >
+      {busy ? <Spinner size={12} /> : <RefreshIcon size={13} />}
+      {control.offline ? (
+        <span className="inline-flex items-center gap-1" style={{ color: "var(--danger)" }}>
+          <span className="h-1.5 w-1.5 rounded-full" style={{ background: "currentColor" }} />
+          掉线
+        </span>
+      ) : busy ? (
+        "刷新中…"
+      ) : (
+        "刷新 Token"
+      )}
+    </Button>
+  );
 }
 
 /**
@@ -53,6 +100,7 @@ export function AccountsView<T>({
   onSecondaryAction,
   onSwitch,
   onOpenDetail,
+  onRefreshToken,
   hintAction,
   renderFeedback,
   renderAfter,
@@ -66,6 +114,11 @@ export function AccountsView<T>({
 
   const [result, setResult] = useState<AccountListResult<T> | null>(null);
   const [ownLoading, setOwnLoading] = useState(false);
+  const [refreshingId, setRefreshingId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{
+    tone: "ok" | "warn" | "info" | "danger";
+    text: string;
+  } | null>(null);
   const seq = useRef(0);
 
   const reload = useCallback(async () => {
@@ -94,10 +147,32 @@ export function AccountsView<T>({
     busy,
     loading,
     reload,
-    ok: fbOk,
-    fail: fbFail,
-    clear: fbClear,
+    ok: (text) => {
+      setNotice(null);
+      fbOk(text);
+    },
+    fail: (e) => {
+      setNotice(null);
+      fbFail(e);
+    },
+    clear: () => {
+      setNotice(null);
+      fbClear();
+    },
+    notify: (tone, text) => setNotice({ tone, text }),
   };
+
+  async function handleRefreshToken(row: AccountRow<T>) {
+    if (!onRefreshToken || refreshingId) return;
+    setRefreshingId(row.id);
+    try {
+      await onRefreshToken(row, helpers);
+    } catch (e) {
+      fbFail(e);
+    } finally {
+      setRefreshingId(null);
+    }
+  }
 
   const rows = result?.rows ?? [];
   const primary = result?.primaryAction ?? null;
@@ -263,6 +338,14 @@ export function AccountsView<T>({
                 </button>
 
                 <div className="flex shrink-0 items-center gap-1">
+                  {row.tokenControl && onRefreshToken ? (
+                    <TokenRefreshButton
+                      control={row.tokenControl}
+                      busy={refreshingId === row.id}
+                      disabled={busy || refreshingId !== null}
+                      onClick={() => void handleRefreshToken(row)}
+                    />
+                  ) : null}
                   {!row.isCurrent && row.canSwitch ? (
                     <Button
                       size="sm"
@@ -285,6 +368,9 @@ export function AccountsView<T>({
 
         {/* 附加反馈（如切换报告） */}
         {renderFeedback?.({ ...helpers, result })}
+
+        {/* 行内「刷新 Token」的结果提示 */}
+        {notice ? <Notice tone={notice.tone}>{notice.text}</Notice> : null}
 
         {/* 操作结果 */}
         {fb.error ? <Notice tone="danger">{fb.error}</Notice> : null}
