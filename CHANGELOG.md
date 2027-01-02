@@ -27,6 +27,34 @@
   关闭时不创建备份目录。
 - 平台能力矩阵为 12 个可迁入平台声明「跨平台迁移（可迁入 / 可迁出）」，其余会话平台如实声明「仅可迁出」。
 
+### 修复（跨平台迁移）
+
+- 迁入 DeepSeek Harness 改为 dsh 现行后端原生格式：此前写明文 `session.jsonl`（版本 0 遗留名），
+  dsh 的 session-persistence-jsonl 后端配置为 compression=`zstd`，会因 encodingMismatch 拒绝激活
+  workspace 服务（表现为 `dsh web` 报「N entries did not activate」、会话不显示）。现在按
+  `session-<id>/session.v4.jsonl.zstd` 原生同构写入：项目目录按 dsh `projectKey`（首尾 `--`，
+  分隔符折叠、非安全字符 `~XXXX` 转义）计算，满足 `assertStoredIdentity` 由头部 `cwd` 推导的
+  规范路径；zstd 按「逐行独立帧」压缩（首帧必须恰好只有头部一行，否则 dsh 判损坏日志并从
+  `list()` 静默排除）；头部带 `version` / `isSeeded` / `delegationDepth` / `agentPreset`，
+  目录名与头部 `id` 一致，消息 `content` 用 `[{type:"text",text}]` 数组并带
+  `surfaceOp:"append"`，事件行带从 0 连续递增的 `seq` 与 producer-owned `source.kind`（用户
+  `user` / 助手 `model`），并按 `turn/start` → `step/start` → 消息 → `step/end` → `turn/end`
+  补齐原生 turn/step 生命周期（闭合 `turn/end` 须带 `reason:{"kind":"completed"}`，否则 dsh
+  `subagentTiming` 投影读取 `data.reason.kind` 报 `Cannot read properties of undefined`；
+  否则 dsh 恢复解码拒绝正文渲染，报「complete frame contains a torn JSONL record」或
+  「does not match an open turn and step」）；助手消息的 `source` 还必须带
+  非空 `provider`/`model` 且 `data.stream` 为数组（迁移无原始模型元数据时用
+  `nexum-migration/migrated` 哨兵值），否则 gateway 校验报「message must have model source」或
+  「invalid settlement fields」；末尾补写 `session/title` 事件（`source:{kind:"user"}` 固定标题，
+  否则 dsh web 侧栏显示为「未命名」，标题此前只写在 Nexum 本地覆盖层）；迁移返回的原生会话 id
+  供幂等记录与标题 / 置顶覆盖层使用。
+- 迁入 DeepSeek Harness 同步登记 dsh 工作区注册表（`~/.dsh/storages/workspace.json`）：dsh web 的
+  会话列表按工作区 `sessionIds` 组织，只写工件文件不会出现在任何工作区里。归属口径与 dsh
+  `resolveByPath` 一致（工作区默认环境主目录 = 会话 cwd，分隔符 / 大小写不敏感），无匹配工作区时
+  新建「目录名」工作区 + 同目录环境并前插注册表顺序；registry 缺失或未初始化时跳过；登记失败
+  清掉刚写的工件并报错，避免来源已进回收站、目标却不可见的半截迁移。注意 dsh web 运行期间退出
+  时可能回写覆盖，迁移前建议先退出 dsh。
+
 ### 新增（登录凭据过期提醒）
 
 - 账号列表与详情新增「凭据状态」：按本机时间判断保存的登录凭据是否过期（不联网、不改写文件）。

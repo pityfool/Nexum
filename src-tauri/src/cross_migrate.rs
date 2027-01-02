@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::TimeZone;
+use chrono::{TimeZone, Utc};
 use rusqlite::types::Value as Sql;
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -288,6 +288,32 @@ fn dir_slug(dir: &str) -> String {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect()
+}
+
+/// 与 dsh `projectKey` 完全同构的项目目录名：分隔符/盘符冒号折叠为单个 `-`，
+/// 非安全字符转义成 `~XXXX`，首尾包 `--`，最长 251 字符。dsh 持久化层通过
+/// `assertStoredIdentity` 由头部 cwd 计算规范路径，目录名不符的会话会被静默排除在
+/// `list()` 索引外（工作区树下看不到）。
+fn dsh_project_key(cwd: &str) -> String {
+    let mut readable = String::new();
+    let mut separator_run = false;
+    for ch in cwd.chars() {
+        if ch == '/' || ch == '\\' || ch == ':' {
+            if !separator_run {
+                readable.push('-');
+            }
+            separator_run = true;
+        } else if ch != '~' && (ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-')) {
+            readable.push(ch);
+            separator_run = false;
+        } else {
+            readable.push_str(&format!("~{:04X}", ch as u32));
+            separator_run = false;
+        }
+    }
+    let trimmed = readable.trim_start_matches('-');
+    let base = if trimmed.is_empty() { "root" } else { trimmed };
+    format!("--{}--", &base[..base.len().min(251)])
 }
 
 fn sha256_hex(text: &str) -> String {
@@ -814,7 +840,7 @@ fn write_agent_target(
         "pi" => write_pi(env, "pi", sid, &title, &cwd, &msgs, created),
         "omp" => write_pi(env, "omp", sid, &title, &cwd, &msgs, created),
         "kimi" => write_kimi(env, sid, &title, &cwd, &msgs, created, updated),
-        "dsh" => write_dsh(env, sid, &cwd, &msgs, created),
+        "dsh" => write_dsh(env, sid, &cwd, &title, &msgs, created),
         "agy" => write_agy(env, sid, &msgs),
         "grokbuild" => write_grok(env, sid, &title, &cwd, &msgs, created, updated),
         other => Err(format!(
@@ -1154,56 +1180,332 @@ fn write_kimi(
     })
 }
 
+/// 追加一条 dsh v4 事件行（seq 从 0 连续递增，结构事件带 time=created）。
+fn push_dsh_event(
+    lines: &mut Vec<Value>,
+    seq: &mut u64,
+    created: i64,
+    ty: &str,
+    data: Value,
+    surface_op: Option<&str>,
+) {
+    let mut rec = json!({ "type": ty, "seq": *seq, "time": created, "data": data });
+    *seq += 1;
+    if let Some(op) = surface_op {
+        rec["surfaceOp"] = json!(op);
+    }
+    lines.push(rec);
+}
+
+/// 关闭当前打开的 step 与 turn（dsh v4 要求 turn/end 前 step 必须先 step/end）。
+fn dsh_close_turn(
+    lines: &mut Vec<Value>,
+    seq: &mut u64,
+    created: i64,
+    turn: u64,
+    step: u64,
+    turn_open: &mut bool,
+    step_open: &mut bool,
+) {
+    if *step_open {
+        push_dsh_event(lines, seq, created, "step/end", json!({ "turn": turn, "step": step }), None);
+        *step_open = false;
+    }
+    if *turn_open {
+        // dsh 的 subagent / 状态投影直接读取 turn/end 的 data.reason.kind，缺失会抛
+        // "Cannot read properties of undefined (reading 'kind')"；正常闭合用 completed。
+        push_dsh_event(
+            lines,
+            seq,
+            created,
+            "turn/end",
+            json!({ "turn": turn, "reason": { "kind": "completed" } }),
+            None,
+        );
+        *turn_open = false;
+    }
+}
+
 fn write_dsh(
     env: &AgentEnv,
     sid: &str,
     cwd: &str,
+    title: &str,
     msgs: &[Message],
     created: i64,
 ) -> Result<Written, String> {
-    let dir = env.dsh.join("sessions").join(dir_slug(cwd)).join(sid);
+    // DeepSeek Harness 现行后端（dsh-session-persistence-jsonl，compression = "zstd"）只认
+    // 「session-<id>/session.v<N>.jsonl.zstd」压缩工件，目录名必须与头部 id 一致；
+    // 明文 session.jsonl 会被判 encodingMismatch，导致 workspace 服务拒绝激活。
+    // 这里按 dsh v4 原生格式写入：头部带 version / isSeeded / delegationDepth / agentPreset，
+    // 消息 content 用 [{type:"text",text}] 数组，事件带 surfaceOp:"append"。
+    let native_sid = format!("session-{sid}");
+    let dir = env
+        .dsh
+        .join("sessions")
+        .join(dsh_project_key(cwd))
+        .join(&native_sid);
     if dir.exists() {
         return Err("目标位置已存在同名会话目录，已跳过写入".to_string());
     }
-    let path = dir.join("session.jsonl");
+    let path = dir.join("session.v4.jsonl.zstd");
     let mut lines: Vec<Value> = Vec::with_capacity(msgs.len() + 1);
     lines.push(json!({
         "type": "session",
-        "id": sid,
+        "version": 4,
+        "id": native_sid,
+        "createdAt": created,
         "cwd": cwd,
-        "createdAt": created
+        "isSeeded": false,
+        "delegationDepth": 0,
+        "agentPreset": "standard"
     }));
+    // dsh v4 恢复解码要求 assistant/message 处于打开的 turn/step 生命周期内：
+    // 每条用户消息开启新 turn + step 1，每条助手消息开启 turn 内新 step，
+    // 切换/结束时按 step/end → turn/end 顺序闭合。
+    let mut turn = 0u64;
+    let mut step = 0u64;
+    let mut seq = 0u64;
+    let mut turn_open = false;
+    let mut step_open = false;
     for m in msgs {
         let mid = uuid::Uuid::new_v4().to_string();
-        let line = if m.role == "user" {
-            json!({
-                "type": "user/message",
-                "time": m.timestamp,
-                "data": {
+        if m.role == "user" {
+            dsh_close_turn(&mut lines, &mut seq, created, turn, step, &mut turn_open, &mut step_open);
+            turn += 1;
+            step = 1;
+            push_dsh_event(&mut lines, &mut seq, created, "turn/start", json!({ "turn": turn }), None);
+            turn_open = true;
+            push_dsh_event(&mut lines, &mut seq, created, "step/start", json!({ "turn": turn, "step": step }), None);
+            step_open = true;
+            push_dsh_event(
+                &mut lines,
+                &mut seq,
+                m.timestamp,
+                "user/message",
+                json!({
                     "id": mid,
                     "role": "user",
-                    "content": m.text,
+                    "content": [{ "type": "text", "text": m.text }],
                     "source": { "kind": "user" }
-                }
-            })
+                }),
+                Some("append"),
+            );
         } else {
-            json!({
-                "type": "assistant/message",
-                "time": m.timestamp,
-                "data": {
-                    "message": { "id": mid, "role": "assistant", "content": m.text }
-                }
-            })
-        };
-        lines.push(line);
+            if !turn_open {
+                turn += 1;
+                step = 0;
+                push_dsh_event(&mut lines, &mut seq, created, "turn/start", json!({ "turn": turn }), None);
+                turn_open = true;
+            }
+            if step_open {
+                push_dsh_event(&mut lines, &mut seq, created, "step/end", json!({ "turn": turn, "step": step }), None);
+            }
+            step += 1;
+            push_dsh_event(&mut lines, &mut seq, created, "step/start", json!({ "turn": turn, "step": step }), None);
+            step_open = true;
+            push_dsh_event(
+                &mut lines,
+                &mut seq,
+                m.timestamp,
+                "assistant/message",
+                json!({
+                    "turn": turn,
+                    "step": step,
+                    "message": {
+                        "id": mid,
+                        "role": "assistant",
+                        "content": [{ "type": "text", "text": m.text }],
+                        // dsh 校验 assistant/message 必须有 producer-owned model source，
+                        // provider/model 均为非空字符串；迁移无原始模型元数据，用稳定哨兵值。
+                        "source": { "kind": "model", "provider": "nexum-migration", "model": "migrated" }
+                    },
+                    "stream": []
+                }),
+                Some("append"),
+            );
+        }
     }
-    write_lines(&path, &lines)?;
+    dsh_close_turn(&mut lines, &mut seq, created, turn, step, &mut turn_open, &mut step_open);
+    // dsh web 侧栏标题由 foldSessionTitle 取最后一条 session/title 事件；
+    // source.kind="user" 表示用户显式标题（pin），不会被自动标题生成覆盖。
+    if !title.trim().is_empty() {
+        push_dsh_event(
+            &mut lines,
+            &mut seq,
+            created,
+            "session/title",
+            json!({
+                "title": title.trim(),
+                "messageSeqs": [],
+                "source": { "kind": "user" }
+            }),
+            None,
+        );
+    }
+    write_dsh_zstd(&path, &lines)?;
+    if let Err(e) = register_dsh_workspace_session(env, &native_sid, cwd) {
+        // 工件已写但工作区登记失败：dsh web 只按工作区 registry 列会话，不登记则
+        // UI 里完全看不到。与标题/置顶覆盖层同等对待——清掉刚写的工件并报失败，
+        // 避免来源已进回收站、目标却不可见的半截迁移。
+        let _ = fs::remove_dir_all(&dir);
+        return Err(format!("写入 dsh 工作区登记失败：{e}"));
+    }
     Ok(Written {
-        sid: sid.to_string(),
+        // scan_dsh 以头部 id 作为 sid，返回原生 id 供幂等记录与覆盖层后续操作。
+        sid: native_sid,
         paths: vec![dir],
         title_native: false,
         space_key: None,
     })
+}
+
+/// 把迁移写入的 dsh 会话登记进 dsh 工作区注册表（`<dsh>/storages/workspace.json`）。
+/// dsh web 的左侧会话列表按工作区组织，读取的是各工作区 `sessionIds`（再按启动时
+/// 扫描到的会话头过滤），只写工件文件不会让会话出现在任何工作区里。归属口径与
+/// dsh `resolveByPath` 一致：工作区默认环境的第一个 dir 资源（主目录）等于会话 cwd
+/// （分隔符与大小写不敏感）；没有匹配工作区时新建「目录名」工作区 + 同目录环境，
+/// 并前插到注册表顺序。registry 不存在或未初始化（`global.initialized != true`）时
+/// 静默跳过——老版本 dsh / 从未启动过 web 的机器上没有该文件，dsh 首次启动会自行
+/// bootstrap。注意：dsh web 运行期间持有的内存态可能在退出时回写覆盖本文件的修改，
+/// 迁入前最好先退出 dsh；本函数不做文件锁，与 dsh 并发写以 dsh 最后回写为准。
+fn register_dsh_workspace_session(env: &AgentEnv, sid: &str, cwd: &str) -> Result<(), String> {
+    let path = env.dsh.join("storages").join("workspace.json");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let Ok(mut registry) = serde_json::from_str::<Value>(&text) else {
+        return Ok(());
+    };
+    if registry.pointer("/global/initialized").and_then(Value::as_bool) != Some(true) {
+        return Ok(());
+    }
+    let Some(tables) = registry.pointer_mut("/tables").and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    // environments 整表取出操作（避免与 workspaces 同时可变借用），结束前放回 tables
+    let mut environments = match tables.remove("environments") {
+        Some(Value::Object(map)) => map,
+        Some(other) => {
+            tables.insert("environments".to_string(), other);
+            return Ok(());
+        }
+        None => return Ok(()),
+    };
+    let Some(workspaces) = tables.get_mut("workspaces").and_then(Value::as_object_mut) else {
+        tables.insert("environments".to_string(), Value::Object(std::mem::take(&mut environments)));
+        return Ok(());
+    };
+    let norm = |s: &str| s.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let cwd_key = norm(cwd);
+    // 先快照「环境 id → 主目录（第一个 dir 资源）」映射，避免闭包与后续可变写入冲突
+    let mut env_dirs: HashMap<String, String> = HashMap::new();
+    for (env_id, rec) in environments.iter() {
+        let Some(res) = rec.get("resources").and_then(Value::as_array).and_then(|r| r.first())
+        else {
+            continue;
+        };
+        if res.get("kind").and_then(Value::as_str) != Some("dir") {
+            continue;
+        }
+        if let Some(path) = res.get("path").and_then(Value::as_str) {
+            env_dirs.insert(env_id.clone(), norm(path));
+        }
+    }
+    let matched = workspaces
+        .iter()
+        .find(|(_, ws)| {
+            ws.get("defaultEnvironmentId")
+                .and_then(Value::as_str)
+                .and_then(|env_id| env_dirs.get(env_id))
+                .is_some_and(|d| *d == cwd_key)
+        })
+        .map(|(id, _)| id.clone());
+    let created_workspace = matched.is_none();
+    let ws_id = match matched {
+        Some(id) => id,
+        None => {
+            let env_id = uuid::Uuid::new_v4().to_string();
+            let id = uuid::Uuid::new_v4().to_string();
+            let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            environments.insert(
+                env_id.clone(),
+                json!({
+                    "resources": [{ "kind": "dir", "path": cwd }],
+                    "createdAt": now,
+                    "updatedAt": now
+                }),
+            );
+            let title = cwd
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(cwd)
+                .to_string();
+            workspaces.insert(
+                id.clone(),
+                json!({
+                    "title": title,
+                    "defaultEnvironmentId": env_id,
+                    "sessionIds": [],
+                    "createdAt": now,
+                    "updatedAt": now
+                }),
+            );
+            id
+        }
+    };
+    let Some(ws) = workspaces.get_mut(&ws_id) else {
+        return Err("工作区登记后读取失败".to_string());
+    };
+    let Some(ids) = ws.get_mut("sessionIds").and_then(Value::as_array_mut) else {
+        return Err("工作区 sessionIds 字段异常".to_string());
+    };
+    // 已登记则提到最前（与 dsh 追加会话的 prepend 顺序一致），否则前插
+    ids.retain(|v| v.as_str() != Some(sid));
+    ids.insert(0, json!(sid));
+    if let Some(ws_obj) = ws.as_object_mut() {
+        ws_obj.insert(
+            "updatedAt".to_string(),
+            json!(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+        );
+    }
+    // workspaces 借用到此结束：放回 environments，再更新注册表顺序（新工作区前插）
+    tables.insert("environments".to_string(), Value::Object(std::mem::take(&mut environments)));
+    if created_workspace {
+        if let Some(order) = registry
+            .pointer_mut("/global/workspaceIds")
+            .and_then(Value::as_array_mut)
+        {
+            order.insert(0, json!(ws_id));
+        }
+    }
+    let text = serde_json::to_string_pretty(&registry)
+        .map_err(|e| format!("序列化工作区注册表失败：{e}"))?;
+    fsutil::durable_write_str(&path, &text).map_err(|e| format!("写回工作区注册表失败：{e}"))
+}
+
+/// 把 JSONL 行按 dsh 现行 compression="zstd" 物理编码写盘（临时文件 → fsync → rename）。
+/// dsh 的 zstd 日志是「逐行独立帧」：首帧解压后必须恰好只有头部一行
+/// （`assertZstdHeaderFrame`），且每个完整帧不能截断 JSONL 记录。因此逐行压缩并拼接，
+/// 不能把整个多行文本压成单个帧——后者会被 dsh 判为损坏日志并静默跳过。
+fn write_dsh_zstd(path: &Path, lines: &[Value]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
+    }
+    if path.exists() {
+        return Err("目标位置已存在同名会话文件，已跳过写入".to_string());
+    }
+    let mut compressed = Vec::new();
+    for line in lines {
+        let mut text = serde_json::to_string(line).map_err(|e| format!("序列化会话失败：{e}"))?;
+        text.push('\n');
+        let frame = zstd::stream::encode_all(text.as_bytes(), 1)
+            .map_err(|e| format!("压缩会话行失败：{e}"))?;
+        compressed.extend_from_slice(&frame);
+    }
+    fsutil::durable_write_bytes(path, &compressed).map_err(|e| format!("写入会话文件失败：{e}"))
 }
 
 fn write_agy(env: &AgentEnv, sid: &str, msgs: &[Message]) -> Result<Written, String> {
@@ -1917,6 +2219,8 @@ mod tests {
             let sid = format!("mig-{}", target.replace('-', ""));
             let written = write_agent_target(&env, target, &sid, &session)
                 .unwrap_or_else(|e| panic!("{target} 写入失败：{e}"));
+            // 部分目标会改写 sid（如 dsh 迁入后目录与头部 id 带 session- 前缀），后续查找一律用回写值
+            let sid = written.sid.clone();
             apply_overlay(&env, target, &sid, &session, &written);
             assert!(
                 written.paths.iter().any(|p| p.exists()),
@@ -1955,6 +2259,78 @@ mod tests {
                 let state = fs::read_to_string(env.kimi.join("sessions").join(dir_slug("E:/proj/migrate-demo")).join(&sid).join("state.json")).unwrap();
                 assert!(state.contains("\"lastPrompt\": \"继续\""), "Kimi lastPrompt 应为最后一条用户消息：{state}");
             }
+            // DSH 必须写原生 v4 压缩工件：项目目录用 dsh projectKey（首尾 --）、带 session- 前缀、
+            // 文件名 session.v4.jsonl.zstd、逐行独立 zstd 帧（首帧仅含头部一行）
+            if target == "dsh" {
+                let sdir = env.dsh.join("sessions").join(dsh_project_key("E:/proj/migrate-demo")).join(&sid);
+                assert!(sid.starts_with("session-"), "dsh 迁入 sid 应为原生 id：{sid}");
+                assert_eq!(
+                    sdir.parent().unwrap().file_name().unwrap().to_str().unwrap(),
+                    "--E-proj-migrate-demo--",
+                    "dsh 项目目录名必须与 projectKey 同构"
+                );
+                let artifact = sdir.join("session.v4.jsonl.zstd");
+                assert!(artifact.exists(), "dsh 应写入 session.v4.jsonl.zstd：{:?}", sdir);
+                let raw = fs::read(&artifact).unwrap();
+                let magic = [0x28, 0xb5, 0x2f, 0xfd];
+                assert_eq!(&raw[..4], &magic, "dsh 工件应为 zstd 压缩");
+                // 首帧解压后必须恰好只有头部一行（dsh assertZstdHeaderFrame）
+                let second_frame = raw[4..]
+                    .windows(4)
+                    .position(|w| w == magic)
+                    .map(|i| i + 4)
+                    .unwrap_or(raw.len());
+                let first_frame = String::from_utf8(
+                    zstd::stream::decode_all(&raw[..second_frame]).unwrap()
+                ).unwrap();
+                assert_eq!(first_frame.lines().count(), 1, "dsh zstd 首帧必须恰好只有头部一行");
+                let text = String::from_utf8(zstd::stream::decode_all(raw.as_slice()).unwrap()).unwrap();
+                let mut lines = text.lines();
+                let header: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+                for key in ["type", "version", "id", "createdAt", "isSeeded", "delegationDepth"] {
+                    assert!(header.get(key).is_some(), "dsh 头部缺少必填字段 {key}：{header}");
+                }
+                assert_eq!(header["type"], "session");
+                assert_eq!(header["version"], 4);
+                assert_eq!(header["id"], sid, "dsh 头部 id 必须与目录名一致");
+                assert_eq!(header["cwd"], "E:/proj/migrate-demo");
+                let first: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+                assert_eq!(first["type"], "turn/start", "dsh v4 须先开启 turn");
+                assert_eq!(first["seq"], 0, "dsh v4 事件行必须带从 0 开始递增的 seq");
+                let mut user_checked = false;
+                for (i, line) in text.lines().skip(1).enumerate() {
+                    let rec: Value = serde_json::from_str(line).unwrap();
+                    assert_eq!(rec["seq"], i as u64, "dsh v4 事件 seq 必须逐行连续递增");
+                    if rec["type"] == "user/message" {
+                        if !user_checked {
+                            assert_eq!(rec["surfaceOp"], "append");
+                            assert_eq!(rec["data"]["content"][0]["type"], "text");
+                            assert_eq!(rec["data"]["source"]["kind"], "user");
+                            user_checked = true;
+                        }
+                    } else if rec["type"] == "assistant/message" {
+                        assert_eq!(rec["data"]["message"]["source"]["kind"], "model");
+                        assert!(
+                            rec["data"]["message"]["source"]["provider"]
+                                .as_str()
+                                .is_some_and(|s| !s.is_empty())
+                                && rec["data"]["message"]["source"]["model"]
+                                    .as_str()
+                                    .is_some_and(|s| !s.is_empty()),
+                            "dsh assistant/message 必须带非空 provider/model：{rec}"
+                        );
+                        assert!(rec["data"]["stream"].is_array(), "dsh assistant/message 必须带 stream 数组");
+                    }
+                }
+                assert!(user_checked, "dsh 应包含 user/message");
+                assert!(text.contains("\"type\":\"turn/end\""), "dsh 须闭合 turn");
+                assert!(text.contains("\"reason\":{\"kind\":\"completed\"}"), "dsh turn/end 须带 reason.kind");
+                assert!(text.contains("\"type\":\"step/end\""), "dsh 须闭合 step");
+                let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+                assert_eq!(last["type"], "session/title", "dsh 须写 session/title 事件供 dsh web 显示标题");
+                assert_eq!(last["data"]["title"], "跨平台迁移测试");
+                assert_eq!(last["data"]["source"]["kind"], "user");
+            }
 
             let tr = agent_sessions::transcript_with_env(&env, target, &sid, None, Some(50)).unwrap();
             assert_eq!(tr["totalMessages"], 4, "{target} 消息数：{tr}");
@@ -1976,6 +2352,112 @@ mod tests {
                 prev = ts;
             }
         }
+    }
+
+    #[test]
+    fn dsh_migration_registers_session_into_workspace_registry() {
+        // env.dsh = <home>/.dsh，registry 在 .dsh/storages 下
+        let registry_path = |root: &Path| root.join(".dsh").join("storages").join("workspace.json");
+        let workspace_registry = |root: &Path, body: Value| {
+            let dir = root.join(".dsh").join("storages");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("workspace.json"),
+                serde_json::to_string_pretty(&body).unwrap(),
+            )
+            .unwrap();
+        };
+        // main_dir：已有工作区的主目录；传与会话 cwd 一致的值测「匹配」场景
+        let registry_body = |main_dir: &str| {
+            json!({
+                "unit": { "name": "workspace", "version": 3 },
+                "global": {
+                    "initialized": true,
+                    "workspaceIds": ["11111111-1111-1111-1111-111111111111"],
+                    "archivedSessionIds": [],
+                    "pinnedSessionIds": []
+                },
+                "tables": {
+                    "workspaces": {
+                        "11111111-1111-1111-1111-111111111111": {
+                            "title": "dsh-main",
+                            "defaultEnvironmentId": "22222222-2222-2222-2222-222222222222",
+                            "sessionIds": ["session-native-one"],
+                            "createdAt": "2027-01-01T00:00:00.000Z",
+                            "updatedAt": "2027-01-01T00:00:00.000Z"
+                        }
+                    },
+                    "environments": {
+                        "22222222-2222-2222-2222-222222222222": {
+                            "resources": [{ "kind": "dir", "path": main_dir }],
+                            "createdAt": "2027-01-01T00:00:00.000Z",
+                            "updatedAt": "2027-01-01T00:00:00.000Z"
+                        }
+                    }
+                }
+            })
+        };
+
+        let migrate = |root: &Path| {
+            let env = AgentEnv::at(root);
+            let session = sample("注册工作区", "E:/proj/migrate-demo", &[("user", "你好")]);
+            write_agent_target(&env, "dsh", "reg-1", &session).unwrap()
+        };
+
+        // 场景 1：registry 已有匹配 cwd 的工作区 → sessionIds 前插，不新建
+        let tmp = Temp::new("dsh-reg-match");
+        workspace_registry(&tmp.path, registry_body("E:/proj/migrate-demo"));
+        let written = migrate(&tmp.path);
+        let reg: Value =
+            serde_json::from_str(&fs::read_to_string(registry_path(&tmp.path)).unwrap()).unwrap();
+        let ws = &reg["tables"]["workspaces"]["11111111-1111-1111-1111-111111111111"];
+        assert_eq!(
+            ws["sessionIds"],
+            json!([written.sid, "session-native-one"]),
+            "匹配工作区应前插会话 id"
+        );
+        assert_eq!(reg["tables"]["workspaces"].as_object().unwrap().len(), 1, "不应新建工作区");
+        assert_eq!(reg["global"]["workspaceIds"].as_array().unwrap().len(), 1);
+
+        // 场景 2：无匹配 cwd → 新建「目录名」工作区 + 环境，前插注册表顺序
+        let tmp = Temp::new("dsh-reg-new");
+        workspace_registry(&tmp.path, registry_body("E:////proj////other"));
+        let written = migrate(&tmp.path);
+        let reg: Value =
+            serde_json::from_str(&fs::read_to_string(registry_path(&tmp.path)).unwrap()).unwrap();
+        let workspaces = reg["tables"]["workspaces"].as_object().unwrap();
+        assert_eq!(workspaces.len(), 2, "应新建一个工作区");
+        let new_id = reg["global"]["workspaceIds"][0].as_str().unwrap();
+        let new_ws = &workspaces[new_id];
+        assert_eq!(new_ws["title"], "migrate-demo", "新工作区标题取目录名");
+        assert_eq!(
+            new_ws["sessionIds"],
+            json!([written.sid]),
+            "新工作区应登记迁移会话"
+        );
+        let env_rec = &reg["tables"]["environments"][new_ws["defaultEnvironmentId"].as_str().unwrap()];
+        assert_eq!(env_rec["resources"][0]["path"], "E:/proj/migrate-demo");
+        // 既有工作区不受影响
+        assert_eq!(
+            workspaces["11111111-1111-1111-1111-111111111111"]["sessionIds"],
+            json!(["session-native-one"])
+        );
+
+        // 场景 3：registry 不存在（dsh 从未启动过 web）→ 跳过登记，迁移照常成功
+        let tmp = Temp::new("dsh-reg-absent");
+        let written = migrate(&tmp.path);
+        assert!(written.paths[0].exists(), "registry 缺失时工件应照常写入");
+        assert!(!tmp.path.join(".dsh").join("storages").exists(), "不应凭空创建 registry");
+
+        // 场景 4：registry 未初始化 → 同样跳过
+        let tmp = Temp::new("dsh-reg-uninit");
+        let mut body = registry_body("E:////proj////other");
+        body["global"]["initialized"] = json!(false);
+        workspace_registry(&tmp.path, body);
+        migrate(&tmp.path);
+        let reg: Value =
+            serde_json::from_str(&fs::read_to_string(registry_path(&tmp.path)).unwrap()).unwrap();
+        assert_eq!(reg["tables"]["workspaces"].as_object().unwrap().len(), 1, "未初始化不应改动");
     }
 
     #[test]
