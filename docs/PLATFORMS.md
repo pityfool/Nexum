@@ -27,7 +27,8 @@ Nexum 定位为「多 AI 智能体平台 · 账号、会话与空间管理面板
   │                         session_source / agent_tool / variants / capabilities / locations）
   ├─ application/platform_catalog.rs  聚合注册表与本机数据探测，生成前端平台列表
   ├─ providers.rs       兼容门面，仅重导出平台注册表
-  ├─ platforms/agents/  平台纵向切片：core / storage 公共内核，claude_code / codex / zcode 已迁出
+  ├─ platforms/agents/  平台纵向切片：16 个来源的扫描、正文、标题、工作目录与原生删除均已迁出
+  ├─ platforms/codebuddy/ CodeBuddy 路径、旧历史、5.1 JSONL、索引、工作区与迁移切片
   ├─ domain/ + ports/   领域类型、错误与窄能力接口
   ├─ infrastructure/    通用文件操作等基础设施
   ├─ transcript.rs      平台无关的正文解析、清洗、提问索引与分页

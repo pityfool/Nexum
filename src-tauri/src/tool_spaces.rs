@@ -46,7 +46,7 @@ use serde_json::{json, Value};
 
 use crate::accounts;
 use crate::fsutil::durable_write_str;
-use crate::{agent_sessions, tool_sessions};
+use crate::application::session_gateway;
 
 /// 一个空间定义（持久化）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -254,6 +254,7 @@ fn session_dir(v: &Value) -> Option<String> {
 
 /// 平台 id → tool_sessions 数据来源（与前端 src/lib/platformManifest.ts 的清单保持一致）。
 /// 注意：平台 id 是 `vscode-codebuddy`，而会话来源是 `vscode-ext`，两者不同名。
+#[cfg(test)]
 fn tool_source_of(platform_id: &str) -> String {
     crate::platforms::registry::session_source_of(platform_id)
 }
@@ -273,21 +274,12 @@ struct SpaceSession {
 
 /// 读取某平台的全部会话（正常 + 回收站），附带归一化目录与回收站状态。
 fn scan_platform_sessions(platform_id: &str) -> Result<Vec<SpaceSession>, String> {
-    let sessions: Vec<Value> = if agent_sessions::is_agent_tool(platform_id) {
-        let payload = agent_sessions::list_for(Some(platform_id))?;
-        payload
-            .get("sessions")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-    } else {
-        let payload = tool_sessions::list(&tool_source_of(platform_id))?;
-        payload
-            .get("sessions")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-    };
+    let payload = session_gateway::list_platform(platform_id)?;
+    let sessions: Vec<Value> = payload
+        .get("sessions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
 
     let mut out: Vec<SpaceSession> = Vec::with_capacity(sessions.len());
     for s in sessions {
@@ -705,6 +697,7 @@ pub fn update(
 type CascadeResult = (usize, Vec<String>);
 
 /// 会话模块删除 / 恢复接口的返回统计：`changed` 为成功数，`failed` / `warnings` 为问题明细。
+#[cfg(test)]
 fn changed_and_failed(payload: &Value) -> CascadeResult {
     let changed = payload
         .get("changed")
@@ -729,65 +722,12 @@ fn changed_and_failed(payload: &Value) -> CascadeResult {
 /// 对一批会话执行删除（`hard = false` 移入回收站，`hard = true` 彻底删除且先备份）。
 /// 批量调用失败时逐条重试，隔离坏会话，避免一条出错拖累整批。
 fn delete_sessions(platform_id: &str, ids: &[String], hard: bool) -> CascadeResult {
-    if ids.is_empty() {
-        return (0, Vec::new());
-    }
-    if agent_sessions::is_agent_tool(platform_id) {
-        return match agent_sessions::delete(ids, hard) {
-            Ok(v) => changed_and_failed(&v),
-            Err(e) => (0, vec![e]),
-        };
-    }
-    let source = tool_source_of(platform_id);
-    match tool_sessions::delete(&source, ids, hard) {
-        Ok(v) => changed_and_failed(&v),
-        Err(_) => {
-            let mut total = 0usize;
-            let mut failed: Vec<String> = Vec::new();
-            for id in ids {
-                match tool_sessions::delete(&source, std::slice::from_ref(id), hard) {
-                    Ok(v) => {
-                        let (changed, mut issues) = changed_and_failed(&v);
-                        total += changed;
-                        failed.append(&mut issues);
-                    }
-                    Err(e) => failed.push(format!("{id}：{e}")),
-                }
-            }
-            (total, failed)
-        }
-    }
+    session_gateway::delete_batch(platform_id, ids, hard)
 }
 
 /// 从回收站恢复一批会话；批量失败时逐条重试。
 fn restore_sessions(platform_id: &str, ids: &[String]) -> CascadeResult {
-    if ids.is_empty() {
-        return (0, Vec::new());
-    }
-    if agent_sessions::is_agent_tool(platform_id) {
-        return match agent_sessions::restore(ids) {
-            Ok(v) => changed_and_failed(&v),
-            Err(e) => (0, vec![e]),
-        };
-    }
-    let source = tool_source_of(platform_id);
-    match tool_sessions::restore(&source, ids) {
-        Ok(v) => changed_and_failed(&v),
-        Err(_) => {
-            let mut total = 0usize;
-            let mut failed: Vec<String> = Vec::new();
-            for id in ids {
-                match tool_sessions::restore(&source, std::slice::from_ref(id)) {
-                    Ok(v) => {
-                        let (changed, _) = changed_and_failed(&v);
-                        total += changed;
-                    }
-                    Err(e) => failed.push(format!("{id}：{e}")),
-                }
-            }
-            (total, failed)
-        }
-    }
+    session_gateway::restore_batch(platform_id, ids)
 }
 
 /// 拆出 agent 平台会话的纯 sid。
@@ -795,6 +735,7 @@ fn restore_sessions(platform_id: &str, ids: &[String]) -> CascadeResult {
 /// `scan_platform_sessions` 输出的 agent 会话 id 是复合键 `tool|sid`（与 `delete` /
 /// `restore` 的口径一致），而 `agent_sessions::set_workspace` 接收纯 sid；这里显式拆键并
 /// 校验平台，避免把整串 `tool|sid` 当成 sid 导致所有 agent 平台迁移必然失败。
+#[cfg(test)]
 fn agent_sid_of<'a>(platform_id: &str, session_id: &'a str) -> Result<&'a str, String> {
     match session_id.split_once('|') {
         Some((tool, sid)) if tool == platform_id && !sid.trim().is_empty() => Ok(sid),
@@ -807,12 +748,7 @@ fn agent_sid_of<'a>(platform_id: &str, session_id: &'a str) -> Result<&'a str, S
 
 /// 把一条会话的工作目录真正写回平台原始存储（与「编辑会话 → 所属空间」同一条迁移链路）。
 fn migrate_session(platform_id: &str, session_id: &str, workspace: &str) -> Result<Value, String> {
-    if agent_sessions::is_agent_tool(platform_id) {
-        let sid = agent_sid_of(platform_id, session_id)?;
-        agent_sessions::set_workspace(platform_id, sid, workspace)
-    } else {
-        tool_sessions::migrate_workspace(&tool_source_of(platform_id), session_id, workspace)
-    }
+    session_gateway::migrate_workspace(platform_id, session_id, workspace)
 }
 
 type DeleteOp<'a> = Box<dyn Fn(&[String], bool) -> CascadeResult + 'a>;

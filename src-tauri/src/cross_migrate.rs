@@ -29,19 +29,18 @@ use rusqlite::types::Value as Sql;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
-use crate::agent_sessions;
-use crate::application::platform_catalog;
+use crate::application::{platform_catalog, session_gateway};
 use crate::auth;
 use crate::db::{self, col_or_null, column_exists, table_exists};
 use crate::dedup;
 use crate::fsutil;
 use crate::paths::Variant;
 use crate::platforms::agents::core::AgentEnv;
+use crate::platforms::agents::codex;
 use crate::platforms::registry as platform_registry;
 use crate::sessions;
 use crate::settings;
 use crate::spaces;
-use crate::tool_sessions;
 use crate::tool_spaces;
 
 /// 该平台是否支持作为迁移接收方。
@@ -268,7 +267,7 @@ fn iso(ms: i64) -> String {
         .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_string())
 }
 
-/// 与 `agent_sessions::project_slug` 同口径：非 ASCII 字母数字一律替换为 `-`。
+/// 与 Claude Code 切片 `project_slug` 同口径：非 ASCII 字母数字一律替换为 `-`。
 fn dir_slug(dir: &str) -> String {
     dir.trim()
         .chars()
@@ -595,14 +594,13 @@ fn list_metas_with(
         let metas = workbuddy_metas(&db_path, &v.data_root().join("projects"), &uid)?;
         return Ok((metas, Some(v.as_str().to_string())));
     }
-    if agent_sessions::is_agent_tool(source) {
-        let payload = agent_sessions::list_scoped_with_env(env, Some(source));
+    if platform_registry::is_agent_tool_platform(source) {
+        let payload = session_gateway::list_source_with_env(env, source)?;
         let mut metas = parse_agent_metas(&payload);
         apply_space_names(&mut metas, spaces_path, source);
         return Ok((metas, None));
     }
-    let source_key = platform_registry::session_source_of(source);
-    let payload = tool_sessions::list(&source_key)?;
+    let payload = session_gateway::list_source_with_env(env, source)?;
     let mut metas = parse_tool_metas(&payload);
     apply_space_names(&mut metas, spaces_path, source);
     Ok((metas, None))
@@ -678,20 +676,10 @@ fn read_messages_with(
         let all = crate::transcript::parse_transcript(std::io::BufReader::with_capacity(256 * 1024, file));
         return Ok(all.iter().filter_map(msg_from_value).collect());
     }
-    let is_agent = agent_sessions::is_agent_tool(source);
-    let tool_source = if is_agent {
-        String::new()
-    } else {
-        platform_registry::session_source_of(source)
-    };
     let mut before: Option<usize> = None;
     let mut out: Vec<Message> = Vec::new();
     for _ in 0..1000 {
-        let page = if is_agent {
-            agent_sessions::transcript_with_env(env, source, id, before, Some(200))?
-        } else {
-            tool_sessions::transcript(&tool_source, id, before, Some(200))?
-        };
+        let page = session_gateway::transcript_with_env(env, source, id, before, Some(200))?;
         if page["found"].as_bool() == Some(false) && out.is_empty() {
             return Err("没有找到可迁移的会话正文".to_string());
         }
@@ -1716,13 +1704,7 @@ fn trash_source(
         let r = sessions::delete(v.as_str(), ids.to_vec(), false)?;
         return Ok(counts(&r));
     }
-    if agent_sessions::is_agent_tool(source) {
-        let keys: Vec<String> = ids.iter().map(|sid| format!("{source}|{sid}")).collect();
-        let r = agent_sessions::delete_with_env(env, &keys, false)?;
-        return Ok(counts(&r));
-    }
-    let source_key = platform_registry::session_source_of(source);
-    let r = tool_sessions::delete(&source_key, ids, false)?;
+    let r = session_gateway::delete_with_env(env, source, ids, false)?;
     Ok(counts(&r))
 }
 
@@ -1908,7 +1890,9 @@ fn run_core(
                     groups_touched.insert(key.clone());
                 }
                 let title = title_for(&full, &stamped_messages(&full));
-                if agent_sessions::is_agent_tool(&target) && (!w.title_native || full.pinned) {
+                if platform_registry::is_agent_tool_platform(&target)
+                    && (!w.title_native || full.pinned)
+                {
                     let mut patch = serde_json::Map::new();
                     if !w.title_native {
                         patch.insert("title".to_string(), json!(title));
@@ -1920,7 +1904,7 @@ fn run_core(
                         }
                     }
                     if !patch.is_empty() {
-                        if let Err(e) = agent_sessions::update_with_env(
+                        if let Err(e) = session_gateway::update_with_env(
                             env,
                             &target,
                             &w.sid,
@@ -1936,7 +1920,7 @@ fn run_core(
                                 }
                             }
                             if target == "codex" {
-                                let _ = agent_sessions::remove_codex_title_index(
+                                let _ = codex::index::remove_title_index(
                                     &env.codex.join("session_index.jsonl"),
                                     &w.sid,
                                 );
@@ -2167,7 +2151,7 @@ mod tests {
                 }
             }
             if !patch.is_empty() {
-                agent_sessions::update_with_env(env, target, sid, &Value::Object(patch)).unwrap();
+                crate::agent_sessions::update_with_env(env, target, sid, &Value::Object(patch)).unwrap();
             }
         }
     }
@@ -2213,7 +2197,7 @@ mod tests {
                 "{target} 写入路径不存在"
             );
 
-            let listed = agent_sessions::list_scoped_with_env(&env, Some(target));
+            let listed = crate::agent_sessions::list_scoped_with_env(&env, Some(target));
             let items = listed["sessions"].as_array().cloned().unwrap_or_default();
             let item = items
                 .iter()
@@ -2318,7 +2302,7 @@ mod tests {
                 assert_eq!(last["data"]["source"]["kind"], "user");
             }
 
-            let tr = agent_sessions::transcript_with_env(&env, target, &sid, None, Some(50)).unwrap();
+            let tr = crate::agent_sessions::transcript_with_env(&env, target, &sid, None, Some(50)).unwrap();
             assert_eq!(tr["totalMessages"], 4, "{target} 消息数：{tr}");
             let texts: Vec<String> = tr["messages"]
                 .as_array()
@@ -2599,7 +2583,7 @@ mod tests {
         assert!(Path::new(&backup_dir).join("tool-spaces.json").is_file());
 
         // 目标平台能列出且字段一致
-        let codex_list = agent_sessions::list_scoped_with_env(&env, Some("codex"));
+        let codex_list = crate::agent_sessions::list_scoped_with_env(&env, Some("codex"));
         let codex_items = codex_list["sessions"].as_array().cloned().unwrap_or_default();
         assert_eq!(codex_items.len(), 1, "{codex_list}");
         assert_eq!(codex_items[0]["title"], "源会话标题");
@@ -2609,7 +2593,7 @@ mod tests {
         assert_eq!(codex_items[0]["createdAt"], SAMPLE_BASE);
         assert_eq!(codex_items[0]["lastActiveAt"], SAMPLE_BASE + 1000);
         let target_sid = codex_items[0]["sid"].as_str().unwrap().to_string();
-        let tr = agent_sessions::transcript_with_env(&env, "codex", &target_sid, None, None).unwrap();
+        let tr = crate::agent_sessions::transcript_with_env(&env, "codex", &target_sid, None, None).unwrap();
         assert_eq!(tr["totalMessages"], 2, "{tr}");
 
         // 目标平台空间名沿用来源空间名
@@ -2619,7 +2603,7 @@ mod tests {
         );
 
         // 迁移语义：来源会话已移入回收站，活跃列表不再保留副本（回收站里仍可恢复）
-        let claude_list = agent_sessions::list_scoped_with_env(&env, Some("claude-code"));
+        let claude_list = crate::agent_sessions::list_scoped_with_env(&env, Some("claude-code"));
         let claude_items = claude_list["sessions"].as_array().unwrap();
         assert_eq!(
             claude_items.iter().filter(|s| s["deletedAt"].is_null()).count(),
@@ -2629,12 +2613,12 @@ mod tests {
         assert_eq!(claude_items.len(), 1, "回收站里应保留可恢复副本：{claude_list}");
 
         // 恢复来源后再次迁移：已有迁移记录且目标文件仍在 → 跳过，不新增目标会话
-        agent_sessions::restore_with_env(&env, &["claude-code|src-1".to_string()]).unwrap();
+        crate::agent_sessions::restore_with_env(&env, &["claude-code|src-1".to_string()]).unwrap();
         let again = run_core(input.clone(), &env, &links, &spaces, &backups, true).unwrap();
         assert_eq!(again["migrated"], 0, "{again}");
         assert_eq!(again["skipped"], 1, "{again}");
         assert_eq!(again["sourceTrashed"], 0, "{again}");
-        let codex_again = agent_sessions::list_scoped_with_env(&env, Some("codex"));
+        let codex_again = crate::agent_sessions::list_scoped_with_env(&env, Some("codex"));
         assert_eq!(codex_again["sessions"].as_array().unwrap().len(), 1);
 
         // 关闭备份：不创建备份目录、返回 backup = null
@@ -2656,9 +2640,9 @@ mod tests {
         assert_eq!(no_backup["migrated"], 1, "{no_backup}");
         assert_eq!(no_backup["sourceTrashed"], 1, "{no_backup}");
         // 标题进覆盖层，列表显示原题名
-        let gemini = agent_sessions::list_scoped_with_env(&env, Some("gemini-cli"));
+        let gemini = crate::agent_sessions::list_scoped_with_env(&env, Some("gemini-cli"));
         assert_eq!(gemini["sessions"][0]["title"], "源会话标题");
-        let claude_after = agent_sessions::list_scoped_with_env(&env, Some("claude-code"));
+        let claude_after = crate::agent_sessions::list_scoped_with_env(&env, Some("claude-code"));
         let claude_items = claude_after["sessions"].as_array().unwrap();
         assert_eq!(
             claude_items.iter().filter(|s| s["deletedAt"].is_null()).count(),

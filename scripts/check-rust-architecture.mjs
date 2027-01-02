@@ -8,17 +8,15 @@ const NEW_FILE_LIMIT = 800;
 
 // 既有超大文件实行只减不增；拆出职责后同步下调预算，禁止回调。
 const legacyBudgets = new Map([
-  ["agent_sessions.rs", 4230],
+  ["agent_sessions.rs", 1322],
   ["codebuddy_ide.rs", 825],
-  ["commands.rs", 1030],
-  ["cross_migrate.rs", 2055],
+  ["cross_migrate.rs", 2039],
   ["oauth2.rs", 1132],
   ["platform_models.rs", 1611],
   ["sessions.rs", 819],
   ["spaces.rs", 2147],
   ["tool_accounts.rs", 1252],
-  ["tool_sessions.rs", 5586],
-  ["tool_spaces.rs", 1309],
+  ["tool_spaces.rs", 1245],
   ["workbuddy_models.rs", 1164],
 ]);
 
@@ -82,8 +80,18 @@ const architectureRules = [
   },
   {
     file: "cross_migrate.rs",
-    forbidden: ["crate::providers"],
-    reason: "迁移用例不得反向依赖平台元数据门面",
+    forbidden: ["crate::providers", "crate::agent_sessions", "crate::tool_sessions"],
+    reason: "迁移用例必须经会话网关或端口访问引擎",
+  },
+  {
+    file: "tool_spaces.rs",
+    forbidden: ["crate::agent_sessions", "crate::tool_sessions"],
+    reason: "空间级联必须经会话网关访问引擎",
+  },
+  {
+    file: "session_dedup.rs",
+    forbidden: ["crate::agent_sessions", "crate::tool_sessions"],
+    reason: "去重用例必须经会话网关访问引擎",
   },
   {
     file: "domain/mod.rs",

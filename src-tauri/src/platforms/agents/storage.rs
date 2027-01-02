@@ -64,6 +64,24 @@ pub(crate) fn sqlite_set_column(
     Ok(n > 0)
 }
 
+/// 对 `specs` 里每条 `(SQL, table)` 执行按 sid 删除；表不存在则跳过。
+pub(crate) fn delete_rows_where_session(
+    path: &Path,
+    sid: &str,
+    specs: &[(&str, &str)],
+) -> Result<(), String> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let conn = Connection::open(path).map_err(|e| format!("打开数据库失败：{e}"))?;
+    for (sql, table) in specs {
+        if sqlite_has_table(&conn, table) {
+            let _ = conn.execute(sql, [sid]);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn read_json_file(path: &Path) -> Option<Value> {
     fs::read(path)
         .ok()

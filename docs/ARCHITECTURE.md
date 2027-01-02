@@ -23,15 +23,27 @@ infrastructure（文件、SQLite、Zstd 等通用能力）
 - `infrastructure/` 放跨平台复用的文件操作等基础能力。
 - `providers.rs` 只保留兼容门面；静态平台元数据位于 `platforms/registry.rs`。
 
-## 已迁移的试点
+## 已迁移的平台切片
 
 | 平台 | 位置 | 覆盖能力 |
 |---|---|---|
 | Claude Code / Qoder CLI 共用格式 | `platforms/agents/claude_code.rs` | JSONL 发现、正文、标题、工作目录与分桶搬移 |
 | Codex | `platforms/agents/codex/` | rollout 明文/Zstd、附属索引、正文、标题、工作目录 |
 | ZCode | `platforms/agents/zcode.rs` | SQLite 发现、正文、标题、工作目录、原生行删除 |
+| Gemini CLI / GitHub Copilot CLI | `platforms/agents/gemini.rs`、`copilot.rs` | 扫描、正文、标题、工作目录 |
+| Pi / Oh My Pi | `platforms/agents/pi.rs` | JSONL 会话树、正文、标题、工作目录 |
+| OpenCode | `platforms/agents/opencode/` | JSON、SQLite v1/v2、标题、工作目录、原生删除 |
+| OpenClaw / Hermes | `platforms/agents/openclaw.rs`、`hermes.rs` | SQLite/旧 JSONL、正文、标题、工作目录、原生删除 |
+| MiniMax Code / Kimi Code | `platforms/agents/mcode.rs`、`kimi.rs` | 扫描、正文、标题、工作目录、原生删除 |
+| DeepSeek Harness / Antigravity / Grok Build | `platforms/agents/dsh.rs`、`agy.rs`、`grok.rs` | 版本/压缩/会话树、正文、标题、工作目录 |
 
-`agent_sessions.rs` 保留统一生命周期与兼容入口，上述平台调用均委托到对应切片。Codex 索引清理与恢复仍由旧引擎负责备份编排，索引本身的读写已位于 `codex/index.rs`。
+`agent_sessions.rs` 已缩成统一生命周期与兼容门面，16 个来源的扫描、正文、标题、工作目录和原生删除均委托到对应切片。Codex 索引清理与恢复仍由旧引擎负责备份编排，索引本身的读写已位于 `codex/index.rs`。
+
+CodeBuddy 平台切片位于 `platforms/codebuddy/`：路径、旧历史读取、5.1 JSONL 转换、索引、工作区、迁移、扩展会话 CRUD 与 CLI 会话编排均已拆出；扩展和 CLI 的列表/正文/更新/回收站/工作目录迁移入口均已由 `tool_sessions` 委托新模块。旧宿主重复实现和重复测试已清理，`tool_sessions.rs` 缩至约 624 行，只保留适配表、环境注入和公共入口。
+
+空间级联、去重与跨平台迁移的生产路径通过 `application/session_gateway.rs` 访问会话引擎；这些用例不再直接判断 Agent / 工具引擎。
+
+命令层已拆为 `commands/` 下的领域模块，旧命令名由根模块重导出保持兼容；所有返回错误的命令统一返回可序列化为字符串的结构化 `AppError`，前端 wire 契约保持原有字符串格式。
 
 `transcript.rs` 承载平台无关的正文解析、清洗、提问索引与分页；WorkBuddy 的 `sessions.rs` 不再拥有这些公共实现。
 
@@ -50,4 +62,4 @@ npm run arch:check
 - 注册表门面不得反向依赖应用查询、探测或具体会话实现。
 - 领域层和端口层不得依赖平台实现或命令层。
 
-当前尚未拆完的大文件仍在预算表内。批次 4 起继续迁出其余 Agent 平台、拆分 CodeBuddy 扩展/CLI 及 5.1 迁移，再收口空间、去重和跨平台迁移编排。
+当前仍有 `spaces.rs` 的 WorkBuddy 业务、部分账号/模型模块处于只减不增预算内。后续继续拆分这些业务大文件，并细化 `AppError` 变体映射。

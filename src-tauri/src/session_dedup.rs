@@ -400,47 +400,45 @@ fn run_plan(
 // ---------------------------------------------------------------------------
 
 pub fn tool_preview(source: &str, uid: Option<&str>) -> Result<Value, String> {
-    let list = crate::tool_sessions::list(source)?;
+    let list = crate::application::session_gateway::tool_list(source)?;
     let members = tool_members(&list, uid);
     let src = source.to_string();
     let plan = build_plan(members, |id, before| {
-        crate::tool_sessions::transcript(&src, id, before, None)
+        crate::application::session_gateway::tool_transcript(&src, id, before)
     });
     Ok(payload(&plan))
 }
 
 pub fn tool_run(source: &str, uid: Option<&str>) -> Result<Value, String> {
-    let list = crate::tool_sessions::list(source)?;
+    let list = crate::application::session_gateway::tool_list(source)?;
     let members = tool_members(&list, uid);
     let src = source.to_string();
     let plan = build_plan(members, |id, before| {
-        crate::tool_sessions::transcript(&src, id, before, None)
+        crate::application::session_gateway::tool_transcript(&src, id, before)
     });
-    run_plan(&plan, |ids| crate::tool_sessions::delete(&src, ids, false))
+    run_plan(&plan, |ids| crate::application::session_gateway::tool_delete(&src, ids))
 }
 
 pub fn agent_preview(tool: Option<&str>) -> Result<Value, String> {
-    let list = crate::agent_sessions::list_for(tool)?;
+    let list = crate::application::session_gateway::agent_list(tool)?;
     let members = agent_members(&list);
     let plan = build_plan(members, |id, before| {
         // agent 会话 id 为 `tool|sid`，自带的 tool 前缀比外部筛选更准确
         // （`agent_preview(None)` 跨工具预览时也能正确路由到各自解析器）。
-        let (tool_name, sid) = id.split_once('|').unwrap_or(("", id));
-        crate::agent_sessions::transcript(tool_name, sid, before, None)
+        crate::application::session_gateway::agent_transcript(id, before)
     });
     Ok(payload(&plan))
 }
 
 pub fn agent_run(tool: Option<&str>) -> Result<Value, String> {
-    let list = crate::agent_sessions::list_for(tool)?;
+    let list = crate::application::session_gateway::agent_list(tool)?;
     let members = agent_members(&list);
     let plan = build_plan(members, |id, before| {
         // agent 会话 id 为 `tool|sid`，自带的 tool 前缀比外部筛选更准确
         // （`agent_preview(None)` 跨工具预览时也能正确路由到各自解析器）。
-        let (tool_name, sid) = id.split_once('|').unwrap_or(("", id));
-        crate::agent_sessions::transcript(tool_name, sid, before, None)
+        crate::application::session_gateway::agent_transcript(id, before)
     });
-    run_plan(&plan, |ids| crate::agent_sessions::delete(ids, false))
+    run_plan(&plan, crate::application::session_gateway::agent_delete)
 }
 
 #[cfg(test)]
