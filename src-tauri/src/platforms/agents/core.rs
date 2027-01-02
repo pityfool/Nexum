@@ -7,9 +7,9 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use crate::fsutil::durable_write_str;
-use crate::paths::home_dir;
-use crate::transcript::{clean_user_text, content_text};
+use crate::infrastructure::fs::durable_write_str;
+use crate::platforms::workbuddy::paths::home_dir;
+use crate::domain::transcript::{clean_user_text, content_text};
 
 pub(crate) use super::storage::*;
 

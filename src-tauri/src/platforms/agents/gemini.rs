@@ -10,8 +10,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::core::*;
-use crate::fsutil::durable_write_str;
-use crate::transcript::clean_user_text;
+use crate::infrastructure::fs::durable_write_str;
+use crate::domain::transcript::clean_user_text;
 
 /// 把 Gemini 会话文件还原成 `{sessionId, startTime, lastUpdated, messages: [...]}`：
 /// 旧版 `.json` 本身就是该对象；新版 `.jsonl` 按 Gemini CLI 的回放语义还原

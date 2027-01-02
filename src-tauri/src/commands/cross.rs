@@ -3,7 +3,7 @@ use super::*;
 /// 跨平台迁移可用平台清单：来源（全部支持会话的平台）与能否作为接收方。
 #[tauri::command]
 pub async fn cross_migrate_targets() -> Result<Value, AppError> {
-    run_blocking_app(|| Ok(crate::cross_migrate::targets_payload())).await
+    run_blocking_app(|| Ok(crate::application::migration::cross_migrate::targets_payload())).await
 }
 
 /// 列出某来源平台可迁移的会话（带上目标平台的「已迁移」标记）。
@@ -14,7 +14,7 @@ pub async fn cross_migrate_sessions(
     target: Option<String>,
 ) -> Result<Value, AppError> {
     run_blocking_app(move || {
-        crate::cross_migrate::sessions_payload(&source, variant.as_deref(), target.as_deref())
+        crate::application::migration::cross_migrate::sessions_payload(&source, variant.as_deref(), target.as_deref())
     })
     .await
 }
@@ -30,7 +30,7 @@ pub async fn cross_migrate_run(
     with_groups: bool,
 ) -> Result<Value, AppError> {
     run_blocking_app(move || {
-        crate::cross_migrate::run(crate::cross_migrate::RunInput {
+        crate::application::migration::cross_migrate::run(crate::application::migration::cross_migrate::RunInput {
             source,
             target,
             ids,

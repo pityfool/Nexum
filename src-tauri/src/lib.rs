@@ -1,47 +1,13 @@
-mod accounts;
-mod agent_sessions;
-mod app_detect;
 mod application;
-mod auth;
-mod auth_file;
-mod codebuddy_cli;
-mod codebuddy_ide;
 mod commands;
-mod credential_expiry;
-mod credential_probe;
-mod cross_migrate;
-mod db;
-mod dedup;
-mod fsutil;
 mod infrastructure;
-mod links;
-mod md5;
-mod migrate;
-mod net;
-mod oauth;
-mod oauth2;
-mod opener;
-mod paths;
 pub mod domain;
 mod platforms;
 pub mod ports;
-mod process;
-pub mod providers;
-mod safe_storage;
-mod session_dedup;
-mod sessions;
-mod settings;
-mod spaces;
-mod switch;
-mod tool_accounts;
-mod tool_process;
-mod tool_sessions;
-mod tool_spaces;
-mod transcript;
-mod updates;
-mod vscode_ext;
-mod workbuddy_models;
-mod platform_models;
+
+// 批次 8 兼容别名：旧模块引用在迁移期间继续解析到新基础设施路径。
+use infrastructure::fs as fsutil;
+use infrastructure::net;
 
 pub fn run() {
     tauri::Builder::default()

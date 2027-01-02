@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 
 use super::super::core::*;
-use crate::fsutil::durable_write_str;
+use crate::infrastructure::fs::durable_write_str;
 
 pub(crate) fn load_titles(index_path: &Path) -> HashMap<String, String> {
     let mut titles = HashMap::new();

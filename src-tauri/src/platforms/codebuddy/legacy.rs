@@ -7,7 +7,7 @@ use base64::{engine::general_purpose, Engine as _};
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Value};
 
-use crate::transcript::{clean_user_text, strip_blocks};
+use crate::domain::transcript::{clean_user_text, strip_blocks};
 
 use super::paths::{ext_conv_dir, ext_db_path, ext_ws_dir, ExtKey};
 

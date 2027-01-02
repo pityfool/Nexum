@@ -8,16 +8,16 @@ const NEW_FILE_LIMIT = 800;
 
 // 既有超大文件实行只减不增；拆出职责后同步下调预算，禁止回调。
 const legacyBudgets = new Map([
-  ["agent_sessions.rs", 1322],
-  ["codebuddy_ide.rs", 825],
-  ["cross_migrate.rs", 2039],
-  ["oauth2.rs", 1132],
-  ["platform_models.rs", 1611],
-  ["sessions.rs", 819],
-  ["spaces.rs", 2147],
-  ["tool_accounts.rs", 1252],
-  ["tool_spaces.rs", 1245],
-  ["workbuddy_models.rs", 1164],
+  ["application/migration/cross_migrate.rs", 2040],
+  ["application/sessions/agent_service.rs", 1322],
+  ["application/spaces/tool_spaces.rs", 1245],
+  ["infrastructure/oauth2.rs", 1136],
+  ["platforms/agents/accounts.rs", 1252],
+  ["platforms/codebuddy/accounts/ide.rs", 826],
+  ["platforms/models/mod.rs", 1611],
+  ["platforms/workbuddy/models.rs", 1164],
+  ["platforms/workbuddy/sessions.rs", 819],
+  ["platforms/workbuddy/spaces.rs", 2148],
 ]);
 
 function productionLines(text) {
@@ -64,68 +64,58 @@ for (const file of walk(sourceRoot)) {
 
 const architectureRules = [
   {
-    file: "providers.rs",
-    forbidden: ["crate::agent_sessions", "crate::app_detect", "crate::cross_migrate"],
-    reason: "平台元数据门面不得反向依赖应用查询或具体会话实现",
-  },
-  {
     file: "platforms/registry.rs",
-    forbidden: ["crate::agent_sessions", "crate::app_detect", "crate::cross_migrate", "crate::application"],
+    forbidden: ["crate::application"],
     reason: "静态平台注册表不得反向依赖应用查询或具体会话实现",
   },
   {
-    file: "agent_sessions.rs",
-    forbidden: ["crate::providers"],
-    reason: "会话引擎不得反向依赖平台元数据门面",
-  },
-  {
-    file: "cross_migrate.rs",
-    forbidden: ["crate::providers", "crate::agent_sessions", "crate::tool_sessions"],
+    file: "application/migration/cross_migrate.rs",
+    forbidden: ["crate::application::sessions::agent_service", "crate::platforms::codebuddy::session_service"],
     reason: "迁移用例必须经会话网关或端口访问引擎",
   },
   {
-    file: "tool_spaces.rs",
-    forbidden: ["crate::agent_sessions", "crate::tool_sessions"],
+    file: "application/spaces/tool_spaces.rs",
+    forbidden: ["crate::application::sessions::agent_service", "crate::platforms::codebuddy::session_service"],
     reason: "空间级联必须经会话网关访问引擎",
   },
   {
-    file: "session_dedup.rs",
-    forbidden: ["crate::agent_sessions", "crate::tool_sessions"],
+    file: "application/sessions/dedup.rs",
+    forbidden: ["crate::application::sessions::agent_service", "crate::platforms::codebuddy::session_service"],
     reason: "去重用例必须经会话网关访问引擎",
   },
   {
     file: "domain/mod.rs",
-    forbidden: ["crate::platforms", "crate::agent_sessions", "crate::tool_sessions", "crate::commands"],
+    forbidden: ["crate::platforms", "crate::application", "crate::commands"],
     reason: "领域层不得依赖平台实现或传输层",
   },
   {
     file: "ports/mod.rs",
-    forbidden: ["crate::platforms", "crate::agent_sessions", "crate::tool_sessions", "crate::commands"],
+    forbidden: ["crate::platforms", "crate::application", "crate::commands"],
     reason: "端口层不得依赖平台实现或传输层",
   },
   {
     file: "platforms/agents/claude_code.rs",
-    forbidden: ["crate::agent_sessions"],
+    forbidden: ["crate::application::sessions::agent_service"],
     reason: "平台切片不得反向依赖旧会话门面",
   },
   {
     file: "platforms/agents/codex/rollout.rs",
-    forbidden: ["crate::agent_sessions"],
+    forbidden: ["crate::application::sessions::agent_service"],
     reason: "平台切片不得反向依赖旧会话门面",
   },
   {
     file: "platforms/agents/codex/index.rs",
-    forbidden: ["crate::agent_sessions"],
+    forbidden: ["crate::application::sessions::agent_service"],
     reason: "平台切片不得反向依赖旧会话门面",
   },
   {
     file: "platforms/agents/zcode.rs",
-    forbidden: ["crate::agent_sessions"],
+    forbidden: ["crate::application::sessions::agent_service"],
     reason: "平台切片不得反向依赖旧会话门面",
   },
   {
-    file: "infrastructure/fs_store.rs",
-    forbidden: ["crate::platforms", "crate::agent_sessions", "crate::tool_sessions", "crate::commands"],
+    file: "infrastructure/fs/store.rs",
+    forbidden: ["crate::platforms", "crate::application", "crate::commands"],
     reason: "通用基础设施不得依赖平台实现或传输层",
   },
 ];

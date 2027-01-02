@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::transcript::{
+use crate::domain::transcript::{
     clean_user_text, content_text, paginate_transcript, parse_transcript, question_index,
 };
 

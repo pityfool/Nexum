@@ -107,8 +107,8 @@ pub fn export_accounts(path: String) -> Result<usize, AppError> {
 
 #[tauri::command]
 pub fn detect_current() -> Value {
-    let cn = crate::auth::current_uid(paths::Variant::Cn);
-    let ai = crate::auth::current_uid(paths::Variant::Ai);
+    let cn = crate::platforms::workbuddy::accounts::auth::current_uid(paths::Variant::Cn);
+    let ai = crate::platforms::workbuddy::accounts::auth::current_uid(paths::Variant::Ai);
     serde_json::json!({ "cn": cn, "ai": ai })
 }
 
@@ -152,7 +152,7 @@ pub fn migrate_and_switch(
 /// 某账号在本机数据库里的本地会话 / 空间数量（切换前提示用）。
 #[tauri::command]
 pub fn account_data_stats(variant: String, uid: String) -> Value {
-    crate::db::account_data_counts(paths::Variant::from_str(&variant), &uid)
+    crate::infrastructure::sqlite::account_data_counts(paths::Variant::from_str(&variant), &uid)
 }
 
 /// 探测目录状态（是否存在 / 是否目录 / 是否为空目录），用于空间编辑移除目录前的提示。
@@ -184,8 +184,8 @@ pub fn space_folder_remove(
 pub fn system_status() -> Value {
     let cn_root = paths::Variant::Cn.data_root();
     let ai_root = paths::Variant::Ai.data_root();
-    let cn = crate::auth::current_uid(paths::Variant::Cn);
-    let ai = crate::auth::current_uid(paths::Variant::Ai);
+    let cn = crate::platforms::workbuddy::accounts::auth::current_uid(paths::Variant::Cn);
+    let ai = crate::platforms::workbuddy::accounts::auth::current_uid(paths::Variant::Ai);
     serde_json::json!({
         "cn": {
             "dataRoot": cn_root.to_string_lossy(),

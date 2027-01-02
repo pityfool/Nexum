@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use crate::infrastructure::fs_store::move_path;
+use crate::infrastructure::fs::move_path;
 
 use super::legacy::read_json;
 use super::paths::{ext_index_path, ext_segment, ExtKey};

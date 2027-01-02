@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::infrastructure::fs_store::{copy_path, move_path, remove_path};
+use crate::infrastructure::fs::{copy_path, move_path, remove_path};
 
 use super::cli_ops::{
     cli_file_history_dir, cli_rollback_path, cli_session_path, cli_side_dir, parse_cli_key,

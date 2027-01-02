@@ -3,57 +3,57 @@ use super::*;
 /// CodeBuddy IDE（国内版 / 国际版）安装、运行、登录状态。
 #[tauri::command]
 pub async fn codebuddy_ide_status() -> Result<Value, AppError> {
-    run_blocking_app(|| Ok(crate::codebuddy_ide::status())).await
+    run_blocking_app(|| Ok(crate::platforms::codebuddy::accounts::ide::status())).await
 }
 
 /// 读取本机 CodeBuddy IDE 当前登录并匹配账号库。
 #[tauri::command]
 pub async fn codebuddy_ide_detect() -> Result<Value, AppError> {
-    run_blocking_app(|| Ok(crate::codebuddy_ide::detect_current_accounts())).await
+    run_blocking_app(|| Ok(crate::platforms::codebuddy::accounts::ide::detect_current_accounts())).await
 }
 
 /// 切换 CodeBuddy IDE 账号（按账号档位选择国内版 / 国际版客户端）。
 #[tauri::command]
 pub async fn codebuddy_ide_switch(uid: String, restart: Option<bool>) -> Result<Value, AppError> {
     let restart = restart.unwrap_or(false);
-    run_blocking_app(move || crate::codebuddy_ide::switch_account(&uid, restart)).await
+    run_blocking_app(move || crate::platforms::codebuddy::accounts::ide::switch_account(&uid, restart)).await
 }
 
 /// CodeBuddy CLI 配置与当前账号状态（脱敏，不返回 token）。
 #[tauri::command]
 pub async fn codebuddy_cli_status() -> Result<Value, AppError> {
-    run_blocking_app(|| Ok(crate::codebuddy_cli::status())).await
+    run_blocking_app(|| Ok(crate::platforms::codebuddy::accounts::cli::status())).await
 }
 
 /// 读取本机 CodeBuddy CLI 当前认证并匹配账号库。
 #[tauri::command]
 pub async fn codebuddy_cli_detect() -> Result<Value, AppError> {
-    run_blocking_app(|| Ok(crate::codebuddy_cli::detect_current_account())).await
+    run_blocking_app(|| Ok(crate::platforms::codebuddy::accounts::cli::detect_current_account())).await
 }
 
 /// 切换 CodeBuddy CLI 默认账号（写 ~/.codebuddy/settings.json 与档位缓存）。
 #[tauri::command]
 pub async fn codebuddy_cli_switch(uid: String) -> Result<Value, AppError> {
-    run_blocking_app(move || crate::codebuddy_cli::switch_account(&uid)).await
+    run_blocking_app(move || crate::platforms::codebuddy::accounts::cli::switch_account(&uid)).await
 }
 
 /// VS Code CodeBuddy 插件安装、运行、登录状态。
 #[tauri::command]
 pub async fn vscode_ext_status() -> Result<Value, AppError> {
-    run_blocking_app(|| Ok(crate::vscode_ext::status())).await
+    run_blocking_app(|| Ok(crate::platforms::codebuddy::accounts::vscode_ext::status())).await
 }
 
 /// 读取本机 VS Code CodeBuddy 插件当前登录并匹配账号库。
 #[tauri::command]
 pub async fn vscode_ext_detect() -> Result<Value, AppError> {
-    run_blocking_app(crate::vscode_ext::detect_current_account).await
+    run_blocking_app(crate::platforms::codebuddy::accounts::vscode_ext::detect_current_account).await
 }
 
 /// 切换 VS Code CodeBuddy 插件账号（运行中需勾选关闭并重启）。
 #[tauri::command]
 pub async fn vscode_ext_switch(uid: String, restart: Option<bool>) -> Result<Value, AppError> {
     let restart = restart.unwrap_or(false);
-    run_blocking_app(move || crate::vscode_ext::switch_account(&uid, restart)).await
+    run_blocking_app(move || crate::platforms::codebuddy::accounts::vscode_ext::switch_account(&uid, restart)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -70,7 +70,7 @@ pub async fn tool_sessions_list(
     dirs: Option<Vec<String>>,
 ) -> Result<Value, AppError> {
     run_blocking_app(move || {
-        crate::tool_sessions::list_query(
+        crate::platforms::codebuddy::session_service::list_query(
             &source,
             query.as_deref(),
             limit.map(|n| n as usize),
@@ -89,13 +89,13 @@ pub async fn tool_session_transcript(
     before: Option<usize>,
     limit: Option<usize>,
 ) -> Result<Value, AppError> {
-    run_blocking_app(move || crate::tool_sessions::transcript(&source, &id, before, limit)).await
+    run_blocking_app(move || crate::platforms::codebuddy::session_service::transcript(&source, &id, before, limit)).await
 }
 
 /// 修改扩展会话（重命名 / 置顶）。
 #[tauri::command]
 pub async fn tool_session_update(source: String, id: String, patch: Value) -> Result<Value, AppError> {
-    run_blocking_app(move || crate::tool_sessions::update(&source, &id, &patch)).await
+    run_blocking_app(move || crate::platforms::codebuddy::session_service::update(&source, &id, &patch)).await
 }
 
 /// 删除扩展会话：软删进入回收站，或彻底删除（先备份数据库）。
@@ -106,13 +106,13 @@ pub async fn tool_sessions_delete(
     hard: Option<bool>,
 ) -> Result<Value, AppError> {
     let hard = hard.unwrap_or(false);
-    run_blocking_app(move || crate::tool_sessions::delete(&source, &ids, hard)).await
+    run_blocking_app(move || crate::platforms::codebuddy::session_service::delete(&source, &ids, hard)).await
 }
 
 /// 从回收站恢复扩展会话。
 #[tauri::command]
 pub async fn tool_sessions_restore(source: String, ids: Vec<String>) -> Result<Value, AppError> {
-    run_blocking_app(move || crate::tool_sessions::restore(&source, &ids)).await
+    run_blocking_app(move || crate::platforms::codebuddy::session_service::restore(&source, &ids)).await
 }
 
 /// 把旧版扩展历史会话批量迁移到插件 5.1（catalog）存储：
@@ -120,7 +120,7 @@ pub async fn tool_sessions_restore(source: String, ids: Vec<String>) -> Result<V
 /// 迁完备份并彻底删除旧 `history` 副本。
 #[tauri::command]
 pub async fn tool_sessions_migrate_to_v51(source: String) -> Result<Value, AppError> {
-    run_blocking_app(move || crate::tool_sessions::migrate_to_v51(&source)).await
+    run_blocking_app(move || crate::platforms::codebuddy::session_service::migrate_to_v51(&source)).await
 }
 
 /// 工具平台会话去重预览（只读扫描正文指纹，不改写平台数据）。
@@ -129,13 +129,13 @@ pub async fn tool_sessions_dedup_preview(
     source: String,
     uid: Option<String>,
 ) -> Result<Value, AppError> {
-    run_blocking_app(move || crate::session_dedup::tool_preview(&source, uid.as_deref())).await
+    run_blocking_app(move || crate::application::sessions::dedup::tool_preview(&source, uid.as_deref())).await
 }
 
 /// 工具平台会话去重执行：每组保留最新活跃一份，其余移入回收站（各平台软删前各自备份）。
 #[tauri::command]
 pub async fn tool_sessions_dedup_run(source: String, uid: Option<String>) -> Result<Value, AppError> {
-    run_blocking_app(move || crate::session_dedup::tool_run(&source, uid.as_deref())).await
+    run_blocking_app(move || crate::application::sessions::dedup::tool_run(&source, uid.as_deref())).await
 }
 
 /// 迁移会话的工作目录（真写平台原始数据：搬正文目录、改索引、改写数据库工作区列）。
@@ -145,13 +145,13 @@ pub async fn tool_session_migrate_workspace(
     id: String,
     workspace: String,
 ) -> Result<Value, AppError> {
-    run_blocking_app(move || crate::tool_sessions::migrate_workspace(&source, &id, &workspace)).await
+    run_blocking_app(move || crate::platforms::codebuddy::session_service::migrate_workspace(&source, &id, &workspace)).await
 }
 
 /// 迁移前探测目标工作目录是否合法（存在、是目录、绝对路径）。
 #[tauri::command]
 pub fn tool_session_probe_workspace(path: String) -> Value {
-    crate::tool_sessions::probe_workspace(&path)
+    crate::platforms::codebuddy::session_service::probe_workspace(&path)
 }
 
 // ---------------------------------------------------------------------------

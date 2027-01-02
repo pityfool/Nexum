@@ -7,6 +7,7 @@ pub(crate) mod codex;
 pub(crate) mod copilot;
 pub(crate) mod core;
 pub(crate) mod agy;
+pub(crate) mod accounts;
 pub(crate) mod dsh;
 pub(crate) mod gemini;
 pub(crate) mod grok;

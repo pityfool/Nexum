@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::path::Path;
 
 use super::core::*;
-use crate::fsutil::durable_write_str;
+use crate::infrastructure::fs::durable_write_str;
 
 /// 扫描活跃与归档会话目录下的全部 `summary.json`。
 pub(crate) fn scan(env: &AgentEnv, out: &mut Vec<Scanned>) {

@@ -29,25 +29,25 @@ fn changed_and_failed(payload: &Value) -> (usize, Vec<String>) {
 
 pub(crate) fn list_platform(platform: &str) -> Result<Value, String> {
     if is_agent_platform(platform) {
-        crate::agent_sessions::list_for(Some(platform))
+        crate::application::sessions::agent_service::list_for(Some(platform))
     } else {
-        crate::tool_sessions::list(&source_of(platform))
+        crate::platforms::codebuddy::session_service::list(&source_of(platform))
     }
 }
 
 pub(crate) fn delete(platform: &str, ids: &[String], hard: bool) -> Result<Value, String> {
     if is_agent_platform(platform) {
-        crate::agent_sessions::delete(ids, hard)
+        crate::application::sessions::agent_service::delete(ids, hard)
     } else {
-        crate::tool_sessions::delete(&source_of(platform), ids, hard)
+        crate::platforms::codebuddy::session_service::delete(&source_of(platform), ids, hard)
     }
 }
 
 pub(crate) fn restore(platform: &str, ids: &[String]) -> Result<Value, String> {
     if is_agent_platform(platform) {
-        crate::agent_sessions::restore(ids)
+        crate::application::sessions::agent_service::restore(ids)
     } else {
-        crate::tool_sessions::restore(&source_of(platform), ids)
+        crate::platforms::codebuddy::session_service::restore(&source_of(platform), ids)
     }
 }
 
@@ -107,14 +107,14 @@ pub(crate) fn migrate_workspace(
     workspace: &str,
 ) -> Result<Value, String> {
     if is_agent_platform(platform) {
-        crate::agent_sessions::set_workspace(platform, session_id, workspace)
+        crate::application::sessions::agent_service::set_workspace(platform, session_id, workspace)
     } else {
-        crate::tool_sessions::migrate_workspace(&source_of(platform), session_id, workspace)
+        crate::platforms::codebuddy::session_service::migrate_workspace(&source_of(platform), session_id, workspace)
     }
 }
 
 pub(crate) fn agent_list(tool: Option<&str>) -> Result<Value, String> {
-    crate::agent_sessions::list_for(tool)
+    crate::application::sessions::agent_service::list_for(tool)
 }
 
 pub(crate) fn agent_transcript(
@@ -122,15 +122,15 @@ pub(crate) fn agent_transcript(
     before: Option<usize>,
 ) -> Result<Value, String> {
     let (tool, sid) = session_id.split_once('|').unwrap_or(("", session_id));
-    crate::agent_sessions::transcript(tool, sid, before, None)
+    crate::application::sessions::agent_service::transcript(tool, sid, before, None)
 }
 
 pub(crate) fn agent_delete(ids: &[String]) -> Result<Value, String> {
-    crate::agent_sessions::delete(ids, false)
+    crate::application::sessions::agent_service::delete(ids, false)
 }
 
 pub(crate) fn tool_list(source: &str) -> Result<Value, String> {
-    crate::tool_sessions::list(source)
+    crate::platforms::codebuddy::session_service::list(source)
 }
 
 pub(crate) fn tool_transcript(
@@ -138,18 +138,18 @@ pub(crate) fn tool_transcript(
     session_id: &str,
     before: Option<usize>,
 ) -> Result<Value, String> {
-    crate::tool_sessions::transcript(source, session_id, before, None)
+    crate::platforms::codebuddy::session_service::transcript(source, session_id, before, None)
 }
 
 pub(crate) fn tool_delete(source: &str, ids: &[String]) -> Result<Value, String> {
-    crate::tool_sessions::delete(source, ids, false)
+    crate::platforms::codebuddy::session_service::delete(source, ids, false)
 }
 
 pub(crate) fn list_source_with_env(env: &AgentEnv, source: &str) -> Result<Value, String> {
     if is_agent_platform(source) {
-        Ok(crate::agent_sessions::list_scoped_with_env(env, Some(source)))
+        Ok(crate::application::sessions::agent_service::list_scoped_with_env(env, Some(source)))
     } else {
-        crate::tool_sessions::list(&source_of(source))
+        crate::platforms::codebuddy::session_service::list(&source_of(source))
     }
 }
 
@@ -161,9 +161,9 @@ pub(crate) fn transcript_with_env(
     limit: Option<usize>,
 ) -> Result<Value, String> {
     if is_agent_platform(source) {
-        crate::agent_sessions::transcript_with_env(env, source, session_id, before, limit)
+        crate::application::sessions::agent_service::transcript_with_env(env, source, session_id, before, limit)
     } else {
-        crate::tool_sessions::transcript(&source_of(source), session_id, before, limit)
+        crate::platforms::codebuddy::session_service::transcript(&source_of(source), session_id, before, limit)
     }
 }
 
@@ -185,9 +185,9 @@ pub(crate) fn delete_with_env(
                 }
             })
             .collect();
-        crate::agent_sessions::delete_with_env(env, &keys, hard)
+        crate::application::sessions::agent_service::delete_with_env(env, &keys, hard)
     } else {
-        crate::tool_sessions::delete(&source_of(source), ids, hard)
+        crate::platforms::codebuddy::session_service::delete(&source_of(source), ids, hard)
     }
 }
 
@@ -198,8 +198,8 @@ pub(crate) fn update_with_env(
     patch: &Value,
 ) -> Result<Value, String> {
     if is_agent_platform(source) {
-        crate::agent_sessions::update_with_env(env, source, session_id, patch)
+        crate::application::sessions::agent_service::update_with_env(env, source, session_id, patch)
     } else {
-        crate::tool_sessions::update(&source_of(source), session_id, patch)
+        crate::platforms::codebuddy::session_service::update(&source_of(source), session_id, patch)
     }
 }

@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
-use crate::infrastructure::fs_store::{copy_path, move_path, remove_path};
+use crate::infrastructure::fs::{copy_path, move_path, remove_path};
 
 use super::ext_ops::rewrite_cli_cwd;
 use super::paths::{cli_project_dir_name, safe_segment};

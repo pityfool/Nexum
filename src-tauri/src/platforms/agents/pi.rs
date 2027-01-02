@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::core::*;
-use crate::transcript::clean_user_text;
+use crate::domain::transcript::clean_user_text;
 
 struct PiHeaderInfo {
     id: String,

@@ -2,4 +2,6 @@
 
 pub(crate) mod agents;
 pub(crate) mod codebuddy;
+pub(crate) mod models;
 pub(crate) mod registry;
+pub(crate) mod workbuddy;

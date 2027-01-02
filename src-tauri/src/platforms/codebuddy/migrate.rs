@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Value};
 
-use crate::infrastructure::fs_store::copy_path;
+use crate::infrastructure::fs::copy_path;
 
 use super::index::remove_conv_entry_from_index;
 use super::jsonl::convert_ext_conv_to_jsonl;

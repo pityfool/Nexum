@@ -38,7 +38,7 @@ pub(crate) fn fs_path_norm(workspace: &str) -> String {
 
 /// 扩展历史目录的 `wsHash`：`md5(path.normalize(URI.file(ws).fsPath))`。
 pub(crate) fn ext_workspace_hash(workspace: &str) -> String {
-    crate::md5::md5_hex(fs_path_norm(workspace).as_bytes())
+    crate::infrastructure::hashing::md5::md5_hex(fs_path_norm(workspace).as_bytes())
 }
 
 /// CLI / 插件 5.1 项目目录名：cwd 去掉 `:`，`\` 与 `/` 换成 `-`。

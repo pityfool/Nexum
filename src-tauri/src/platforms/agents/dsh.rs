@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::core::*;
-use crate::transcript::clean_user_text;
+use crate::domain::transcript::clean_user_text;
 
 fn clean_user_title(raw: &str) -> Option<String> {
     let cleaned = clean_user_text(raw);

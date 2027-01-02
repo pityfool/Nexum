@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
-use crate::transcript::clean_user_text;
+use crate::domain::transcript::clean_user_text;
 
 use super::core::*;
 

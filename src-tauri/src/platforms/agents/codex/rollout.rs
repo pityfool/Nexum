@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::super::core::*;
 use super::index::load_titles;
-use crate::transcript::clean_user_text;
+use crate::domain::transcript::clean_user_text;
 
 pub(crate) fn codex_zstd_path(path: &Path) -> bool {
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -250,7 +250,7 @@ where
                 .map_err(|e| format!("压缩会话记录失败：{e}"))?;
             durable_write_bytes(path, &compressed)?;
         } else {
-            crate::fsutil::durable_write_str(path, &out)
+            crate::infrastructure::fs::durable_write_str(path, &out)
                 .map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
         }
     }

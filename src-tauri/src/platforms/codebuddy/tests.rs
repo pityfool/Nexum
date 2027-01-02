@@ -6,7 +6,7 @@ use base64::{engine::general_purpose, Engine as _};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
-use crate::infrastructure::fs_store::copy_path;
+use crate::infrastructure::fs::copy_path;
 
 use super::index::*;
 use super::jsonl::*;

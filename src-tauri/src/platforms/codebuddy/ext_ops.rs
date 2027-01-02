@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::infrastructure::fs_store::{copy_path, move_path, remove_path};
+use crate::infrastructure::fs::{copy_path, move_path, remove_path};
 
 use super::index::{find_ext_ws_dirs_with_conv, move_ext_dir, remove_ext_index_entry};
 use super::legacy::{decode_ns_workspace, ext_workspace_of_conv, inspect_ext_conv};

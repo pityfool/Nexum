@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use super::super::core::*;
-use crate::fsutil::durable_write_str;
+use crate::infrastructure::fs::durable_write_str;
 
 /// 扫描 `storage/session` 下的会话 JSON，跳过 SQLite 已登记的 sid。
 pub(super) fn scan(storage: &Path, seen: &mut HashSet<String>, out: &mut Vec<Scanned>) {

@@ -17,6 +17,8 @@ pub(crate) mod cli_lifecycle;
 pub(crate) mod cli_ops;
 pub(crate) mod cli_read;
 pub(crate) mod cli_write;
+pub(crate) mod accounts;
+pub(crate) mod session_service;
 pub(crate) mod paths;
 mod sqlite;
 mod state;

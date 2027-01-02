@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::core::*;
-use crate::transcript::clean_user_text;
+use crate::domain::transcript::clean_user_text;
 
 fn claude_content_text(content: &Value) -> String {
     match content {

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Value};
 
-use crate::infrastructure::fs_store::{copy_path, remove_path};
+use crate::infrastructure::fs::{copy_path, remove_path};
 
 use super::ext_ops::{composite_key, now_or_epoch, state_entry, ExtOpsEnv};
 use super::ext_write::open_ext_write;

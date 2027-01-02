@@ -3,3 +3,4 @@
 pub mod error;
 pub mod platform;
 pub mod session;
+pub(crate) mod transcript;

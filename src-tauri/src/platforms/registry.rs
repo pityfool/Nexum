@@ -785,7 +785,7 @@ mod tests {
             .map(|p| p.id)
             .collect();
         assert_eq!(ids.len(), 16);
-        for expected in crate::agent_sessions::TOOLS.iter().map(|t| t.id) {
+        for expected in crate::application::sessions::agent_service::TOOLS.iter().map(|t| t.id) {
             assert!(ids.contains(&expected), "清单缺少 AI 工具 {expected}");
         }
     }

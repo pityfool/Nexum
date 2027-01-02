@@ -9,8 +9,8 @@ use std::fs;
 use std::path::Path;
 
 use super::core::*;
-use crate::fsutil::durable_write_str;
-use crate::transcript::clean_user_text;
+use crate::infrastructure::fs::durable_write_str;
+use crate::domain::transcript::clean_user_text;
 
 fn read_simple_yaml(path: &Path) -> HashMap<String, String> {
     let mut map = HashMap::new();
