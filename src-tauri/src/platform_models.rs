@@ -1615,8 +1615,8 @@ mod tests {
 
     #[test]
     fn every_supported_platform_has_native_model_layout() {
-        for platform in crate::providers::all_platform_ids() {
-            let payload = crate::providers::platforms_payload();
+        for platform in crate::platforms::registry::all_platform_ids() {
+            let payload = crate::application::platform_catalog::platforms_payload();
             let supported = payload["platforms"]
                 .as_array()
                 .unwrap()

@@ -23,14 +23,20 @@ Nexum 定位为「多 AI 智能体平台 · 账号、会话与空间管理面板
   └─ 页面：AgentSessionsPage / ToolSessionsPage / WorkBuddy 页面、AgentAccountsPanel / AccountsPanel、ToolSpacesPage…
 
 后端（Rust）
-  ├─ providers.rs       平台注册表（唯一元数据来源：id / name / status / accounts / sessions /
-  │                     session_source / agent_tool / variants / capabilities / locations）
-  ├─ agent_sessions.rs  16 个 AI 工具会话 CRUD（扫描 / 正文 / 重命名置顶 / 回收站 / 彻底删除 / 改工作目录写回）
+  ├─ platforms/registry.rs  平台静态注册表（唯一元数据来源：id / name / status / accounts / sessions /
+  │                         session_source / agent_tool / variants / capabilities / locations）
+  ├─ application/platform_catalog.rs  聚合注册表与本机数据探测，生成前端平台列表
+  ├─ providers.rs       兼容门面，仅重导出平台注册表
+  ├─ platforms/agents/  平台纵向切片：core / storage 公共内核，claude_code / codex / zcode 已迁出
+  ├─ domain/ + ports/   领域类型、错误与窄能力接口
+  ├─ infrastructure/    通用文件操作等基础设施
+  ├─ transcript.rs      平台无关的正文解析、清洗、提问索引与分页
+  ├─ agent_sessions.rs  剩余 AI 工具会话 CRUD 与统一生命周期
   ├─ agent_accounts（tool_accounts.rs） 16 个 AI 工具账号档案管理（捕获 / 当前识别 / 切换 / 备份）
   ├─ tool_sessions.rs   3 个 CodeBuddy 工具平台的会话 CRUD（ADAPTERS：vscode-ext / codebuddy-ide / codebuddy-cli）
   ├─ tool_spaces.rs     工具 / agent 平台空间管理（~/.nexum/tool-spaces.json）+ 空间级会话级联 CRUD
   ├─ spaces.rs           WorkBuddy 空间管理（数据库实体：sessions.space_id / space_folders）
-  ├─ sessions.rs         WorkBuddy 会话读取与正文分页（paginate_transcript 亦被 agent / tool 会话复用）
+  ├─ sessions.rs         WorkBuddy 会话读取；公共正文分页已移到 transcript.rs
   ├─ paths.rs            数据根 / 登录态路径解析
   ├─ auth_file.rs        登录态读写（WorkBuddy 按平台协议实现）
   ├─ accounts.rs         账号库（按 variant 分档）
@@ -91,7 +97,7 @@ Nexum 定位为「多 AI 智能体平台 · 账号、会话与空间管理面板
 
 ## 平台注册表
 
-`src-tauri/src/providers.rs` 中的 `PlatformDef` 是唯一入口：
+`src-tauri/src/platforms/registry.rs` 中的 `PlatformDef` 是唯一静态入口；`providers.rs` 只保留兼容重导出：
 
 ```rust
 struct PlatformDef {
@@ -109,9 +115,9 @@ struct PlatformDef {
 }
 ```
 
-`platforms_payload()` 将其序列化为 JSON，`supported` 布尔值由 `status` 推导；额外输出 `titleWrite`
-（agent 平台为 `"native"` / `"overlay"`，非 agent 平台为 `null`），由 `agent_sessions::title_write_mode` 派生，
-前端镜像为 `platformManifest.ts::agentTitleWriteMode`。
+`metadata_payload()` 生成静态字段，`application::platform_catalog::platforms_payload()` 再补充本机 `hasData`；
+`supported` 布尔值由 `status` 推导，`titleWrite`（agent 平台为 `"native"` / `"overlay"`，非 agent 平台为
+`null`）由注册表的 `title_write_mode()` 直接声明，前端镜像为 `platformManifest.ts::agentTitleWriteMode`。
 **能力矩阵必须如实**：
 
 - 19 个工具 / agent 平台都声明「空间管理（工作目录归属 / 级联会话）」；

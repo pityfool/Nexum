@@ -45,6 +45,8 @@ jobs:
       - name: cargo test
         working-directory: src-tauri
         run: cargo test --all-features
+      - name: Rust architecture guard
+        run: npm run arch:check
       - name: cargo clippy
         working-directory: src-tauri
         run: cargo clippy --all-targets --all-features -- -D warnings
@@ -89,4 +91,3 @@ jobs:
       - name: cargo test
         working-directory: src-tauri
         run: cargo test --all-features
-

@@ -28,6 +28,7 @@ use rusqlite::{params_from_iter, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::db::{self, col_or_null, column_exists, table_exists};
+use crate::infrastructure::fs_store::{copy_path, move_path as move_entry};
 use crate::paths::{self, Variant};
 use crate::sessions;
 
@@ -545,50 +546,6 @@ fn folder_migration_target(old_folders: &[String], new_folders: &[String]) -> Op
         .or_else(|| new_folders.first())
         .filter(|f| norm_path(f).is_some())
         .cloned()
-}
-
-/// 逐个搬移文件 / 目录（跨卷退回复制后删除）。
-fn move_entry(src: &Path, dst: &Path) -> Result<(), String> {
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
-    }
-    match std::fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            copy_path(src, dst)?;
-            remove_path(src)
-        }
-    }
-}
-
-fn copy_path(src: &Path, dst: &Path) -> Result<(), String> {
-    let meta = std::fs::symlink_metadata(src).map_err(|e| format!("读取备份源失败：{e}"))?;
-    if meta.file_type().is_symlink() {
-        return Ok(());
-    }
-    if meta.file_type().is_dir() {
-        std::fs::create_dir_all(dst).map_err(|e| format!("创建备份目录失败：{e}"))?;
-        for entry in std::fs::read_dir(src).map_err(|e| format!("读取备份源目录失败：{e}"))? {
-            let entry = entry.map_err(|e| format!("读取备份源目录失败：{e}"))?;
-            copy_path(&entry.path(), &dst.join(entry.file_name()))?;
-        }
-        Ok(())
-    } else {
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("创建备份目录失败：{e}"))?;
-        }
-        std::fs::copy(src, dst).map_err(|e| format!("备份文件失败：{e}"))?;
-        Ok(())
-    }
-}
-
-fn remove_path(path: &Path) -> Result<(), String> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("读取路径失败：{e}"))?;
-    if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
-        std::fs::remove_dir_all(path).map_err(|e| format!("删除目录失败：{e}"))
-    } else {
-        std::fs::remove_file(path).map_err(|e| format!("删除文件失败：{e}"))
-    }
 }
 
 /// 改写会话主正文 jsonl：仅把顶层字符串字段 `cwd` 换成新目录（无该字段时保持原文件不动）。

@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::{accounts, fsutil, net, paths, providers, settings, tool_accounts};
+use crate::{accounts, fsutil, net, paths, settings, tool_accounts}; use crate::platforms::registry as platform_registry;
 
 const TIMEOUT_SECONDS: i64 = 600;
 const CALLBACK_OK_HTML: &str = "<!doctype html><meta charset=\"utf-8\"><title>Nexum</title>\
@@ -247,7 +247,7 @@ fn merge_config(base: &mut OAuth2Config, patch: &OAuth2Config) {
 /// 设置页用的全平台配置清单（含 `ready` 状态与内置来源）。
 pub fn configs_payload() -> Value {
     let overrides = load_overrides();
-    let items: Vec<Value> = providers::all_platform_ids()
+    let items: Vec<Value> = platform_registry::all_platform_ids()
         .into_iter()
         .map(|id| {
             let cfg = effective_config(id, &overrides);
@@ -265,7 +265,7 @@ pub fn configs_payload() -> Value {
 
 /// 局部更新某平台配置；传空对象并 `reset: true` 可恢复内置值。
 pub fn update_config(platform: &str, patch: &Value, reset: bool) -> Result<Value, String> {
-    if !providers::all_platform_ids().contains(&platform) {
+    if !platform_registry::all_platform_ids().contains(&platform) {
         return Err(format!("未知平台：{platform}"));
     }
     let mut overrides = load_overrides();
@@ -1206,7 +1206,7 @@ mod tests {
     fn builtin_configs_never_embed_client_credentials() {
         // 源码不内置任何 Client ID / Secret（公开客户端凭据也会触发 GitHub 推送保护），
         // 端点、作用域与写回格式照常内置；凭据由设置页或环境变量提供。
-        for id in providers::all_platform_ids() {
+        for id in platform_registry::all_platform_ids() {
             let cfg = builtin_config(id);
             assert!(cfg.client_id.is_empty(), "{id} 不得在源码内置 Client ID");
             assert!(cfg.client_secret.is_empty(), "{id} 不得在源码内置 Client Secret");
@@ -1221,7 +1221,7 @@ mod tests {
     #[test]
     fn ready_only_after_credentials_are_configured() {
         // 没有任何内置平台在源码里自带凭据；未提供凭据时都不就绪。
-        for id in providers::all_platform_ids() {
+        for id in platform_registry::all_platform_ids() {
             assert!(!builtin_config(id).is_ready(), "{id} 不应在源码内置凭据后就绪");
         }
         // 环境变量提供客户端凭据后，Gemini CLI 就绪（端点与作用域已内置）。

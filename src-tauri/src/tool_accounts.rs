@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::agent_sessions::AgentEnv;
+use crate::platforms::agents::core::AgentEnv;
 use crate::fsutil;
 
 /// 支持账号管理的 AI 工具（与 `agent_sessions::TOOLS` 对齐，WorkBuddy / CodeBuddy 走原有账号库）。

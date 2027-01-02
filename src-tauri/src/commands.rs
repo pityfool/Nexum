@@ -3,7 +3,7 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{accounts, migrate, opener, paths, providers, sessions, settings, spaces, switch, updates};
+use crate::{accounts, migrate, opener, paths, sessions, settings, spaces, switch, updates};
 
 /// OAuth 登录发起（返回 loginId 与浏览器授权链接）。
 #[tauri::command]
@@ -112,7 +112,7 @@ pub fn open_backup_path(path: String) -> Result<(), String> {
 /// 可用平台列表（含能力矩阵与状态），供前端侧边栏渲染。
 #[tauri::command]
 pub fn platforms_list() -> Value {
-    providers::platforms_payload()
+    crate::application::platform_catalog::platforms_payload()
 }
 
 #[tauri::command]

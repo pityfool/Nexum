@@ -30,32 +30,20 @@
 //! - 移入回收站：把会话文件 / 目录移动到 `~/.nexum/trash/agent-sessions/<tool>/<sid>/`
 //! - 恢复：按记录的原路径移回
 //! - 彻底删除：先备份到 `~/.nexum/backups/agent-sessions/<时间>-<tool>-<sid>/` 再删除
-//! - 正文分页懒加载（复用 `sessions::paginate_transcript`）
+//! - 正文分页懒加载（复用 `transcript::paginate_transcript`）
 
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::db::now_ms;
 use crate::fsutil::durable_write_str;
-use crate::paths::home_dir;
-use crate::sessions::{clean_user_text, content_text, paginate_transcript};
-
-/// 标题最多保留的字符数（超出追加省略号）。
-const TITLE_MAX_CHARS: usize = 60;
-/// 扫描列表时读取的文件头行数。
-const HEAD_LINES: usize = 80;
-/// 扫描列表时读取的文件尾行数。
-const TAIL_LINES: usize = 30;
-/// 读取文件尾部的窗口大小（Claude Code 的 `custom-title` / `relocated` 写在尾部）。
-const TAIL_BYTES: u64 = 65_536;
-/// 小于该大小的文件直接整份读入内存后再取头尾。
-const SMALL_FILE: u64 = 512 * 1024;
+use crate::transcript::{clean_user_text, paginate_transcript};
+pub(crate) use crate::platforms::agents::core::*;
+use crate::platforms::agents::{claude_code, codex, zcode};
 
 /// 一个受支持的工具。
 #[derive(Debug, Clone, Copy)]
@@ -91,895 +79,8 @@ fn tool_name(id: &str) -> Option<&'static str> {
 /// 判断某个平台 id 是否属于「AI 工具会话来源」（Claude Code / Codex 等 16 个）。
 /// 供空间管理等模块区分「agent 会话」与「tool 扩展会话」的数据来源。
 pub fn is_agent_tool(id: &str) -> bool {
-    crate::providers::is_agent_tool_platform(id)
+    crate::platforms::registry::is_agent_tool_platform(id)
 }
-
-/// 数据根目录集合（生产走真实用户目录，测试可指向临时目录）。
-pub(crate) struct AgentEnv {
-    pub(crate) home: PathBuf,
-    pub(crate) claude: PathBuf,
-    pub(crate) codex: PathBuf,
-    pub(crate) gemini: PathBuf,
-    pub(crate) copilot: PathBuf,
-    pub(crate) qoder: PathBuf,
-    pub(crate) qoder_cn: PathBuf,
-    pub(crate) opencode: PathBuf,
-    /// OpenCode 配置目录（`opencode.json(c)`），随 XDG_CONFIG_HOME 变化。
-    pub(crate) opencode_config: PathBuf,
-    pub(crate) openclaw: PathBuf,
-    pub(crate) hermes: PathBuf,
-    pub(crate) pi: PathBuf,
-    pub(crate) omp: PathBuf,
-    pub(crate) mcode: PathBuf,
-    pub(crate) kimi: PathBuf,
-    pub(crate) dsh: PathBuf,
-    pub(crate) agy_roots: Vec<PathBuf>,
-    pub(crate) grok: PathBuf,
-    pub(crate) zcode: PathBuf,
-    state_path: PathBuf,
-    trash_root: PathBuf,
-    backup_root: PathBuf,
-}
-
-fn env_or(var: &str, fallback: PathBuf) -> PathBuf {
-    std::env::var_os(var)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or(fallback)
-}
-
-impl AgentEnv {
-    pub(crate) fn real() -> Self {
-        let home = home_dir();
-        let nexum = home.join(".nexum");
-        Self {
-            home: home.clone(),
-            claude: env_or("CLAUDE_CONFIG_DIR", home.join(".claude")),
-            codex: env_or("CODEX_HOME", home.join(".codex")),
-            gemini: home.join(".gemini"),
-            copilot: env_or("COPILOT_HOME", home.join(".copilot")),
-            qoder: env_or("QODER_CONFIG_DIR", home.join(".qoder")),
-            qoder_cn: env_or("QODERCN_CONFIG_DIR", home.join(".qoder-cn")),
-            opencode: env_or("XDG_DATA_HOME", home.join(".local").join("share")).join("opencode"),
-            opencode_config: env_or("XDG_CONFIG_HOME", home.join(".config")).join("opencode"),
-            openclaw: env_or("OPENCLAW_HOME", home.join(".openclaw")),
-            hermes: env_or("HERMES_HOME", hermes_default_dir(&home)),
-            pi: env_or("PI_CODING_AGENT_DIR", home.join(".pi").join("agent")),
-            omp: home.join(".omp").join("agent"),
-            mcode: env_or(
-                "MINIMAX_DATA_DIR",
-                env_or("MAVIS_DATA_DIR", home.join(".minimax")),
-            ),
-            kimi: env_or("KIMI_CODE_HOME", home.join(".kimi-code")),
-            dsh: env_or("DSH_HOME", home.join(".dsh")),
-            agy_roots: vec![
-                home.join(".gemini").join("antigravity-cli").join("brain"),
-                home.join(".gemini").join("antigravity").join("brain"),
-                home.join(".gemini").join("antigravity-ide").join("brain"),
-                home.join(".gemini").join("antigravity-acp").join("brain"),
-            ],
-            grok: home.join(".grok"),
-            zcode: home.join(".zcode"),
-            state_path: nexum.join("agent-sessions-state.json"),
-            trash_root: nexum.join("trash").join("agent-sessions"),
-            backup_root: nexum.join("backups").join("agent-sessions"),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_home(home: &Path) -> Self {
-        let nexum = home.join(".nexum");
-        Self {
-            home: home.to_path_buf(),
-            claude: home.join(".claude"),
-            codex: home.join(".codex"),
-            gemini: home.join(".gemini"),
-            copilot: home.join(".copilot"),
-            qoder: home.join(".qoder"),
-            qoder_cn: home.join(".qoder-cn"),
-            opencode: home.join(".local/share/opencode"),
-            opencode_config: home.join(".config/opencode"),
-            openclaw: home.join(".openclaw"),
-            hermes: home.join(".hermes"),
-            pi: home.join(".pi/agent"),
-            omp: home.join(".omp/agent"),
-            mcode: home.join(".minimax"),
-            kimi: home.join(".kimi-code"),
-            dsh: home.join(".dsh"),
-            agy_roots: vec![home.join(".gemini/antigravity/brain")],
-            grok: home.join(".grok"),
-            zcode: home.join(".zcode"),
-            state_path: nexum.join("agent-sessions-state.json"),
-            trash_root: nexum.join("trash").join("agent-sessions"),
-            backup_root: nexum.join("backups").join("agent-sessions"),
-        }
-    }
-
-    /// 测试用：所有目录都以 `home` 为根，不读环境变量。
-    #[cfg(test)]
-    pub(crate) fn at(home: &Path) -> Self {
-        Self::from_home(home)
-    }
-}
-
-fn hermes_default_dir(home: &Path) -> PathBuf {
-    if cfg!(windows) {
-        let local = std::env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join("AppData").join("Local"));
-        local.join("hermes")
-    } else {
-        home.join(".hermes")
-    }
-}
-
-/// 扫描得到的一条会话。
-#[derive(Debug, Clone)]
-struct Scanned {
-    tool: &'static str,
-    sid: String,
-    raw_title: String,
-    project_dir: Option<String>,
-    created_at: i64,
-    last_active_at: i64,
-    resume_command: Option<String>,
-    /// 正文读取文件。
-    read_path: PathBuf,
-    /// 软删时需要一起移动的文件或目录（至少包含 `read_path`）。
-    move_paths: Vec<PathBuf>,
-}
-
-/// 持久化的本地状态（`~/.nexum/agent-sessions-state.json`）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct State {
-    #[serde(default)]
-    version: u32,
-    #[serde(default)]
-    sessions: BTreeMap<String, Entry>,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self { version: 1, sessions: BTreeMap::new() }
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Entry {
-    #[serde(default)]
-    custom_title: Option<String>,
-    #[serde(default)]
-    pinned: bool,
-    #[serde(default)]
-    pinned_at: Option<i64>,
-    #[serde(default)]
-    deleted_at: Option<i64>,
-    #[serde(default)]
-    trash: Option<Trash>,
-    #[serde(default)]
-    meta: Option<TrashedMeta>,
-    /// 已在 Nexum 彻底删除但第三方数据库里仍残留记录时，避免再次出现。
-    #[serde(default)]
-    hidden: bool,
-}
-
-impl Entry {
-    fn is_blank(&self) -> bool {
-        self.custom_title.is_none()
-            && !self.pinned
-            && self.deleted_at.is_none()
-            && self.trash.is_none()
-            && self.meta.is_none()
-            && !self.hidden
-    }
-
-    fn is_deleted(&self) -> bool {
-        self.deleted_at.is_some()
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct Trash {
-    #[serde(default)]
-    items: Vec<TrashItem>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct TrashItem {
-    original: String,
-    stored: String,
-}
-
-/// 进入回收站后展示所需的元数据快照（文件已不在原位置）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TrashedMeta {
-    tool: String,
-    sid: String,
-    raw_title: String,
-    project_dir: Option<String>,
-    created_at: i64,
-    last_active_at: i64,
-    resume_command: Option<String>,
-    /// 回收站中对应 `read_path` 的正文文件位置。
-    read_stored: String,
-}
-
-fn key_of(tool: &str, sid: &str) -> String {
-    format!("{tool}|{sid}")
-}
-
-fn load_state(path: &Path) -> State {
-    let Ok(text) = fs::read_to_string(path) else {
-        return State::default();
-    };
-    let mut state = serde_json::from_str::<State>(&text).unwrap_or_default();
-    if state.version == 0 {
-        state.version = 1;
-    }
-    state
-}
-
-fn save_state(path: &Path, state: &State) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("创建会话状态目录失败：{e}"))?;
-    }
-    let text = serde_json::to_string_pretty(state).map_err(|e| format!("序列化会话状态失败：{e}"))?;
-    durable_write_str(path, &text).map_err(|e| format!("写入会话状态失败：{e}"))
-}
-
-// ---------------------------------------------------------------------------
-// 基础辅助
-// ---------------------------------------------------------------------------
-
-fn normalize_ts(n: i64) -> i64 {
-    if n == 0 {
-        0
-    } else if n.abs() >= 1_000_000_000_000 {
-        n
-    } else {
-        n * 1000
-    }
-}
-
-/// 时间戳统一成毫秒：支持毫秒整数、秒整数与 RFC3339 字符串。
-fn ts_ms(value: &Value) -> Option<i64> {
-    if let Some(n) = value.as_i64() {
-        return Some(normalize_ts(n));
-    }
-    if let Some(n) = value.as_f64() {
-        return Some(normalize_ts(n as i64));
-    }
-    let raw = value.as_str()?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if let Ok(n) = raw.parse::<i64>() {
-        return Some(normalize_ts(n));
-    }
-    chrono::DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|dt| dt.timestamp_millis())
-}
-
-fn mtime_ms(path: &Path) -> i64 {
-    fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-fn read_text(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| format!("读取文件失败（{}）：{e}", path.display()))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn clean_title(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-fn truncate_title(text: &str) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let count = collapsed.chars().count();
-    let mut out: String = collapsed.chars().take(TITLE_MAX_CHARS).collect();
-    if count > TITLE_MAX_CHARS {
-        out.push('…');
-    }
-    out
-}
-
-fn path_basename(p: &str) -> Option<String> {
-    let t = p.trim_end_matches(['\\', '/']);
-    if t.is_empty() {
-        return None;
-    }
-    t.rsplit(['\\', '/'])
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-fn file_stem_string(path: &Path) -> Option<String> {
-    path.file_stem()
-        .and_then(|s| s.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-/// CLI 工具注入的上下文、斜杠命令与系统提示，不作为用户消息 / 标题。
-fn is_ignored_user_text(raw: &str) -> bool {
-    let t = raw.trim();
-    if t.is_empty() {
-        return true;
-    }
-    if t.starts_with('/') || t.starts_with('?') {
-        return true;
-    }
-    const PREFIXES: &[&str] = &[
-        "<command-name>",
-        "<command-message>",
-        "<local-command-stdout>",
-        "<system-reminder",
-        "<user-prompt-submit-hook",
-        "<environment_context>",
-        "<user_instructions>",
-        "<session_context>",
-        "<hook_context>",
-        "<AGENTS.md",
-        "# AGENTS.md",
-        "[Request interrupted",
-        "Caveat: The messages below",
-    ];
-    PREFIXES.iter().any(|p| t.starts_with(p))
-}
-
-/// 从各种 content 形态中提取纯文本（字符串 / 内容块数组 / `{text}` 或 `{parts}` 对象）。
-fn text_of(value: &Value) -> String {
-    match value {
-        Value::String(s) => s.clone(),
-        Value::Array(_) => content_text(value),
-        Value::Object(map) => map
-            .get("text")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| map.get("parts").map(content_text))
-            .or_else(|| map.get("content").map(text_of))
-            .unwrap_or_default(),
-        _ => String::new(),
-    }
-}
-
-/// 读取文件头尾若干行：小文件整份读入；大文件只读头部窗口与尾部窗口。
-fn read_head_tail(path: &Path, head_n: usize, tail_n: usize) -> std::io::Result<(Vec<String>, Vec<String>)> {
-    let mut file = fs::File::open(path)?;
-    let len = file.metadata()?.len();
-    if len <= SMALL_FILE {
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf)?;
-        let text = String::from_utf8_lossy(&buf);
-        let lines: Vec<String> = text.lines().map(str::to_string).collect();
-        let head = lines.iter().take(head_n).cloned().collect();
-        let tail = lines
-            .iter()
-            .rev()
-            .take(tail_n)
-            .rev()
-            .cloned()
-            .collect();
-        return Ok((head, tail));
-    }
-
-    let mut head_buf = vec![0u8; 65_536];
-    let n = file.read(&mut head_buf)?;
-    let head_text = String::from_utf8_lossy(&head_buf[..n]);
-    let head: Vec<String> = head_text.lines().take(head_n).map(str::to_string).collect();
-
-    let start = len.saturating_sub(TAIL_BYTES);
-    file.seek(SeekFrom::Start(start))?;
-    let mut tail_buf = Vec::new();
-    file.read_to_end(&mut tail_buf)?;
-    let tail_text = String::from_utf8_lossy(&tail_buf);
-    let mut tail: Vec<String> = tail_text.lines().map(str::to_string).collect();
-    // 从行中间 seek 时首行是残缺的，丢弃。
-    if start > 0 && !tail.is_empty() {
-        tail.remove(0);
-    }
-    let tail_start = tail.len().saturating_sub(tail_n);
-    let tail = tail.split_off(tail_start);
-    Ok((head, tail))
-}
-
-fn collect_files_with_ext(root: &Path, ext: &str, out: &mut Vec<PathBuf>) {
-    let Ok(read) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in read.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if ft.is_dir() {
-            collect_files_with_ext(&path, ext, out);
-        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some(ext) {
-            out.push(path);
-        }
-    }
-}
-
-fn sanitize_segment(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
-        .collect();
-    let trimmed = cleaned.trim_matches('.').to_string();
-    if trimmed.is_empty() {
-        "session".to_string()
-    } else {
-        trimmed.chars().take(120).collect()
-    }
-}
-
-fn copy_path(src: &Path, dst: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(src).map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
-    if meta.is_dir() {
-        fs::create_dir_all(dst).map_err(|e| format!("创建目录失败：{e}"))?;
-        let entries = fs::read_dir(src).map_err(|e| format!("读取目录失败：{e}"))?;
-        for entry in entries.flatten() {
-            copy_path(&entry.path(), &dst.join(entry.file_name()))?;
-        }
-        Ok(())
-    } else {
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
-        }
-        fs::copy(src, dst).map(|_| ()).map_err(|e| format!("复制 {} 失败：{e}", src.display()))
-    }
-}
-
-fn remove_path(path: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
-    if meta.is_dir() {
-        fs::remove_dir_all(path).map_err(|e| format!("删除目录失败：{e}"))
-    } else {
-        fs::remove_file(path).map_err(|e| format!("删除文件失败：{e}"))
-    }
-}
-
-fn move_path(src: &Path, dst: &Path) -> Result<(), String> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
-    }
-    if fs::rename(src, dst).is_ok() {
-        return Ok(());
-    }
-    // 跨盘或占用时退化为复制后删除。
-    copy_path(src, dst)?;
-    remove_path(src)
-}
-
-fn unique_child_name(path: &Path, used: &mut Vec<String>) -> String {
-    let base = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(str::to_string)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "session".to_string());
-    if !used.contains(&base) {
-        used.push(base.clone());
-        return base;
-    }
-    let mut i = 1usize;
-    loop {
-        let candidate = format!("{base}-{i}");
-        if !used.contains(&candidate) {
-            used.push(candidate.clone());
-            return candidate;
-        }
-        i += 1;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 各工具扫描：Claude Code / Qoder CLI（同格式）
-// ---------------------------------------------------------------------------
-
-fn claude_content_text(content: &Value) -> String {
-    match content {
-        Value::String(s) => s.clone(),
-        Value::Array(items) => {
-            let mut parts = Vec::new();
-            for item in items {
-                let ty = item.get("type").and_then(Value::as_str).unwrap_or("");
-                if matches!(ty, "text" | "input_text" | "output_text") {
-                    if let Some(t) = item.get("text").and_then(Value::as_str) {
-                        if !t.trim().is_empty() {
-                            parts.push(t.to_string());
-                        }
-                    }
-                }
-            }
-            parts.join("\n\n")
-        }
-        _ => String::new(),
-    }
-}
-
-fn is_claude_agent_file(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .map(|n| n.starts_with("agent-") || n == "journal.jsonl")
-        .unwrap_or(true)
-}
-
-fn parse_claude_file(path: &Path, tool: &'static str, cli: &str) -> Option<Scanned> {
-    let (head, tail) = read_head_tail(path, HEAD_LINES, TAIL_LINES).ok()?;
-    let mut sid: Option<String> = None;
-    let mut cwd: Option<String> = None;
-    let mut created_at: Option<i64> = None;
-    let mut first_user: Option<String> = None;
-    let mut head_custom: Option<String> = None;
-    let mut ai_title: Option<String> = None;
-
-    for line in &head {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        match v.get("type").and_then(Value::as_str) {
-            Some("custom-title") => {
-                if let Some(t) = clean_title(v.get("customTitle")) {
-                    head_custom = Some(t);
-                }
-            }
-            Some("ai-title") => {
-                if let Some(t) = clean_title(v.get("aiTitle")) {
-                    ai_title = Some(t);
-                }
-            }
-            _ => {}
-        }
-        if sid.is_none() {
-            sid = v
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-        }
-        if cwd.is_none() {
-            cwd = v
-                .get("cwd")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-        }
-        if created_at.is_none() {
-            created_at = v.get("timestamp").and_then(ts_ms);
-        }
-        if first_user.is_none() {
-            let is_user = v.get("type").and_then(Value::as_str) == Some("user")
-                || v.pointer("/message/role").and_then(Value::as_str) == Some("user");
-            if is_user && v.get("isMeta").and_then(Value::as_bool) != Some(true) {
-                if let Some(content) = v.pointer("/message/content") {
-                    let text = claude_content_text(content);
-                    if !is_ignored_user_text(&text) {
-                        first_user = Some(truncate_title(&text));
-                    }
-                }
-            }
-        }
-    }
-
-    let mut custom_tail: Option<String> = None;
-    let mut last_active: Option<i64> = None;
-    let mut relocated: Option<String> = None;
-    for line in tail.iter().rev() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if last_active.is_none() {
-            last_active = v.get("timestamp").and_then(ts_ms);
-        }
-        if custom_tail.is_none() && v.get("type").and_then(Value::as_str) == Some("custom-title") {
-            custom_tail = clean_title(v.get("customTitle"));
-        }
-        if relocated.is_none() && v.get("type").and_then(Value::as_str) == Some("relocated") {
-            relocated = v
-                .get("relocatedCwd")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-        }
-        if last_active.is_some() && custom_tail.is_some() && relocated.is_some() {
-            break;
-        }
-    }
-    if relocated.is_some() {
-        cwd = relocated;
-    }
-
-    let sid = sid.or_else(|| file_stem_string(path))?;
-    let raw_title = custom_tail
-        .or(head_custom)
-        .or(first_user)
-        .or(ai_title)
-        .unwrap_or_else(|| {
-            cwd.as_deref()
-                .and_then(path_basename)
-                .unwrap_or_else(|| "未命名会话".to_string())
-        });
-    let last_active_at = last_active.or(created_at).unwrap_or_else(|| mtime_ms(path));
-    let created_at = created_at.unwrap_or(last_active_at);
-
-    let mut move_paths = vec![path.to_path_buf()];
-    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-        if let Some(parent) = path.parent() {
-            let side_dir = parent.join(stem);
-            if side_dir.is_dir() {
-                move_paths.push(side_dir);
-            }
-        }
-    }
-
-    Some(Scanned {
-        tool,
-        sid: sid.clone(),
-        raw_title: truncate_title(&raw_title),
-        project_dir: cwd,
-        created_at,
-        last_active_at,
-        resume_command: Some(format!("{cli} --resume {sid}")),
-        read_path: path.to_path_buf(),
-        move_paths,
-    })
-}
-
-fn scan_claude_projects(root: &Path, tool: &'static str, cli: &str, out: &mut Vec<Scanned>) {
-    let mut files = Vec::new();
-    collect_files_with_ext(root, "jsonl", &mut files);
-    for path in files {
-        if is_claude_agent_file(&path) {
-            continue;
-        }
-        if let Some(s) = parse_claude_file(&path, tool, cli) {
-            out.push(s);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Codex
-// ---------------------------------------------------------------------------
-
-/// Codex rollout 新版用 zstd 压缩为 `.jsonl.zst`（兼容 `.jsonl.zstd`），旧版为明文 `.jsonl`。
-fn codex_zstd_path(path: &Path) -> bool {
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    name.ends_with(".jsonl.zst") || name.ends_with(".jsonl.zstd")
-}
-
-fn is_codex_rollout(path: &Path) -> bool {
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    name.ends_with(".jsonl") || codex_zstd_path(path)
-}
-
-/// 递归收集 Codex 会话文件（明文 .jsonl 与 zstd 压缩 .jsonl.zst）。
-fn collect_codex_files(root: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(read) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in read.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if ft.is_dir() {
-            collect_codex_files(&path, out);
-        } else if ft.is_file() && is_codex_rollout(&path) {
-            out.push(path);
-        }
-    }
-}
-
-/// 解压读取 Codex rollout 全文（正文加载 / 改写用）。
-fn read_codex_rollout_text(path: &Path) -> Result<String, String> {
-    if !codex_zstd_path(path) {
-        return read_text(path);
-    }
-    let bytes = fs::read(path).map_err(|e| format!("读取文件失败（{}）：{e}", path.display()))?;
-    Ok(String::from_utf8_lossy(&zstd_decode(&bytes)?).into_owned())
-}
-
-/// 读取 Codex rollout 头尾行。
-///
-/// 压缩文件只流式解压前 512KB 取头部，尾时间退回文件 mtime：本机 269 个 `.jsonl.zst` 合计约 920MB，
-/// 若为了取最后一行 timestamp 而逐个全量解压，列表扫描需要 30 秒以上。
-fn read_codex_head_tail(path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
-    if !codex_zstd_path(path) {
-        return read_head_tail(path, HEAD_LINES, TAIL_LINES).map_err(|e| e.to_string());
-    }
-    let file = fs::File::open(path).map_err(|e| e.to_string())?;
-    let decoder = zstd::stream::read::Decoder::new(file).map_err(|e| e.to_string())?;
-    let mut head = Vec::with_capacity(HEAD_LINES);
-    for line in BufReader::new(decoder.take(512 * 1024)).lines() {
-        let Ok(line) = line else {
-            break;
-        };
-        head.push(line);
-        if head.len() >= HEAD_LINES {
-            break;
-        }
-    }
-    Ok((head, Vec::new()))
-}
-
-fn load_codex_titles(index_path: &Path) -> HashMap<String, String> {
-    let mut titles = HashMap::new();
-    let Ok(text) = fs::read_to_string(index_path) else {
-        return titles;
-    };
-    for line in text.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let id = v.get("id").and_then(Value::as_str).map(str::trim).unwrap_or("");
-        let title = v.get("thread_name").and_then(Value::as_str).map(str::trim).unwrap_or("");
-        if !id.is_empty() && !title.is_empty() {
-            titles.insert(id.to_string(), title.to_string());
-        }
-    }
-    titles
-}
-
-/// rollout 文件名形如 `rollout-2026-03-06T21-50-12-<uuid>.jsonl`，取末尾 UUID 作为会话 ID。
-fn infer_uuid_from_stem(stem: &str) -> Option<String> {
-    if stem.len() < 36 {
-        return None;
-    }
-    let tail: String = stem.chars().rev().take(36).collect::<Vec<_>>().into_iter().rev().collect();
-    let bytes = tail.as_bytes();
-    let dash_ok = [8usize, 13, 18, 23].iter().all(|&i| bytes.get(i) == Some(&b'-'));
-    let hex_ok = bytes
-        .iter()
-        .enumerate()
-        .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit());
-    if dash_ok && hex_ok {
-        Some(tail)
-    } else {
-        None
-    }
-}
-
-fn is_codex_subagent(payload: &Value) -> bool {
-    payload
-        .get("source")
-        .and_then(Value::as_object)
-        .map(|o| o.contains_key("subagent"))
-        .unwrap_or(false)
-}
-
-fn parse_codex_file(path: &Path, titles: &HashMap<String, String>) -> Option<Scanned> {
-    let (head, tail) = read_codex_head_tail(path).ok()?;
-    let mut sid: Option<String> = None;
-    let mut cwd: Option<String> = None;
-    let mut created_at: Option<i64> = None;
-    let mut first_user: Option<String> = None;
-
-    for line in &head {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if created_at.is_none() {
-            created_at = v.get("timestamp").and_then(ts_ms);
-        }
-        let ty = v.get("type").and_then(Value::as_str);
-        if ty == Some("session_meta") {
-            if let Some(payload) = v.get("payload") {
-                if is_codex_subagent(payload) {
-                    return None;
-                }
-                if sid.is_none() {
-                    sid = payload
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                }
-                if cwd.is_none() {
-                    cwd = payload
-                        .get("cwd")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                }
-                if created_at.is_none() {
-                    created_at = payload.get("timestamp").and_then(ts_ms);
-                }
-            }
-        }
-        if first_user.is_none() && ty == Some("response_item") {
-            if let Some(payload) = v.get("payload") {
-                if payload.get("type").and_then(Value::as_str) == Some("message")
-                    && payload.get("role").and_then(Value::as_str) == Some("user")
-                {
-                    let text = payload.get("content").map(text_of).unwrap_or_default();
-                    if !is_ignored_user_text(&text) {
-                        first_user = Some(truncate_title(&text));
-                    }
-                }
-            }
-        }
-        if sid.is_some() && cwd.is_some() && created_at.is_some() && first_user.is_some() {
-            break;
-        }
-    }
-
-    let mut last_active: Option<i64> = None;
-    for line in tail.iter().rev() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if let Some(t) = v.get("timestamp").and_then(ts_ms) {
-            last_active = Some(t);
-            break;
-        }
-    }
-
-    let sid = sid
-        .or_else(|| file_stem_string(path).and_then(|s| infer_uuid_from_stem(&s)))
-        .or_else(|| file_stem_string(path))?;
-    let raw_title = titles
-        .get(&sid)
-        .map(|t| truncate_title(t))
-        .or(first_user)
-        .unwrap_or_else(|| {
-            cwd.as_deref()
-                .and_then(path_basename)
-                .unwrap_or_else(|| "未命名会话".to_string())
-        });
-    let last_active_at = last_active.unwrap_or_else(|| mtime_ms(path));
-    let created_at = created_at.unwrap_or(last_active_at);
-
-    Some(Scanned {
-        tool: "codex",
-        sid: sid.clone(),
-        raw_title,
-        project_dir: cwd,
-        created_at,
-        last_active_at,
-        resume_command: Some(format!("codex resume {sid}")),
-        read_path: path.to_path_buf(),
-        move_paths: vec![path.to_path_buf()],
-    })
-}
-
-fn scan_codex(env: &AgentEnv, out: &mut Vec<Scanned>) {
-    let titles = load_codex_titles(&env.codex.join("session_index.jsonl"));
-    let mut files = Vec::new();
-    collect_codex_files(&env.codex.join("sessions"), &mut files);
-    collect_codex_files(&env.codex.join("archived_sessions"), &mut files);
-    for path in files {
-        if let Some(s) = parse_codex_file(&path, &titles) {
-            out.push(s);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Gemini CLI
-// ---------------------------------------------------------------------------
 
 /// 把 Gemini 会话文件还原成 `{sessionId, startTime, lastUpdated, messages: [...]}`：
 /// 旧版 `.json` 本身就是该对象；新版 `.jsonl` 按 Gemini CLI 的回放语义还原
@@ -1285,177 +386,6 @@ fn scan_copilot(env: &AgentEnv, out: &mut Vec<Scanned>) {
 // 其余工具（对齐 cc-switch 工具矩阵）：SQLite / JSONL / JSON 会话来源
 // ---------------------------------------------------------------------------
 
-fn open_sqlite_ro(path: &Path) -> Result<Connection, String> {
-    Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| format!("打开数据库失败（{}）：{e}", path.display()))
-}
-
-fn sqlite_has_table(conn: &Connection, table: &str) -> bool {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-        [table],
-        |row| row.get::<_, bool>(0),
-    )
-    .unwrap_or(false)
-}
-
-fn sqlite_table_columns(conn: &Connection, table: &str) -> Vec<String> {
-    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
-        return Vec::new();
-    };
-    rows.flatten().collect()
-}
-
-fn read_json_file(path: &Path) -> Option<Value> {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-}
-
-fn is_db_file(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some("db" | "sqlite" | "sqlite3")
-    )
-}
-
-/// 把查询结果转成 JSON 对象数组（SQLite 动态列）。
-fn query_json_rows<P: rusqlite::Params>(conn: &Connection, sql: &str, params: P) -> Vec<Value> {
-    let Ok(mut stmt) = conn.prepare(sql) else {
-        return Vec::new();
-    };
-    let cols: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
-    let mapped = stmt.query_map(params, |row| {
-        let mut map = serde_json::Map::new();
-        for (i, name) in cols.iter().enumerate() {
-            let value = match row.get_ref(i) {
-                Ok(rusqlite::types::ValueRef::Null) => Value::Null,
-                Ok(rusqlite::types::ValueRef::Integer(n)) => json!(n),
-                Ok(rusqlite::types::ValueRef::Real(f)) => json!(f),
-                Ok(rusqlite::types::ValueRef::Text(b)) => {
-                    Value::String(String::from_utf8_lossy(b).into_owned())
-                }
-                Ok(rusqlite::types::ValueRef::Blob(_)) | Err(_) => Value::Null,
-            };
-            map.insert(name.clone(), value);
-        }
-        Ok(Value::Object(map))
-    });
-    match mapped {
-        Ok(rows) => rows.flatten().collect(),
-        Err(_) => Vec::new(),
-    }
-}
-
-/// 解压 zstd（支持多个串联 frame，供 DSH / OpenClaw 会话使用）。
-fn zstd_decode(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let mut output = Vec::new();
-    let mut offset = 0usize;
-    while offset < bytes.len() {
-        let frame = &bytes[offset..];
-        let size = match zstd::zstd_safe::find_frame_compressed_size(frame) {
-            Ok(size) => size,
-            Err(_) if frame.len() < 4 || frame.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) => break,
-            Err(_) => return Err("无效的 zstd 数据帧".to_string()),
-        };
-        if size == 0 || offset + size > bytes.len() {
-            break;
-        }
-        let mut decoder =
-            zstd::stream::read::Decoder::new(&frame[..size]).map_err(|e| e.to_string())?;
-        decoder.read_to_end(&mut output).map_err(|e| e.to_string())?;
-        offset += size;
-    }
-    Ok(output)
-}
-
-/// 递归收集指定文件名（限制深度）。
-fn collect_files_named(dir: &Path, name: &str, depth: usize, out: &mut Vec<PathBuf>) {
-    if depth == 0 {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_files_named(&path, name, depth - 1, out);
-        } else if path.file_name().and_then(|n| n.to_str()) == Some(name) {
-            out.push(path);
-        }
-    }
-}
-
-/// 从字符串 / 内容块数组提取可读文本：正文块保留，工具调用折成一行标记。
-fn dialog_text_of(content: &Value) -> String {
-    match content {
-        Value::String(s) => s.clone(),
-        Value::Array(items) => {
-            let mut parts: Vec<String> = Vec::new();
-            for item in items {
-                if let Some(s) = item.as_str() {
-                    if !s.trim().is_empty() {
-                        parts.push(s.to_string());
-                    }
-                    continue;
-                }
-                match item.get("type").and_then(Value::as_str) {
-                    Some("text" | "input_text" | "output_text") => {
-                        if let Some(t) = item.get("text").and_then(Value::as_str) {
-                            if !t.trim().is_empty() {
-                                parts.push(t.to_string());
-                            }
-                        }
-                    }
-                    Some("toolCall" | "tool_use" | "tool_call" | "tool-call") => {
-                        let name = item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("tool");
-                        parts.push(format!("[工具调用] {name}"));
-                    }
-                    _ => {}
-                }
-            }
-            parts.join("\n\n")
-        }
-        Value::Object(map) => map
-            .get("text")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| map.get("content").map(dialog_text_of))
-            .unwrap_or_default(),
-        _ => String::new(),
-    }
-}
-
-/// 推入一条对话消息：用户消息做清理与注入过滤，助手消息保留原文。
-fn push_dialog(out: &mut Vec<Value>, role: &str, text: &str, ts: i64) {
-    match role {
-        "user" => {
-            let cleaned = clean_user_text(text);
-            if cleaned.trim().is_empty() || is_ignored_user_text(&cleaned) {
-                return;
-            }
-            out.push(json!({ "role": "user", "text": cleaned, "timestamp": ts }));
-        }
-        "assistant" => {
-            if text.trim().is_empty() {
-                return;
-            }
-            out.push(json!({ "role": "assistant", "text": text, "timestamp": ts }));
-        }
-        _ => {}
-    }
-}
-
 fn clean_user_title(raw: &str) -> Option<String> {
     let cleaned = clean_user_text(raw);
     let trimmed = cleaned.trim();
@@ -1663,36 +593,6 @@ fn load_pi_messages(path: &Path, omp: bool) -> Result<Vec<Value>, String> {
 // ---------------------------------------------------------------------------
 // OpenCode（旧版 JSON storage + SQLite v1 / v2）
 // ---------------------------------------------------------------------------
-
-fn opencode_parts_text(parts: &[Value]) -> String {
-    let mut chunks: Vec<String> = Vec::new();
-    for part in parts {
-        match part.get("type").and_then(Value::as_str) {
-            Some("text") => {
-                if part.get("synthetic").and_then(Value::as_bool) == Some(true)
-                    || part.get("ignored").and_then(Value::as_bool) == Some(true)
-                {
-                    continue;
-                }
-                if let Some(text) = part.get("text").and_then(Value::as_str) {
-                    if !text.trim().is_empty() {
-                        chunks.push(text.to_string());
-                    }
-                }
-            }
-            Some("tool") => {
-                let name = part
-                    .get("tool")
-                    .or_else(|| part.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool");
-                chunks.push(format!("[工具调用] {name}"));
-            }
-            _ => {}
-        }
-    }
-    chunks.join("\n\n")
-}
 
 fn opencode_db_scanned(row: &Value, db: &Path) -> Option<Scanned> {
     let sid = row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?.to_string();
@@ -3224,124 +2124,6 @@ fn load_grok_messages(path: &Path) -> Result<Vec<Value>, String> {
 // ZCode（~/.zcode/cli/db/db.sqlite）
 // ---------------------------------------------------------------------------
 
-fn scan_zcode(env: &AgentEnv, out: &mut Vec<Scanned>) {
-    let db = env.zcode.join("cli").join("db").join("db.sqlite");
-    if !db.is_file() {
-        return;
-    }
-    let Ok(conn) = open_sqlite_ro(&db) else {
-        return;
-    };
-    if !sqlite_has_table(&conn, "session") {
-        return;
-    }
-    let rows = query_json_rows(
-        &conn,
-        "SELECT id, title, directory, time_created, time_updated, parent_id FROM session \
-         WHERE time_deleted IS NULL \
-         AND ((parent_id IS NULL AND task_type = 'interactive') \
-              OR task_type IN ('fork', 'workflow_parent')) \
-         ORDER BY time_updated DESC",
-        (),
-    );
-    for row in rows {
-        let Some(sid) = row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let dir = row
-            .get("directory")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let title = row
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let raw_title = title
-            .or_else(|| dir.as_deref().and_then(path_basename))
-            .unwrap_or_else(|| sid.to_string());
-        let created = row
-            .get("time_created")
-            .and_then(Value::as_i64)
-            .map(normalize_ts)
-            .unwrap_or(0);
-        let updated = row
-            .get("time_updated")
-            .and_then(Value::as_i64)
-            .map(normalize_ts)
-            .unwrap_or(created);
-        out.push(Scanned {
-            tool: "zcode",
-            sid: sid.to_string(),
-            raw_title,
-            project_dir: dir,
-            created_at: created,
-            last_active_at: updated.max(created),
-            resume_command: None,
-            read_path: db.clone(),
-            move_paths: Vec::new(),
-        });
-    }
-}
-
-fn load_zcode_messages(sid: &str, path: &Path) -> Result<Vec<Value>, String> {
-    let conn = open_sqlite_ro(path)?;
-    if !sqlite_has_table(&conn, "message") {
-        return Ok(Vec::new());
-    }
-    let rows = query_json_rows(
-        &conn,
-        "SELECT id, sequence, data FROM message WHERE session_id = ?1 \
-         AND json_valid(data) AND json_extract(data, '$.role') IN ('user', 'assistant') \
-         ORDER BY sequence",
-        rusqlite::params![sid],
-    );
-    let has_parts = sqlite_has_table(&conn, "part");
-    let mut out = Vec::new();
-    for row in rows {
-        let Some(message_id) = row.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let data = row.get("data").and_then(Value::as_str).unwrap_or("");
-        let Ok(info) = serde_json::from_str::<Value>(data) else {
-            continue;
-        };
-        let role = info.get("role").and_then(Value::as_str).unwrap_or("user").to_string();
-        let ts = info
-            .pointer("/time/created")
-            .and_then(Value::as_i64)
-            .map(normalize_ts)
-            .unwrap_or(0);
-        let parts = if has_parts {
-            query_json_rows(
-                &conn,
-                "SELECT data FROM part WHERE message_id = ?1 AND session_id = ?2 ORDER BY sequence",
-                rusqlite::params![message_id, sid],
-            )
-            .into_iter()
-            .filter_map(|p| {
-                p.get("data")
-                    .and_then(Value::as_str)
-                    .and_then(|d| serde_json::from_str::<Value>(d).ok())
-            })
-            .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let text = opencode_parts_text(&parts);
-        push_dialog(&mut out, &role, &text, ts);
-    }
-    Ok(out)
-}
-
-// ---------------------------------------------------------------------------
-// SQLite 型来源的彻底删除（尽力删除库内记录；调用方已先备份并会保留隐藏标记）
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // 平台适配器表：每个会话工具的「差异」集中声明在这一处
 // ---------------------------------------------------------------------------
 //
@@ -3363,12 +2145,14 @@ struct AgentAdapter {
 
 // ---- 扫描包装（统一成 fn(&AgentEnv, &mut Vec<Scanned>)）----
 fn scan_claude_code(env: &AgentEnv, out: &mut Vec<Scanned>) {
-    scan_claude_projects(&env.claude.join("projects"), "claude-code", "claude", out);
+    claude_code::scan_projects(&env.claude.join("projects"), "claude-code", "claude", out);
 }
 fn scan_qoder(env: &AgentEnv, out: &mut Vec<Scanned>) {
-    scan_claude_projects(&env.qoder.join("projects"), "qoder-cli", "qodercli", out);
-    scan_claude_projects(&env.qoder_cn.join("projects"), "qoder-cli", "qoderclicn", out);
+    claude_code::scan_projects(&env.qoder.join("projects"), "qoder-cli", "qodercli", out);
+    claude_code::scan_projects(&env.qoder_cn.join("projects"), "qoder-cli", "qoderclicn", out);
 }
+fn scan_codex(env: &AgentEnv, out: &mut Vec<Scanned>) { codex::rollout::scan(env, out); }
+fn scan_zcode(env: &AgentEnv, out: &mut Vec<Scanned>) { zcode::scan(env, out); }
 fn scan_pi_default(env: &AgentEnv, out: &mut Vec<Scanned>) {
     scan_pi_dir(&env.pi.join("sessions"), "pi", false, out);
 }
@@ -3377,8 +2161,8 @@ fn scan_omp_default(env: &AgentEnv, out: &mut Vec<Scanned>) {
 }
 
 // ---- 正文读取包装（统一成 fn(&str, &Path)）----
-fn load_claude(_: &str, p: &Path) -> Result<Vec<Value>, String> { load_claude_messages(p) }
-fn load_codex_ad(_: &str, p: &Path) -> Result<Vec<Value>, String> { load_codex_messages(p) }
+fn load_claude(_: &str, p: &Path) -> Result<Vec<Value>, String> { claude_code::load_messages(p) }
+fn load_codex_ad(_: &str, p: &Path) -> Result<Vec<Value>, String> { codex::rollout::load_messages(p) }
 fn load_gemini_ad(_: &str, p: &Path) -> Result<Vec<Value>, String> { load_gemini_messages(p) }
 fn load_copilot_ad(_: &str, p: &Path) -> Result<Vec<Value>, String> { load_copilot_messages(p) }
 fn load_pi_ad(_: &str, p: &Path) -> Result<Vec<Value>, String> { load_pi_messages(p, false) }
@@ -3391,7 +2175,7 @@ fn load_opencode_ad(sid: &str, p: &Path) -> Result<Vec<Value>, String> { load_op
 fn load_openclaw_ad(sid: &str, p: &Path) -> Result<Vec<Value>, String> { load_openclaw_messages(sid, p) }
 fn load_hermes_ad(sid: &str, p: &Path) -> Result<Vec<Value>, String> { load_hermes_messages(sid, p) }
 fn load_mcode_ad(sid: &str, p: &Path) -> Result<Vec<Value>, String> { load_mcode_messages(sid, p) }
-fn load_zcode_ad(sid: &str, p: &Path) -> Result<Vec<Value>, String> { load_zcode_messages(sid, p) }
+fn load_zcode_ad(sid: &str, p: &Path) -> Result<Vec<Value>, String> { zcode::load_messages(sid, p) }
 
 // ---- 库内记录删除（SQLite 型来源）----
 /// 对 `specs` 里每条 (SQL, table) 执行 `DELETE ... WHERE <col> = ?1`（sid），表不存在则跳过。
@@ -3409,13 +2193,7 @@ fn delete_rows_where_session(path: &Path, sid: &str, specs: &[(&str, &str)]) -> 
 }
 
 fn del_none(_sid: &str, _path: &Path) -> Result<(), String> { Ok(()) }
-fn del_zcode(sid: &str, path: &Path) -> Result<(), String> {
-    delete_rows_where_session(path, sid, &[
-        ("DELETE FROM part WHERE session_id = ?1", "part"),
-        ("DELETE FROM message WHERE session_id = ?1", "message"),
-        ("DELETE FROM session WHERE id = ?1", "session"),
-    ])
-}
+fn del_zcode(sid: &str, path: &Path) -> Result<(), String> { zcode::delete_native(sid, path) }
 fn del_mcode(sid: &str, path: &Path) -> Result<(), String> {
     delete_rows_where_session(path, sid, &[
         ("DELETE FROM local_runtime_message_rows WHERE session_id = ?1", "local_runtime_message_rows"),
@@ -3767,182 +2545,17 @@ pub(crate) fn update_with_env(env: &AgentEnv, tool: &str, sid: &str, patch: &Val
 ///   重命名会写回工具自己的存储；
 /// - `overlay`：没有标题字段（标题由首条提问或目录名派生），只能保存在 Nexum 本地覆盖层。
 pub fn title_write_mode(tool: &str) -> &'static str {
-    match tool {
-        "claude-code" | "qoder-cli" | "codex" | "copilot-cli" | "opencode" | "openclaw"
-        | "hermes" | "pi" | "omp" | "mcode" | "kimi" | "grokbuild" | "zcode" => "native",
-        _ => "overlay",
-    }
-}
-
-/// 在 JSONL 文件末尾追加一条记录（保留既有内容；缺少结尾换行时补一个）。
-fn append_jsonl_value(path: &Path, value: &Value) -> Result<(), String> {
-    let mut text = fs::read(path)
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default();
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    let line = serde_json::to_string(value).map_err(|e| format!("序列化会话记录失败：{e}"))?;
-    text.push_str(&line);
-    text.push('\n');
-    durable_write_str(path, &text).map_err(|e| format!("写入 {} 失败：{e}", path.display()))
-}
-
-/// 逐行过滤 JSONL：闭包返回 true 的行被移除，其余行原样保留。
-fn remove_jsonl_lines<F>(path: &Path, mut f: F) -> Result<usize, String>
-where
-    F: FnMut(&serde_json::Map<String, Value>) -> bool,
-{
-    let text = read_text(path)?;
-    let mut out = String::with_capacity(text.len());
-    let mut removed = 0usize;
-    for seg in text.split_inclusive('\n') {
-        let line = seg.strip_suffix('\n').unwrap_or(seg);
-        let clean = line.strip_suffix('\r').unwrap_or(line);
-        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(clean) {
-            if f(&obj) {
-                removed += 1;
-                continue;
-            }
-        }
-        out.push_str(seg);
-    }
-    if removed > 0 {
-        durable_write_str(path, &out).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
-    }
-    Ok(removed)
-}
-
-/// Claude Code / Qoder CLI：JSONL 的 `custom-title` 记录（追加新记录；清除时移除既有记录）。
-fn apply_claude_title(s: &Scanned, title: Option<&str>) -> Result<Vec<String>, String> {
-    match title {
-        Some(t) => {
-            append_jsonl_value(
-                &s.read_path,
-                &json!({ "type": "custom-title", "customTitle": t, "sessionId": s.sid }),
-            )?;
-            Ok(vec!["已追加 custom-title 记录到会话文件".to_string()])
-        }
-        None => {
-            let n = remove_jsonl_lines(&s.read_path, |obj| {
-                obj.get("type").and_then(Value::as_str) == Some("custom-title")
-            })?;
-            if n == 0 {
-                Ok(vec!["会话文件里没有自定义标题记录，保持默认标题".to_string()])
-            } else {
-                Ok(vec![format!("已移除 {n} 条 custom-title 记录")])
-            }
-        }
-    }
-}
-
-/// Pi / Oh My Pi：JSONL 的 `session_info` 记录（Oh My Pi 旧格式的 `title` 记录一并清理）。
-fn apply_pi_title(s: &Scanned, omp: bool, title: Option<&str>) -> Result<Vec<String>, String> {
-    match title {
-        Some(t) => {
-            append_jsonl_value(&s.read_path, &json!({ "type": "session_info", "name": t }))?;
-            Ok(vec!["已追加 session_info 记录到会话文件".to_string()])
-        }
-        None => {
-            let n = remove_jsonl_lines(&s.read_path, |obj| {
-                let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
-                kind == "session_info" || (omp && kind == "title")
-            })?;
-            if n == 0 {
-                Ok(vec!["会话文件里没有自定义标题记录，保持默认标题".to_string()])
-            } else {
-                Ok(vec![format!("已移除 {n} 条标题记录")])
-            }
-        }
-    }
-}
-
-/// Codex：`~/.codex/session_index.jsonl` 里的 `thread_name`（没有记录时追加一行）。
-fn apply_codex_title(env: &AgentEnv, s: &Scanned, title: Option<&str>) -> Result<Vec<String>, String> {
-    let index = env.codex.join("session_index.jsonl");
-    let text = fs::read_to_string(&index).unwrap_or_default();
-    let mut out = String::with_capacity(text.len() + 128);
-    let mut updated = 0usize;
-    for seg in text.split_inclusive('\n') {
-        let line = seg.strip_suffix('\n').unwrap_or(seg);
-        let clean = line.strip_suffix('\r').unwrap_or(line);
-        let parsed = serde_json::from_str::<Value>(clean).ok();
-        if let Some(Value::Object(mut obj)) = parsed {
-            if obj.get("id").and_then(Value::as_str) == Some(s.sid.as_str()) {
-                let dirty = match title {
-                    Some(t) => {
-                        obj.insert("thread_name".to_string(), Value::String(t.to_string()));
-                        true
-                    }
-                    None => obj.remove("thread_name").is_some(),
-                };
-                if dirty {
-                    let dumped = serde_json::to_string(&Value::Object(obj))
-                        .map_err(|e| format!("序列化 Codex 会话索引失败：{e}"))?;
-                    out.push_str(&dumped);
-                    if seg.ends_with('\n') {
-                        out.push('\n');
-                    }
-                    updated += 1;
-                    continue;
-                }
-            }
-        }
-        out.push_str(seg);
-    }
-    if updated == 0 {
-        let Some(t) = title else {
-            return Ok(vec!["session_index.jsonl 里没有该会话的标题记录，保持默认标题".to_string()]);
-        };
-        if let Some(dir) = index.parent() {
-            fs::create_dir_all(dir).map_err(|e| format!("创建 Codex 配置目录失败：{e}"))?;
-        }
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        let record = json!({ "id": s.sid, "thread_name": t });
-        out.push_str(&serde_json::to_string(&record).map_err(|e| e.to_string())?);
-        out.push('\n');
-        durable_write_str(&index, &out).map_err(|e| format!("写入 session_index.jsonl 失败：{e}"))?;
-        return Ok(vec!["已追加 session_index.jsonl 的标题记录".to_string()]);
-    }
-    durable_write_str(&index, &out).map_err(|e| format!("写入 session_index.jsonl 失败：{e}"))?;
-    Ok(vec![match title {
-        Some(_) => format!("已更新 session_index.jsonl 的 {updated} 条标题记录"),
-        None => format!("已清除 session_index.jsonl 的 {updated} 条标题记录"),
-    }])
+    crate::platforms::registry::title_write_mode(tool)
 }
 
 /// Codex：`~/.codex/session_index.jsonl` 中移除某个会话的索引行（软删 / 彻底删除 / 迁移回滚时同步清理）。
 pub(crate) fn remove_codex_title_index(index: &Path, sid: &str) -> Result<usize, String> {
-    remove_jsonl_lines(index, |obj| obj.get("id").and_then(Value::as_str) == Some(sid))
+    codex::index::remove_title_index(index, sid)
 }
 
 /// Codex：回收站恢复时把标题记录补回 `session_index.jsonl`（已有则不重复追加）。
 fn append_codex_title_index(index: &Path, sid: &str, title: &str) -> Result<(), String> {
-    let text = fs::read_to_string(index).unwrap_or_default();
-    let exists = text.lines().any(|line| {
-        serde_json::from_str::<Value>(line.trim())
-            .ok()
-            .and_then(|v| v.get("id").and_then(Value::as_str).map(str::to_string))
-            == Some(sid.to_string())
-    });
-    if exists {
-        return Ok(());
-    }
-    if let Some(parent) = index.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建 Codex 配置目录失败：{e}"))?;
-    }
-    let mut out = text;
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
-    }
-    out.push_str(
-        &serde_json::to_string(&json!({ "id": sid, "thread_name": title }))
-            .map_err(|e| format!("序列化 Codex 会话索引失败：{e}"))?,
-    );
-    out.push('\n');
-    durable_write_str(index, &out).map_err(|e| format!("写入 session_index.jsonl 失败：{e}"))
+    codex::index::append_title_index(index, sid, title)
 }
 
 /// 备份并清理 Codex 的 session_index.jsonl 标题记录（备份受全局备份开关控制）。
@@ -4281,26 +2894,25 @@ fn apply_grok_title(s: &Scanned, title: Option<&str>) -> Result<Vec<String>, Str
     }])
 }
 
-/// ZCode：SQLite `session.title`。
-fn apply_zcode_title(s: &Scanned, title: Option<&str>) -> Result<Vec<String>, String> {
-    let ok = sqlite_set_column(
-        &s.read_path,
-        "session",
-        "title",
-        "id",
-        &s.sid,
-        title.unwrap_or(""),
-    )?;
-    if !ok {
-        return match title {
-            Some(_) => Err("未能更新 ZCode 的 session.title（列不存在或未找到该会话记录）".to_string()),
-            None => Ok(vec!["没有找到 ZCode 原生标题记录，保持默认标题".to_string()]),
-        };
+/// Pi / Oh My Pi：JSONL 的 `session_info` 记录（Oh My Pi 旧格式的 `title` 记录一并清理）。
+fn apply_pi_title(s: &Scanned, omp: bool, title: Option<&str>) -> Result<Vec<String>, String> {
+    match title {
+        Some(t) => {
+            append_jsonl_value(&s.read_path, &json!({ "type": "session_info", "name": t }))?;
+            Ok(vec!["已追加 session_info 记录到会话文件".to_string()])
+        }
+        None => {
+            let n = remove_jsonl_lines(&s.read_path, |obj| {
+                let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+                kind == "session_info" || (omp && kind == "title")
+            })?;
+            if n == 0 {
+                Ok(vec!["会话文件里没有自定义标题记录，保持默认标题".to_string()])
+            } else {
+                Ok(vec![format!("已移除 {n} 条标题记录")])
+            }
+        }
     }
-    Ok(vec![match title {
-        Some(_) => "已更新 session.title".to_string(),
-        None => "已清除 session.title".to_string(),
-    }])
 }
 
 fn apply_title_change(
@@ -4309,8 +2921,8 @@ fn apply_title_change(
     title: Option<&str>,
 ) -> Result<Option<Vec<String>>, String> {
     match s.tool {
-        "claude-code" | "qoder-cli" => apply_claude_title(s, title).map(Some),
-        "codex" => apply_codex_title(env, s, title).map(Some),
+        "claude-code" | "qoder-cli" => claude_code::apply_title(s, title).map(Some),
+        "codex" => codex::index::apply_title(env, s, title).map(Some),
         "copilot-cli" => apply_copilot_title(s, title).map(Some),
         "pi" => apply_pi_title(s, false, title).map(Some),
         "omp" => apply_pi_title(s, true, title).map(Some),
@@ -4320,7 +2932,7 @@ fn apply_title_change(
         "mcode" => apply_mcode_title(s, title).map(Some),
         "kimi" => apply_kimi_title(s, title).map(Some),
         "grokbuild" => apply_grok_title(s, title).map(Some),
-        "zcode" => apply_zcode_title(s, title).map(Some),
+        "zcode" => zcode::apply_title(s, title).map(Some),
         _ => Ok(None),
     }
 }
@@ -4467,225 +3079,10 @@ fn same_workspace(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
-fn durable_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let tmp = path.with_file_name(format!("{file_name}.tmp-{}", uuid::Uuid::new_v4().simple()));
-    fs::write(&tmp, bytes).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
-    if fs::rename(&tmp, path).is_err() {
-        let _ = fs::remove_file(&tmp);
-        fs::write(path, bytes).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
-    }
-    Ok(())
-}
-
-/// 按行改写 JSONL 文本，返回 `(新文本, 改写行数)`；调用方决定按明文还是压缩写回。
-/// 闭包返回 true 表示该行已改动（重新序列化写回）；解析失败的行原样保留。
-fn rewrite_jsonl_content<F>(text: &str, mut f: F) -> Result<(String, usize), String>
-where
-    F: FnMut(&mut serde_json::Map<String, Value>) -> bool,
-{
-    let mut out = String::with_capacity(text.len() + 64);
-    let mut changed = 0usize;
-    for seg in text.split_inclusive('\n') {
-        let (line, has_nl) = match seg.strip_suffix('\n') {
-            Some(l) => (l, true),
-            None => (seg, false),
-        };
-        let clean = line.strip_suffix('\r').unwrap_or(line);
-        let mut wrote = false;
-        if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(clean) {
-            if f(&mut obj) {
-                let text = serde_json::to_string(&Value::Object(obj))
-                    .map_err(|e| format!("序列化会话记录失败：{e}"))?;
-                out.push_str(&text);
-                if has_nl {
-                    out.push('\n');
-                }
-                changed += 1;
-                wrote = true;
-            }
-        }
-        if !wrote {
-            out.push_str(seg);
-        }
-    }
-    Ok((out, changed))
-}
-
-fn rewrite_jsonl_lines<F>(path: &Path, f: F) -> Result<usize, String>
-where
-    F: FnMut(&mut serde_json::Map<String, Value>) -> bool,
-{
-    let text = read_text(path)?;
-    let (out, changed) = rewrite_jsonl_content(&text, f)?;
-    if changed > 0 {
-        durable_write_str(path, &out).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
-    }
-    Ok(changed)
-}
-
-/// Codex rollout 改写：原文件是 `.jsonl.zst` 时保持 zstd 压缩格式写回，避免 Codex 自身无法读取。
-fn rewrite_codex_jsonl_lines<F>(path: &Path, f: F) -> Result<usize, String>
-where
-    F: FnMut(&mut serde_json::Map<String, Value>) -> bool,
-{
-    let text = read_codex_rollout_text(path)?;
-    let (out, changed) = rewrite_jsonl_content(&text, f)?;
-    if changed > 0 {
-        if codex_zstd_path(path) {
-            let compressed = zstd::stream::encode_all(out.as_bytes(), 1)
-                .map_err(|e| format!("压缩会话记录失败：{e}"))?;
-            durable_write_bytes(path, &compressed)?;
-        } else {
-            durable_write_str(path, &out)
-                .map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
-        }
-    }
-    Ok(changed)
-}
-
-fn sqlite_has_column(conn: &Connection, table: &str, col: &str) -> bool {
-    sqlite_table_columns(conn, table)
-        .iter()
-        .any(|c| c.eq_ignore_ascii_case(col))
-}
-
-/// 在第三方 SQLite 里更新某表某一列（表 / 列不存在时跳过，返回是否更新到行）。
-/// 返回 `false` 表示没有真正改写任何记录（表或列缺失 / 未找到会话行），调用方必须按失败处理而不是当作成功。
-fn sqlite_set_column(
-    path: &Path,
-    table: &str,
-    col: &str,
-    id_col: &str,
-    id: &str,
-    value: &str,
-) -> Result<bool, String> {
-    if !path.is_file() {
-        return Ok(false);
-    }
-    let conn = Connection::open(path).map_err(|e| format!("打开数据库失败：{e}"))?;
-    if !sqlite_has_table(&conn, table) || !sqlite_has_column(&conn, table, col) {
-        return Ok(false);
-    }
-    let n = conn
-        .execute(
-            &format!("UPDATE {table} SET {col} = ?1 WHERE {id_col} = ?2"),
-            rusqlite::params![value, id],
-        )
-        .map_err(|e| format!("更新 {table}.{col} 失败：{e}"))?;
-    Ok(n > 0)
-}
-
-/// 各工具按工作目录分桶存放会话目录时的完整编码（非字母数字 → `-`，Claude Code / Qoder CLI 口径）。
-fn project_slug(dir: &str) -> String {
-    dir.trim()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
-}
-
 fn sha256_hex(text: &str) -> String {
     use sha2::{Digest, Sha256};
     let out = Sha256::digest(text.as_bytes());
     out.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Claude Code / Qoder CLI：改写所有记录里的 `cwd`，并把会话文件与同名侧目录搬到新工作目录对应的
-/// `projects/<encoded>/` 桶里（该桶承载真实工具按目录查找会话的逻辑）。
-///
-/// 先把目标桶的主文件 / 侧目录冲突全部预检完，再改写 JSONL、最后搬移；任何冲突都在写入前报错，
-/// 侧目录搬移失败时把已搬走的主文件搬回原处，避免留下半完成状态。
-/// 目标桶 / 目标文件 / 侧目录搬移计划。
-type MovePlan = (PathBuf, PathBuf, Option<(PathBuf, PathBuf)>);
-
-fn apply_claude_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
-    let mut notes = Vec::new();
-    let src = &s.read_path;
-    let mut move_plan: Option<MovePlan> = None;
-    if let Some(root) = src
-        .ancestors()
-        .find(|a| a.file_name().and_then(|n| n.to_str()) == Some("projects"))
-        .map(Path::to_path_buf)
-    {
-        let dest_dir = root.join(project_slug(new_dir));
-        let dest = dest_dir.join(src.file_name().unwrap_or_default());
-        if dest != *src {
-            if dest.exists() {
-                return Err(format!("目标目录下已存在同名会话文件：{}", dest.display()));
-            }
-            let mut side_plan: Option<(PathBuf, PathBuf)> = None;
-            if let Some(stem) = src.file_stem().and_then(|x| x.to_str()) {
-                if let Some(side_src) = src.parent().map(|p| p.join(stem)).filter(|p| p.is_dir()) {
-                    let side_dest = dest_dir.join(stem);
-                    if side_dest.exists() {
-                        return Err(format!(
-                            "目标目录下已存在同名会话侧目录：{}",
-                            side_dest.display()
-                        ));
-                    }
-                    side_plan = Some((side_src, side_dest));
-                }
-            }
-            move_plan = Some((dest_dir, dest, side_plan));
-        }
-    }
-
-    let n = rewrite_jsonl_lines(src, |obj| {
-        let mut dirty = false;
-        if obj.get("cwd").is_some_and(Value::is_string) {
-            obj.insert("cwd".to_string(), Value::String(new_dir.to_string()));
-            dirty = true;
-        }
-        if obj.get("relocatedCwd").is_some_and(Value::is_string) {
-            obj.insert("relocatedCwd".to_string(), Value::String(new_dir.to_string()));
-            dirty = true;
-        }
-        dirty
-    })?;
-    if n == 0 {
-        return Err("会话记录里没有可更新的 cwd / relocatedCwd 字段".to_string());
-    }
-    notes.push(format!("已改写 {n} 条记录的 cwd"));
-
-    if let Some((dest_dir, dest, side_plan)) = move_plan {
-        fs::create_dir_all(&dest_dir).map_err(|e| format!("创建目标目录失败：{e}"))?;
-        move_path(src, &dest)?;
-        notes.push(format!("会话文件已移至 {}", dest.display()));
-        if let Some((side_src, side_dest)) = side_plan {
-            if let Err(e) = move_path(&side_src, &side_dest) {
-                // 侧目录搬移失败：把主文件搬回原处，避免留下半完成状态。
-                let _ = move_path(&dest, src);
-                return Err(e);
-            }
-            notes.push(format!("会话侧目录已移至 {}", side_dest.display()));
-        }
-    }
-    Ok(notes)
-}
-
-/// Codex：改写 rollout 记录里 `session_meta.payload.cwd` 等 cwd 字段。
-fn apply_codex_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
-    let n = rewrite_codex_jsonl_lines(&s.read_path, |obj| {
-        let mut dirty = false;
-        if obj.get("cwd").is_some_and(Value::is_string) {
-            obj.insert("cwd".to_string(), Value::String(new_dir.to_string()));
-            dirty = true;
-        }
-        if let Some(payload) = obj.get_mut("payload").and_then(Value::as_object_mut) {
-            if payload.get("cwd").is_some_and(Value::is_string) {
-                payload.insert("cwd".to_string(), Value::String(new_dir.to_string()));
-                dirty = true;
-            }
-        }
-        dirty
-    })?;
-    if n == 0 {
-        return Err("Codex 会话记录里没有可更新的 cwd / payload.cwd 字段".to_string());
-    }
-    Ok(vec![format!("已改写 {n} 条记录的 cwd")])
 }
 
 /// Gemini CLI：workspace 由 `.project_root` 决定，并把会话聊天文件搬到 sha256(新目录) 对应的桶。
@@ -4986,17 +3383,6 @@ fn apply_mcode_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, Stri
     Ok(vec!["已更新 local_runtime_sessions.workspace_dir".to_string()])
 }
 
-/// ZCode：SQLite `session.directory`。
-fn apply_zcode_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
-    let ok = sqlite_set_column(&s.read_path, "session", "directory", "id", &s.sid, new_dir)?;
-    if !ok {
-        return Err(
-            "未能更新 ZCode 的 session.directory（表或列不存在，或未找到该会话记录）".to_string(),
-        );
-    }
-    Ok(vec!["已更新 session.directory".to_string()])
-}
-
 /// Kimi Code：改写会话目录内 `state.json` 的 cwd / workDir / custom.cwd（目录位置不变）。
 fn apply_kimi_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
     // Kimi 的 read_path 是 `<会话目录>/agents/main/wire.jsonl`，会话目录本身在 move_paths 里。
@@ -5112,8 +3498,8 @@ fn apply_grok_workspace(s: &Scanned, new_dir: &str) -> Result<Vec<String>, Strin
 
 fn apply_workspace_change(env: &AgentEnv, s: &Scanned, new_dir: &str) -> Result<Vec<String>, String> {
     match s.tool {
-        "claude-code" | "qoder-cli" => apply_claude_workspace(s, new_dir),
-        "codex" => apply_codex_workspace(s, new_dir),
+        "claude-code" | "qoder-cli" => claude_code::apply_workspace(s, new_dir),
+        "codex" => codex::rollout::apply_workspace(s, new_dir),
         "gemini-cli" => apply_gemini_workspace(env, s, new_dir),
         "copilot-cli" => apply_copilot_workspace(s, new_dir),
         "pi" | "omp" => apply_pi_workspace(s, new_dir),
@@ -5124,7 +3510,7 @@ fn apply_workspace_change(env: &AgentEnv, s: &Scanned, new_dir: &str) -> Result<
         "kimi" => apply_kimi_workspace(s, new_dir),
         "dsh" => apply_dsh_workspace(s, new_dir),
         "grokbuild" => apply_grok_workspace(s, new_dir),
-        "zcode" => apply_zcode_workspace(s, new_dir),
+        "zcode" => zcode::apply_workspace(s, new_dir),
         "agy" => Err("Antigravity 的会话记录不保存工作目录，无法修改所属空间".to_string()),
         other => Err(format!("该会话来源暂不支持修改工作目录：{other}")),
     }
@@ -5693,113 +4079,6 @@ pub(crate) fn restore_with_env(env: &AgentEnv, ids: &[String]) -> Result<Value, 
 // 正文（全量解析后交给分页游标，不截断条数与单条长度）
 // ---------------------------------------------------------------------------
 
-fn load_claude_messages(path: &Path) -> Result<Vec<Value>, String> {
-    let text = read_text(path)?;
-    let mut out: Vec<Value> = Vec::new();
-    for line in text.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if v.get("isMeta").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        let ty = v.get("type").and_then(Value::as_str);
-        let role = match ty {
-            Some("user") => "user",
-            Some("assistant") => "assistant",
-            _ => match v.pointer("/message/role").and_then(Value::as_str) {
-                Some("user") => "user",
-                Some("assistant") => "assistant",
-                _ => continue,
-            },
-        };
-        let Some(content) = v.pointer("/message/content") else {
-            continue;
-        };
-        let mut text = if role == "user" {
-            claude_content_text(content)
-        } else {
-            claude_assistant_text(content)
-        };
-        if role == "user" {
-            text = clean_user_text(&text);
-            if text.trim().is_empty() || is_ignored_user_text(&text) {
-                continue;
-            }
-        }
-        if text.trim().is_empty() {
-            continue;
-        }
-        let ts = v.get("timestamp").and_then(ts_ms).unwrap_or(0);
-        out.push(json!({ "role": role, "text": text, "timestamp": ts }));
-    }
-    Ok(out)
-}
-
-fn claude_assistant_text(content: &Value) -> String {
-    match content {
-        Value::String(s) => s.clone(),
-        Value::Array(items) => {
-            let mut parts = Vec::new();
-            for item in items {
-                match item.get("type").and_then(Value::as_str) {
-                    Some("text") | Some("input_text") | Some("output_text") => {
-                        if let Some(t) = item.get("text").and_then(Value::as_str) {
-                            if !t.trim().is_empty() {
-                                parts.push(t.to_string());
-                            }
-                        }
-                    }
-                    Some("tool_use") => {
-                        let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
-                        parts.push(format!("[工具调用] {name}"));
-                    }
-                    _ => {}
-                }
-            }
-            parts.join("\n\n")
-        }
-        _ => String::new(),
-    }
-}
-
-fn load_codex_messages(path: &Path) -> Result<Vec<Value>, String> {
-    let text = read_codex_rollout_text(path)?;
-    let mut out: Vec<Value> = Vec::new();
-    for line in text.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if v.get("type").and_then(Value::as_str) != Some("response_item") {
-            continue;
-        }
-        let Some(payload) = v.get("payload") else {
-            continue;
-        };
-        if payload.get("type").and_then(Value::as_str) != Some("message") {
-            continue;
-        }
-        let role = match payload.get("role").and_then(Value::as_str) {
-            Some("user") => "user",
-            Some("assistant") => "assistant",
-            _ => continue,
-        };
-        let mut text = payload.get("content").map(text_of).unwrap_or_default();
-        if role == "user" {
-            text = clean_user_text(&text);
-            if text.trim().is_empty() || is_ignored_user_text(&text) {
-                continue;
-            }
-        }
-        if text.trim().is_empty() {
-            continue;
-        }
-        let ts = v.get("timestamp").and_then(ts_ms).unwrap_or(0);
-        out.push(json!({ "role": role, "text": text, "timestamp": ts }));
-    }
-    Ok(out)
-}
-
 fn load_gemini_messages(path: &Path) -> Result<Vec<Value>, String> {
     let text = read_text(path)?;
     let Some(doc) = parse_gemini_doc(&text) else {
@@ -5932,7 +4211,7 @@ pub(crate) fn transcript_with_env(
     }
     let all = load_messages(tool, sid, &path)?;
     let questions = if before.is_none() {
-        crate::sessions::question_index(&all)
+        crate::transcript::question_index(&all)
     } else {
         Vec::new()
     };
@@ -6030,7 +4309,7 @@ mod tests {
         assert!(!file.exists());
         assert!(!side.exists());
 
-        let new_bucket = tmp.path.join(".claude/projects").join(project_slug("E:/work/new"));
+        let new_bucket = tmp.path.join(".claude/projects").join(claude_code::project_slug("E:/work/new"));
         let new_file = new_bucket.join("sess-w.jsonl");
         assert!(new_file.is_file());
         let raw = fs::read_to_string(&new_file).unwrap();
@@ -6066,7 +4345,7 @@ mod tests {
         let new_file = tmp
             .path
             .join(".claude/projects")
-            .join(project_slug("E:/work/new"))
+            .join(claude_code::project_slug("E:/work/new"))
             .join("sess-w.jsonl");
         assert!(new_file.is_file());
         assert!(fs::read_to_string(&new_file).unwrap().contains("E:/work/new"));
@@ -6276,7 +4555,7 @@ mod tests {
         let before = fs::read_to_string(&src).unwrap();
         let side = tmp.path.join(".claude/projects/E--proj/sess-c");
         write_file(&side.join("keep.txt"), "side");
-        let dest_bucket = tmp.path.join(".claude/projects").join(project_slug("E:/work/new"));
+        let dest_bucket = tmp.path.join(".claude/projects").join(claude_code::project_slug("E:/work/new"));
         // 冲突文件带不同 sessionId，避免扫描时与源会话产生同 sid 歧义（遍历顺序随文件系统变化）
         write_file(
             &dest_bucket.join("sess-c.jsonl"),
@@ -6355,7 +4634,7 @@ mod tests {
             "CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT);",
         );
         drop(conn);
-        let err = apply_zcode_workspace(&scanned("zcode", "missing-row", z_db, vec![]), "E:/work/x")
+        let err = zcode::apply_workspace(&scanned("zcode", "missing-row", z_db, vec![]), "E:/work/x")
             .unwrap_err();
         assert!(err.contains("session.directory"), "err={err}");
 
@@ -6789,7 +5068,7 @@ mod tests {
         let decoded = String::from_utf8(decoded).unwrap();
         assert_eq!(decoded.matches("E:/work/codex-new").count(), 2);
         assert!(!decoded.contains("codex-old"));
-        assert!(codex_zstd_path(&rollout));
+        assert!(crate::platforms::agents::codex::rollout::codex_zstd_path(&rollout));
         assert_eq!(list_items(&env).len(), 1);
     }
 
@@ -8242,7 +6521,7 @@ CREATE TABLE part (message_id TEXT, session_id TEXT, sequence INTEGER, data TEXT
         };
         let err = apply_mcode_title(&scanned("mcode", "missing", mc_db.clone()), Some("x")).unwrap_err();
         assert!(err.contains("local_runtime_sessions.title"), "err={err}");
-        let err = apply_zcode_title(&scanned("zcode", "missing", z_db.clone()), Some("x")).unwrap_err();
+        let err = zcode::apply_title(&scanned("zcode", "missing", z_db.clone()), Some("x")).unwrap_err();
         assert!(err.contains("session.title"), "err={err}");
         let err = apply_hermes_title(&scanned("hermes", "missing", h_db.clone()), Some("x")).unwrap_err();
         assert!(err.contains("sessions.title"), "err={err}");
@@ -8251,7 +6530,7 @@ CREATE TABLE part (message_id TEXT, session_id TEXT, sequence INTEGER, data TEXT
         let err = apply_openclaw_title(&scanned("openclaw", "missing", ow_db.clone()), Some("x")).unwrap_err();
         assert!(err.contains("session_nodes.label"), "err={err}");
         // 清除不存在的原生标题记录：不报错，保持默认标题
-        assert!(apply_zcode_title(&scanned("zcode", "missing", z_db), None).is_ok());
+        assert!(zcode::apply_title(&scanned("zcode", "missing", z_db), None).is_ok());
     }
 
     #[test]
@@ -8282,6 +6561,3 @@ CREATE TABLE part (message_id TEXT, session_id TEXT, sequence INTEGER, data TEXT
     }
 
 }
-
-
-

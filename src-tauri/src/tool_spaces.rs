@@ -255,7 +255,7 @@ fn session_dir(v: &Value) -> Option<String> {
 /// 平台 id → tool_sessions 数据来源（与前端 src/lib/platformManifest.ts 的清单保持一致）。
 /// 注意：平台 id 是 `vscode-codebuddy`，而会话来源是 `vscode-ext`，两者不同名。
 fn tool_source_of(platform_id: &str) -> String {
-    crate::providers::session_source_of(platform_id)
+    crate::platforms::registry::session_source_of(platform_id)
 }
 
 /// 一条会话在「空间管理」维度需要的最小信息。

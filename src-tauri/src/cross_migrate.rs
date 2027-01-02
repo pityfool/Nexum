@@ -29,42 +29,28 @@ use rusqlite::types::Value as Sql;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
-use crate::agent_sessions::{self, AgentEnv};
+use crate::agent_sessions;
+use crate::application::platform_catalog;
 use crate::auth;
 use crate::db::{self, col_or_null, column_exists, table_exists};
 use crate::dedup;
 use crate::fsutil;
 use crate::paths::Variant;
-use crate::providers;
+use crate::platforms::agents::core::AgentEnv;
+use crate::platforms::registry as platform_registry;
 use crate::sessions;
 use crate::settings;
 use crate::spaces;
 use crate::tool_sessions;
 use crate::tool_spaces;
 
-/// 支持作为迁移接收方的平台（文件 / JSONL / JSON 存储）。
-const TARGETS: &[&str] = &[
-    "workbuddy",
-    "claude-code",
-    "qoder-cli",
-    "codex",
-    "gemini-cli",
-    "copilot-cli",
-    "pi",
-    "omp",
-    "kimi",
-    "dsh",
-    "agy",
-    "grokbuild",
-];
-
 /// 该平台是否支持作为迁移接收方。
 pub fn supports_target(platform: &str) -> bool {
-    TARGETS.contains(&platform)
+    platform_registry::supports_cross_migrate_target(platform)
 }
 
 fn platform_payload() -> Vec<Value> {
-    providers::platforms_payload()["platforms"]
+    platform_catalog::platforms_payload()["platforms"]
         .as_array()
         .cloned()
         .unwrap_or_default()
@@ -615,7 +601,7 @@ fn list_metas_with(
         apply_space_names(&mut metas, spaces_path, source);
         return Ok((metas, None));
     }
-    let source_key = providers::session_source_of(source);
+    let source_key = platform_registry::session_source_of(source);
     let payload = tool_sessions::list(&source_key)?;
     let mut metas = parse_tool_metas(&payload);
     apply_space_names(&mut metas, spaces_path, source);
@@ -689,14 +675,14 @@ fn read_messages_with(
             return Err("没有找到本地会话正文，无法迁移".to_string());
         };
         let file = fs::File::open(path).map_err(|e| format!("读取会话正文失败：{e}"))?;
-        let all = sessions::parse_transcript(std::io::BufReader::with_capacity(256 * 1024, file));
+        let all = crate::transcript::parse_transcript(std::io::BufReader::with_capacity(256 * 1024, file));
         return Ok(all.iter().filter_map(msg_from_value).collect());
     }
     let is_agent = agent_sessions::is_agent_tool(source);
     let tool_source = if is_agent {
         String::new()
     } else {
-        providers::session_source_of(source)
+        platform_registry::session_source_of(source)
     };
     let mut before: Option<usize> = None;
     let mut out: Vec<Message> = Vec::new();
@@ -1735,7 +1721,7 @@ fn trash_source(
         let r = agent_sessions::delete_with_env(env, &keys, false)?;
         return Ok(counts(&r));
     }
-    let source_key = providers::session_source_of(source);
+    let source_key = platform_registry::session_source_of(source);
     let r = tool_sessions::delete(&source_key, ids, false)?;
     Ok(counts(&r))
 }
@@ -2487,7 +2473,7 @@ mod tests {
         .unwrap();
         // 正文文件可被 WorkBuddy 正文解析器读回
         let body = fs::File::open(&w.paths[0]).unwrap();
-        let msgs = sessions::parse_transcript(std::io::BufReader::new(body));
+        let msgs = crate::transcript::parse_transcript(std::io::BufReader::new(body));
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["text"], "问题");
         assert_eq!(msgs[1]["text"], "回答");

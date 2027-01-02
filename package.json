@@ -15,7 +15,8 @@
     "tauri:build": "tauri build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "arch:check": "node scripts/check-rust-architecture.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

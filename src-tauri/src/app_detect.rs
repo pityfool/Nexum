@@ -1,12 +1,12 @@
 //! 应用栏「只显示有数据的应用」本机数据探测。
 //!
 //! 纯只读判断：按平台用户数据目录 / 关键文件是否存在决定是否认为该平台有本机数据，
-//! 不改动任何平台原始数据，也不读取凭据内容。供 `providers::platforms_payload` 输出
+//! 不改动任何平台原始数据，也不读取凭据内容。供 `application::platform_catalog::platforms_payload` 输出
 //! `hasData` 字段，前端据此按设置开关过滤侧边栏应用列表。
 
 use std::path::{Path, PathBuf};
 
-use crate::agent_sessions::AgentEnv;
+use crate::platforms::agents::core::AgentEnv;
 use crate::paths;
 use crate::safe_storage;
 
@@ -282,4 +282,3 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 }
-
